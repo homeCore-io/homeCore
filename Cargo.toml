@@ -52,6 +52,7 @@ members = [
     "crates/hc-influx",
     "crates/hc-config",
     "crates/hc-time",
+    "crates/hc-sandbox",
 ]
 
 [workspace.dependencies]

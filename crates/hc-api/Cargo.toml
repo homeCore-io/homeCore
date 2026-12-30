@@ -20,6 +20,8 @@ hc-state   = { path = "../hc-state" }
 hc-broker  = { path = "../hc-broker" }
 hc-core    = { version = "0.1.0", path = "../hc-core" }
 hc-time    = { path = "../hc-time" }
+# What a contained plugin may ask for (a device is a file under /dev).
+hc-sandbox = { path = "../hc-sandbox" }
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 hc-auth = { version = "0.1.0", path = "../hc-auth" }

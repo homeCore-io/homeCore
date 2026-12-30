@@ -1082,6 +1082,58 @@ point — not the SDKs, which pass slots through.
 - **Screens**: drive the app against the sandbox in a headless browser and
   look at screenshots at desktop and phone widths; check light and dark.
 
+### Running contained
+
+A package that does not come from homeCore's registry (today: one an admin
+uploads) runs **contained** unless an admin turns that off for it
+(`PATCH /plugins/{id}` with `contained`, since core 0.3.25). homeCore's own
+plugins are not contained. Containment is Linux's Landlock, put on the
+plugin's process before its program runs; whatever the plugin starts is under
+the same rules.
+
+- **What it can reach**: its settings file (the path it is started with, to
+  read and write in place), its private folder (`HOMECORE_PLUGIN_DATA`, to
+  read and change), the folder its program was installed into (its `ui/`
+  too, to read and run), shared libraries (`/usr`, `/lib`, `/lib64`,
+  `/nix/store`), the files a program needs to find machines by name, check
+  certificates and tell the time (`/etc/resolv.conf`, `/etc/hosts`,
+  `/etc/nsswitch.conf`, `/etc/ssl`, `/etc/localtime`, …), and `/dev/null`,
+  `/dev/zero`, `/dev/urandom`.
+- **What it cannot**: anything else. Not the folder its settings file is in
+  (so no file beside it), not homeCore's settings or database, not another
+  plugin's files, not the home folder, `/tmp`, `/proc`, `/sys` or
+  `/etc/passwd`. It cannot run a program it wrote itself. On Linux 6.12 and
+  later it also cannot signal a process it did not start.
+- **The network is not limited**: it connects to any machine and port, and
+  uses UDP freely (discovery works). It is not a firewall.
+- **Listening needs asking**: a TCP port it listens on must be in its
+  package, `listen = [8090]` in `[package.metadata.homecore]`, which the
+  packaging writes into `plugin.toml`. `0` asks for "a free port the system
+  picks". Any other `bind` is refused with "permission denied". On a kernel
+  before Linux 6.7 listening cannot be limited, and the plugin's record says
+  so (`containment.listening` false).
+- **Devices need asking**: `devices = ["/dev/ttyUSB0"]`, each a file under
+  `/dev` named in full. An admin sees both lists before installing.
+- **Keep files in `HOMECORE_PLUGIN_DATA`** when it is set: the device
+  snapshot, caches, pictures (`with_files_dir`), logs. A path beside the
+  config file, where plugins keep these otherwise, is refused. `TMPDIR`
+  points at `tmp/` inside it, emptied at each start. The folder outlives
+  updates and is removed with the plugin.
+- **Save settings in place**: write the settings file itself. A temporary
+  file renamed over it needs the folder, which a contained plugin does not
+  have.
+- **If it cannot be contained** (a kernel before Linux 5.13, Landlock off,
+  macOS or Windows) the plugin is not started and says why on its page
+  (`cannot_contain`); an admin may then run it without containment.
+- **Testing**: install the package into a sandbox homeCore with
+  `POST /plugins/install {"path": "...tar.zst"}`. `GET /plugins/{id}` shows
+  `contained`, what is enforced (`containment`) and what it asked for
+  (`asks`). To see what a program can reach before packaging it, run it the
+  same way by hand:
+  `cargo run -p hc-sandbox --example contained -- --data ./data --config ./config.toml --program-dir ./dist --listen 8090 -- ./dist/hc-<name> ./config.toml`
+  (`--runtime-dir` for an interpreter's folder). A "permission denied" on a
+  path or a `bind` is the containment speaking.
+
 ## 10. CI and releasing
 
 - **CI** (`.github/workflows/ci.yml`): fmt, clippy and tests for the whole
@@ -1119,6 +1171,9 @@ point — not the SDKs, which pass slots through.
   homeCore installs the package but never lets it use the branch. homeCore
   never opens a package that runs on a runtime, so for those the registry
   entry carries the branches, and the release workflow sends them.
+- **Ports and devices** (packages run contained, see "Running contained" in
+  §9): `listen = [8090]` and `devices = ["/dev/ttyUSB0"]` in
+  `[package.metadata.homecore]`, carried into `plugin.toml`.
 - **An engine beside it** (plugins on a runtime): a program the plugin starts
   itself that is too large, or too tied to one CPU, to ship inside it, such
   as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in

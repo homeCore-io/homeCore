@@ -13,6 +13,7 @@ hc-state       = { path = "../crates/hc-state" }
 hc-core        = { path = "../crates/hc-core" }
 hc-auth        = { path = "../crates/hc-auth" }
 hc-api         = { path = "../crates/hc-api" }
+hc-sandbox     = { path = "../crates/hc-sandbox" }
 hc-types       = { path = "../crates/hc-types" }
 hc-topic-map   = { path = "../crates/hc-topic-map" }
 hc-notify      = { path = "../crates/hc-notify" }

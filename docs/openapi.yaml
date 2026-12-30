@@ -3566,6 +3566,15 @@ paths:
         copy too, beside it; `replace_publisher` installs over it instead. A
         package the registry marks `single_instance` gets no copy (409).
         `GET /plugins` gives each plugin's `package` and `display_name`.
+
+        Since core 0.3.25 a package that is not from homeCore's registry (an
+        uploaded one) is installed **contained**: when it runs it is kept to
+        its own folder, and may listen only on the TCP ports and open only
+        the devices its `plugin.toml` asks for (`listen`, `devices`; a
+        `devices` entry that is not a file under `/dev` refuses the install).
+        The answer says so (`contained`, `asks`). An update from the same
+        publisher keeps the choice an admin made with `PATCH /plugins/{id}`.
+        Packages from the registry are not contained.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3853,6 +3862,18 @@ paths:
 
         Both changes are written to the audit log.
 
+        `contained` (since core 0.3.25) turns containment on or off for a
+        plugin installed as a package, and is an admin's alone (403 for
+        anyone else, whatever their scopes). A contained plugin is kept to
+        its own folder and the ports and devices its package asks for;
+        turning that off lets it reach everything homeCore's own user can.
+        The change is saved, logged with who made it, written to the audit
+        log (`plugin.contained`, `plugin.uncontained`), and the plugin is
+        restarted if it is running. A plugin waiting with a `cannot_contain`
+        notice starts. 409 for a plugin set up in `homecore.toml` by hand or
+        running on a plugin runtime. Sent alone, the answer is
+        `{plugin_id, contained, containment}`.
+
         Requires the `plugins:write` scope.
       tags: [plugins]
       security:
@@ -3879,6 +3900,12 @@ paths:
                     The name people see ("Z-Wave upstairs"), up to 64
                     characters; empty goes back to the plugin's own. Shown as
                     `display_name` in `GET /plugins`. Since 0.3.2.
+                contained:
+                  type: boolean
+                  description: |
+                    Run it kept to its own folder (`true`) or with everything
+                    homeCore's user can reach (`false`). Admin only; restarts
+                    a running plugin. Since core 0.3.25.
       responses:
         "200":
           description: The updated plugin record
@@ -3892,6 +3919,10 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`contained` for a plugin that is not an installed package, or `enabled` for one a plugin runtime runs"
+        "422":
+          description: "`contained` is not true or false, or the name is too long"
 
   # ---------------------------------------------------------------------------
   # Webhooks
@@ -12929,6 +12960,49 @@ components:
         installed_version:
           type: string
           description: Artifact version for plugins installed from the registry.
+        contained:
+          type: boolean
+          description: |
+            Whether homeCore keeps it to its own folder when it runs: its
+            settings file, its private folder, its program, and the ports
+            and devices in `asks`. On by default for a package that is not
+            from homeCore's registry; an admin turns it off or on with
+            `PATCH /plugins/{id}`. A contained plugin that cannot be
+            contained on this machine is not started and carries a
+            `cannot_contain` notice. Since core 0.3.25.
+        containment:
+          description: |
+            What is enforced for the run that last started, on this
+            machine's kernel. `null` when it is not contained or has not
+            started. Since core 0.3.25.
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [files, listening]
+              properties:
+                files:
+                  type: boolean
+                  description: Files and folders are limited to its own.
+                listening:
+                  type: boolean
+                  description: |
+                    Listening on TCP ports is limited to `asks.listen`.
+                    `false` on a kernel before Linux 6.7, where it may
+                    listen on any port.
+        asks:
+          type: object
+          description: |
+            What its package asks for beyond its own folder (`plugin.toml`
+            `listen` and `devices`). Since core 0.3.25.
+          properties:
+            listen:
+              type: array
+              description: TCP ports it listens on; `0` is a free port the system picks.
+              items: { type: integer, minimum: 0, maximum: 65535 }
+            devices:
+              type: array
+              description: Device files it opens, each under `/dev`.
+              items: { type: string }
         config_path:
           type: string
         binary_path:
@@ -13073,6 +13147,17 @@ components:
           type: string
         installed_version:
           type: string
+        contained:
+          type: boolean
+          description: As on `PluginRecord`. Since core 0.3.25.
+        containment:
+          description: As on `PluginRecord`; `null` when not contained or not started. Since core 0.3.25.
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                files: { type: boolean }
+                listening: { type: boolean }
         config_path:
           type: string
         notices:

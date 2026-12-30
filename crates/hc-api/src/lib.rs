@@ -181,7 +181,45 @@ pub struct PluginRecord {
     /// store (distinct from the SDK-reported `version`). Drives "update available".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
+    /// Whether homeCore keeps it to its own folder when it runs
+    /// (`hc-sandbox`): on by default for a package that is not homeCore's
+    /// own, and an admin's to turn off. Since core 0.3.25.
+    #[serde(default)]
+    pub contained: bool,
+    /// What is in force for the run that last started, on this machine's
+    /// kernel. `None` when it is not contained, or has not started.
+    #[serde(default)]
+    pub containment: Option<Containment>,
+    /// What its package asks for beyond its own folder.
+    #[serde(default)]
+    pub asks: PluginAsks,
 }
+
+/// What containment enforces on this machine, so a screen can be honest
+/// about it: an older kernel limits files and not listening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Containment {
+    /// Files and folders are limited to the plugin's own.
+    pub files: bool,
+    /// Listening on TCP ports is limited to the ones it asks for.
+    pub listening: bool,
+}
+
+/// What a plugin's package asks for beyond its own folder. An admin sees
+/// these before installing; a contained plugin gets these and no more.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginAsks {
+    /// TCP ports it listens on; `0` is "a free port the system picks".
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    /// Device files it opens (`/dev/ttyUSB0`).
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+/// The notice homeCore puts on a contained plugin it could not contain, and
+/// so did not start.
+pub const CANNOT_CONTAIN: &str = "cannot_contain";
 
 /// The volatile half of a [`PluginRecord`] — everything a live view needs to
 /// stay current, and nothing that never changes.
@@ -226,6 +264,12 @@ pub struct PluginStatus {
     /// [`PluginRecord::notices`].
     #[serde(default)]
     pub notices: Vec<hc_types::PluginNotice>,
+    /// Two short fields a list needs for its "not contained" badge; see
+    /// [`PluginRecord::contained`].
+    #[serde(default)]
+    pub contained: bool,
+    #[serde(default)]
+    pub containment: Option<Containment>,
 }
 
 impl From<&PluginRecord> for PluginStatus {
@@ -247,6 +291,8 @@ impl From<&PluginRecord> for PluginStatus {
             installed_version: r.installed_version.clone(),
             config_path: r.config_path.clone(),
             notices: r.notices.clone(),
+            contained: r.contained,
+            containment: r.containment,
         }
     }
 }
@@ -284,6 +330,22 @@ impl PluginRecord {
             config_descriptor: None,
             ui: None,
             installed_version,
+            contained: false,
+            containment: None,
+            asks: PluginAsks::default(),
+        }
+    }
+
+    /// Take containment and what the package asks for from the installed
+    /// record: what the supervisor reads when it starts the plugin.
+    pub fn contain_as(&mut self, rec: &managed_plugins::ManagedRecord) {
+        self.contained = rec.contained;
+        self.asks = PluginAsks {
+            listen: rec.listen.clone(),
+            devices: rec.devices.clone(),
+        };
+        if !rec.contained {
+            self.containment = None;
         }
     }
 }
@@ -573,6 +635,9 @@ pub fn spawn_plugin_registry_listener(
                             ui: None,
                             notices: Vec::new(),
                             installed_version: None,
+                            contained: false,
+                            containment: None,
+                            asks: PluginAsks::default(),
                         });
                     rec.registered_at = timestamp;
                     // A plugin core runs is active when it says so itself, by
@@ -642,6 +707,9 @@ pub fn spawn_plugin_registry_listener(
                             ui: None,
                             notices: Vec::new(),
                             installed_version: None,
+                            contained: false,
+                            containment: None,
+                            asks: PluginAsks::default(),
                         });
                     rec.last_heartbeat = Some(timestamp);
                     rec.supports_management = true;
@@ -701,6 +769,9 @@ pub fn spawn_plugin_registry_listener(
                             ui: None,
                             notices: Vec::new(),
                             installed_version: None,
+                            contained: false,
+                            containment: None,
+                            asks: PluginAsks::default(),
                         });
                     rec.capabilities = Some(capabilities);
                     if config_schema.is_some() {

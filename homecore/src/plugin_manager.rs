@@ -134,7 +134,7 @@ enum OutputStream {
     Out(ChildStdout),
     Err(ChildStderr),
 }
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use hc_api::{PluginCommand, PluginCommandChannels, PluginRecord};
 
@@ -164,6 +164,25 @@ pub struct PluginProcess {
     pub binary: PathBuf,
     pub config: PathBuf,
     pub enabled: bool,
+    /// The plugin's private folder (`plugins/<id>/data`): all a contained
+    /// plugin may write in besides its settings file.
+    pub data_dir: PathBuf,
+    /// Asks whether this machine can contain a process. `hc_sandbox::probe`,
+    /// except in tests of a machine that cannot.
+    pub probe: fn() -> hc_sandbox::Support,
+}
+
+impl Default for PluginProcess {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            binary: PathBuf::new(),
+            config: PathBuf::new(),
+            enabled: false,
+            data_dir: PathBuf::new(),
+            probe: hc_sandbox::probe,
+        }
+    }
 }
 
 /// Spawn supervisors for all configured plugins and register their command
@@ -296,7 +315,7 @@ async fn supervise(
         // Read binary/config from the plugin's record so an upgrade (which
         // rewrites the record + sends Restart) launches the NEW binary without
         // having to replace this supervisor. Falls back to the spawn-time entry.
-        let (binary, config) = {
+        let (binary, config, contained, asks) = {
             let map = plugins.read().await;
             match map.get(&entry.id) {
                 Some(r) => (
@@ -308,10 +327,80 @@ async fn supervise(
                         .clone()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| entry.config.clone()),
+                    r.contained,
+                    r.asks.clone(),
                 ),
-                None => (entry.binary.clone(), entry.config.clone()),
+                None => (
+                    entry.binary.clone(),
+                    entry.config.clone(),
+                    false,
+                    hc_api::PluginAsks::default(),
+                ),
             }
         };
+
+        // A contained plugin starts under its rules or not at all. The rules
+        // are made here, before anything is launched: if this machine cannot
+        // contain it, it is said on the plugin and nothing runs until an
+        // admin changes that. It is never started uncontained by itself.
+        let sandbox = if contained {
+            match contain(&entry, &binary, &config, &asks) {
+                Ok(sandbox) => Some(sandbox),
+                Err(why) => {
+                    note_cannot_contain(&plugins, &entry.id, Some(&why)).await;
+                    set_status(&plugins, &event_bus, &entry.id, "offline").await;
+                    // No timer: trying again by itself would fail the same
+                    // way. It waits for a start, a restart or a change of
+                    // its settings (turning containment off sends one).
+                    match wait_for_a_word(&mut cmd_rx, &mut shutdown).await {
+                        Backoff::Over => {}
+                        Backoff::Stopped => {
+                            set_status(&plugins, &event_bus, &entry.id, "stopped").await;
+                            if !wait_while_stopped(&mut cmd_rx, &mut shutdown).await {
+                                return;
+                            }
+                        }
+                        Backoff::Quit => break,
+                    }
+                    backoff_secs = MIN_BACKOFF;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        note_cannot_contain(&plugins, &entry.id, None).await;
+        {
+            let mut map = plugins.write().await;
+            if let Some(rec) = map.get_mut(&entry.id) {
+                rec.containment = sandbox.as_ref().map(|s| hc_api::Containment {
+                    files: s.applied().files,
+                    listening: s.applied().listening,
+                });
+            }
+        }
+        if let Some(sandbox) = &sandbox {
+            let on = sandbox.applied();
+            info!(
+                plugin_id = %entry.id,
+                landlock_abi = on.abi,
+                files = on.files,
+                listening = on.listening,
+                "{} runs contained: it can change only its own folder {} and its settings \
+                 file{}",
+                entry.id,
+                entry.data_dir.display(),
+                if on.listening {
+                    ", and listen only on the ports its package asks for"
+                } else {
+                    "; this machine's kernel cannot limit which ports it listens on (that \
+                     needs Linux 6.7)"
+                }
+            );
+            for note in &on.notes {
+                debug!(plugin_id = %entry.id, "Containing {}: {note}", entry.id);
+            }
+        }
 
         info!(
             plugin_id = %entry.id,
@@ -354,6 +443,14 @@ async fn supervise(
         // that runs a helper, used to leave those running when it was stopped.
         #[cfg(unix)]
         let command = command.process_group(0);
+        if let Some(sandbox) = &sandbox {
+            // `/tmp` is everyone's, so it gets a temporary folder of its
+            // own, and is told where the folder it may write in is.
+            command
+                .env("TMPDIR", hc_sandbox::tmp_dir(&entry.data_dir))
+                .env(hc_sandbox::DATA_DIR_ENV, &entry.data_dir);
+            sandbox.confine(command.as_std_mut());
+        }
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -970,6 +1067,28 @@ enum Backoff {
     Quit,
 }
 
+/// Waits, with no timer, for someone to ask for the plugin again: a start,
+/// a restart, or a change of its settings. For a plugin that cannot start
+/// as it is, where trying again by itself would only fail the same way.
+async fn wait_for_a_word(
+    cmd_rx: &mut mpsc::Receiver<PluginCommand>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Backoff {
+    tokio::select! {
+        cmd = cmd_rx.recv() => match cmd {
+            Some(
+                PluginCommand::Start
+                | PluginCommand::Restart
+                | PluginCommand::Reload
+                | PluginCommand::RestartIfRunning,
+            ) => Backoff::Over,
+            Some(PluginCommand::Stop) => Backoff::Stopped,
+            None => Backoff::Quit,
+        },
+        _ = wait_for_shutdown(shutdown) => Backoff::Quit,
+    }
+}
+
 async fn backoff_sleep(
     secs: u64,
     cmd_rx: &mut mpsc::Receiver<PluginCommand>,
@@ -1118,6 +1237,136 @@ async fn note_missing_program(
         )),
     );
     true
+}
+
+/// Where a plugin's own things are, from what homeCore knows of it: the
+/// settings file it is started with, its program, its private folder and
+/// what its package asks for. Nothing of homeCore's or another plugin's.
+///
+/// An installed plugin's program is in a folder of its own
+/// (`plugins/<id>/<version>/`, beside its private folder) and gets the whole
+/// folder, which also holds its screens. A program anywhere else shares its
+/// folder with who knows what, so only the file is opened.
+pub fn plugin_places(
+    binary: &std::path::Path,
+    config: &std::path::Path,
+    data_dir: &std::path::Path,
+    asks: &hc_api::PluginAsks,
+) -> hc_sandbox::PluginPlaces {
+    let version_dir = binary.parent().filter(|dir| {
+        !data_dir.as_os_str().is_empty()
+            && dir.parent().is_some()
+            && dir.parent() == data_dir.parent()
+            && *dir != data_dir
+    });
+    hc_sandbox::PluginPlaces {
+        config: config.to_path_buf(),
+        program: match version_dir {
+            Some(_) => None,
+            None => Some(binary.to_path_buf()),
+        },
+        program_dirs: version_dir.map(PathBuf::from).into_iter().collect(),
+        runtime_dirs: Vec::new(),
+        data_dir: data_dir.to_path_buf(),
+        listen: asks.listen.clone(),
+        devices: asks.devices.iter().map(PathBuf::from).collect(),
+    }
+}
+
+/// Make the rules a contained plugin starts under, and its private folder
+/// with an empty temporary folder in it. The reason, when it cannot be done.
+fn contain(
+    entry: &PluginProcess,
+    binary: &std::path::Path,
+    config: &std::path::Path,
+    asks: &hc_api::PluginAsks,
+) -> Result<hc_sandbox::Sandbox, String> {
+    let support = (entry.probe)();
+    if let hc_sandbox::Support::Unsupported(why) = &support {
+        return Err(why.to_string());
+    }
+    if entry.data_dir.as_os_str().is_empty() {
+        return Err("homeCore has no private folder for it".to_string());
+    }
+    let tmp = hc_sandbox::tmp_dir(&entry.data_dir);
+    // What the last run left in its temporary folder is of no use to this one.
+    match std::fs::remove_dir_all(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(
+            plugin_id = %entry.id,
+            path = %tmp.display(),
+            error = %e,
+            "Could not empty {}'s temporary folder {} before starting it ({e}); it starts \
+             with what the last run left there",
+            entry.id,
+            tmp.display()
+        ),
+    }
+    std::fs::create_dir_all(&tmp).map_err(|e| {
+        format!(
+            "its private folder {} could not be made ({e})",
+            tmp.display()
+        )
+    })?;
+    hc_sandbox::plugin_policy(&plugin_places(binary, config, &entry.data_dir, asks))
+        .prepare_on(&support)
+        .map_err(|e| e.to_string())
+}
+
+/// Say on the plugin itself that it was not started because it could not be
+/// contained (`why`), or take that away (`None`) now that it can be or need
+/// not be. Logged once when raised, like [`note_missing_program`].
+async fn note_cannot_contain(
+    plugins: &Arc<RwLock<HashMap<String, PluginRecord>>>,
+    plugin_id: &str,
+    why: Option<&str>,
+) {
+    let mut map = plugins.write().await;
+    let Some(rec) = map.get_mut(plugin_id) else {
+        if let Some(why) = why {
+            error!(
+                plugin_id,
+                "{plugin_id} was not started: it is to run contained and could not be \
+                 ({why}). It stays stopped until an admin turns its containment off or \
+                 the cause is fixed"
+            );
+        }
+        return;
+    };
+    let noted = rec.notices.iter().any(|n| n.code == hc_api::CANNOT_CONTAIN);
+    let Some(why) = why else {
+        if noted {
+            rec.notices.retain(|n| n.code != hc_api::CANNOT_CONTAIN);
+        }
+        return;
+    };
+    rec.containment = None;
+    rec.notices.retain(|n| n.code != hc_api::CANNOT_CONTAIN);
+    rec.notices.push(
+        hc_types::PluginNotice::error(
+            hc_api::CANNOT_CONTAIN,
+            format!(
+                "This plugin was not started. It is set to run contained (kept to its own \
+                 folder), and that could not be done here: {why}."
+            ),
+        )
+        .with_remedy(
+            "An admin can run it without containment from the plugin's page. It could then \
+             read everything homeCore can, including homeCore's settings. Or run homeCore on \
+             Linux 5.13 or later, then restart the plugin."
+                .to_string(),
+        ),
+    );
+    if !noted {
+        error!(
+            plugin_id,
+            "{plugin_id} was not started: it is to run contained (kept to its own folder) and \
+             that could not be done ({why}). It stays stopped, and is not tried again by \
+             itself; an admin can turn its containment off (PATCH /plugins/{plugin_id} with \
+             contained=false), or fix the cause and restart it"
+        );
+    }
 }
 
 async fn record_restart(plugins: &Arc<RwLock<HashMap<String, PluginRecord>>>, plugin_id: &str) {
@@ -1562,6 +1811,7 @@ mod reload_tests {
             binary,
             config,
             enabled: false,
+            ..PluginProcess::default()
         };
         let task = tokio::spawn(supervise(
             entry,
@@ -1659,6 +1909,7 @@ mod start_tests {
                 binary: bin.clone(),
                 config: config.clone(),
                 enabled: true,
+                ..PluginProcess::default()
             },
             cmd_rx,
             Arc::clone(&plugins),
@@ -1725,6 +1976,7 @@ mod start_tests {
                 binary: bin,
                 config: dir.path().join("plugin.toml"),
                 enabled: false,
+                ..PluginProcess::default()
             },
             cmd_rx,
             Arc::clone(&plugins),
@@ -1772,6 +2024,7 @@ mod start_tests {
             binary: bin,
             config: config.clone(),
             enabled: true,
+            ..PluginProcess::default()
         };
         let task = tokio::spawn(supervise(
             entry,
@@ -1843,6 +2096,7 @@ mod shutdown_tests {
                 binary: bin,
                 config,
                 enabled: true,
+                ..PluginProcess::default()
             },
             Arc::new(RwLock::new(HashMap::new())),
             commands.clone(),
@@ -1901,5 +2155,276 @@ mod backoff_tests {
             backoff_sleep(60, &mut rx, &mut shutdown).await,
             Backoff::Quit
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod contain_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn no_landlock() -> hc_sandbox::Support {
+        hc_sandbox::Support::Unsupported(hc_sandbox::Unsupported::NoLandlock)
+    }
+
+    /// A stand-in plugin that marks its private folder when it runs, and
+    /// tries to leave a file beside its settings, where it must not.
+    fn fake_plugin(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let bin = dir.join("plugin.sh");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             touch \"$1.escaped\" 2>/dev/null\n\
+             touch \"$TMPDIR/scratch\" && touch \"$HOMECORE_PLUGIN_DATA/ran\"\n\
+             touch \"$1.ran\" 2>/dev/null\n\
+             exec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.join("plugin.toml");
+        std::fs::write(&config, "").unwrap();
+        (
+            bin,
+            config,
+            dir.join("plugins").join("plugin.test").join("data"),
+        )
+    }
+
+    fn contained_record(bin: &std::path::Path, config: &std::path::Path) -> PluginRecord {
+        let mut rec = PluginRecord::managed_seed(
+            "plugin.test".into(),
+            Some(config.display().to_string()),
+            Some(bin.display().to_string()),
+            true,
+            Some("0.1.0".into()),
+        );
+        rec.contained = true;
+        rec
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// On a machine that cannot contain it, a contained plugin is not
+    /// started, says why on itself, and is not tried again by itself. Once
+    /// an admin turns containment off it starts and the notice goes.
+    #[tokio::test]
+    async fn a_plugin_that_cannot_be_contained_is_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, config, data_dir) = fake_plugin(dir.path());
+        let ran = PathBuf::from(format!("{}.ran", config.display()));
+        let plugins = Arc::new(RwLock::new(HashMap::from([(
+            "plugin.test".to_string(),
+            contained_record(&binary, &config),
+        )])));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary,
+                config,
+                enabled: true,
+                data_dir: data_dir.clone(),
+                probe: no_landlock,
+            },
+            cmd_rx,
+            Arc::clone(&plugins),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+
+        let t = Instant::now();
+        let notice = loop {
+            let found = plugins.read().await["plugin.test"]
+                .notices
+                .iter()
+                .find(|n| n.code == hc_api::CANNOT_CONTAIN)
+                .cloned();
+            if let Some(n) = found {
+                break n;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "no notice was raised");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(notice.level, hc_types::NoticeLevel::Error);
+        assert!(notice.message.contains("not started"), "{notice:?}");
+        assert!(notice.message.contains("Landlock"), "{notice:?}");
+        assert!(
+            notice
+                .remedy
+                .as_deref()
+                .unwrap()
+                .contains("without containment"),
+            "{notice:?}"
+        );
+
+        // Not started, and not tried again by itself.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        {
+            let map = plugins.read().await;
+            let rec = &map["plugin.test"];
+            assert_eq!(rec.status, "offline");
+            assert_eq!(rec.restart_count, 1, "it was tried again by itself");
+            assert_eq!(rec.containment, None);
+            assert_eq!(
+                rec.notices
+                    .iter()
+                    .filter(|n| n.code == hc_api::CANNOT_CONTAIN)
+                    .count(),
+                1
+            );
+        }
+        assert!(!ran.exists(), "it was started uncontained");
+        assert!(!data_dir.join("ran").exists(), "it was started");
+
+        // A restart while nothing has changed fails the same way, and still
+        // starts nothing.
+        cmd_tx.send(PluginCommand::Restart).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!ran.exists(), "a restart started it uncontained");
+
+        // An admin turns containment off (what PATCH does), and it runs.
+        plugins
+            .write()
+            .await
+            .get_mut("plugin.test")
+            .unwrap()
+            .contained = false;
+        cmd_tx.send(PluginCommand::RestartIfRunning).await.unwrap();
+        wait_until("it did not start once uncontained", || ran.exists()).await;
+        let t = Instant::now();
+        while plugins.read().await["plugin.test"]
+            .notices
+            .iter()
+            .any(|n| n.code == hc_api::CANNOT_CONTAIN)
+        {
+            assert!(t.elapsed() < Duration::from_secs(5), "the notice stayed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+
+    /// A contained plugin really starts under its rules: it writes in its
+    /// private folder and temporary folder, not beside its settings, and
+    /// its record says what is enforced.
+    #[tokio::test]
+    async fn a_contained_plugin_runs_kept_to_its_own_folder() {
+        if let hc_sandbox::Support::Unsupported(why) = hc_sandbox::probe() {
+            eprintln!("SKIPPED: this machine cannot contain a process: {why}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, config, data_dir) = fake_plugin(dir.path());
+        let plugins = Arc::new(RwLock::new(HashMap::from([(
+            "plugin.test".to_string(),
+            contained_record(&binary, &config),
+        )])));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary,
+                config: config.clone(),
+                enabled: true,
+                data_dir: data_dir.clone(),
+                ..PluginProcess::default()
+            },
+            cmd_rx,
+            Arc::clone(&plugins),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+
+        wait_until("the contained plugin did not run", || {
+            data_dir.join("ran").exists()
+        })
+        .await;
+        assert!(data_dir.join("tmp").join("scratch").exists());
+        // Give the lines after the mark time to have run.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for outside in ["escaped", "ran"] {
+            assert!(
+                !PathBuf::from(format!("{}.{outside}", config.display())).exists(),
+                "it wrote beside its settings file"
+            );
+        }
+        let containment = plugins.read().await["plugin.test"].containment;
+        assert!(containment.is_some_and(|c| c.files), "{containment:?}");
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+
+    /// An installed plugin gets its version folder; one placed by hand gets
+    /// only its program file. Neither gets a sibling plugin's folder, the
+    /// folder all settings share, or homeCore's own.
+    #[test]
+    fn a_plugin_s_places_are_its_own() {
+        let home = std::path::Path::new("/srv/hc");
+        let asks = hc_api::PluginAsks {
+            listen: vec![8090],
+            devices: vec!["/dev/ttyUSB0".into()],
+        };
+        let data = hc_api::plugin_install::plugin_data_dir(&home.join("plugins"), "plugin.a");
+        let installed = plugin_places(
+            &home.join("plugins/plugin.a/0.1.0/hc-a"),
+            &home.join("config/plugins/plugin.a.toml"),
+            &data,
+            &asks,
+        );
+        assert_eq!(installed.program, None);
+        assert_eq!(
+            installed.program_dirs,
+            vec![home.join("plugins/plugin.a/0.1.0")]
+        );
+        assert_eq!(installed.data_dir, home.join("plugins/plugin.a/data"));
+        assert_eq!(installed.listen, vec![8090]);
+
+        let policy = hc_sandbox::plugin_policy(&installed);
+        let reachable = |p: &std::path::Path| {
+            policy
+                .read_write
+                .iter()
+                .chain(&policy.read_only)
+                .chain(&policy.read_execute)
+                .chain(&policy.devices)
+                .any(|g| p.starts_with(g))
+        };
+        assert!(reachable(&home.join("config/plugins/plugin.a.toml")));
+        assert!(reachable(&home.join("plugins/plugin.a/data/kept.json")));
+        assert!(reachable(&home.join("plugins/plugin.a/0.1.0/ui/index.js")));
+        for out in [
+            "config/plugins/plugin.b.toml",
+            "config/plugins/managed.toml",
+            "config/plugins",
+            "config/homecore.toml",
+            "config/logs",
+            "data/state.redb",
+            "plugins/plugin.b/0.2.0/hc-b",
+            "plugins/plugin.b/data",
+            "plugins",
+            "",
+        ] {
+            assert!(!reachable(&home.join(out)), "{out} is reachable");
+        }
+
+        // A program in a folder that is not the plugin's alone.
+        let by_hand = plugin_places(
+            &home.join("target/debug/hc-a"),
+            &home.join("config/plugins/plugin.a.toml"),
+            &data,
+            &hc_api::PluginAsks::default(),
+        );
+        assert_eq!(by_hand.program, Some(home.join("target/debug/hc-a")));
+        assert!(by_hand.program_dirs.is_empty());
     }
 }

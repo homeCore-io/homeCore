@@ -65,6 +65,19 @@ pub struct ManagedRecord {
     /// cannot give itself more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// Whether it runs kept to its own folder (`hc-sandbox`). On for a
+    /// package that did not come from homeCore's registry, unless an admin
+    /// turned it off ([`ManagedPluginStore::set_contained`]); off, as ever,
+    /// for homeCore's own and for a record made before containment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contained: bool,
+    /// TCP ports its package asks to listen on (`plugin.toml` `listen`).
+    /// Like `topics`, kept where core writes so a plugin cannot add its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen: Vec<u16>,
+    /// Device files its package asks for (`plugin.toml` `devices`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
 }
 
 impl ManagedRecord {
@@ -212,6 +225,19 @@ impl ManagedPluginStore {
                 return Ok(false);
             };
             rec.enabled = enabled;
+        }
+        self.persist().map(|()| true)
+    }
+
+    /// Turn containment on or off for an installed plugin. `false` when the
+    /// id isn't a managed record: only an installed package has one.
+    pub fn set_contained(&self, id: &str, contained: bool) -> std::io::Result<bool> {
+        {
+            let mut doc = self.doc.write().unwrap();
+            let Some(rec) = doc.records.iter_mut().find(|r| r.id == id) else {
+                return Ok(false);
+            };
+            rec.contained = contained;
         }
         self.persist().map(|()| true)
     }
@@ -473,6 +499,47 @@ mod tests {
         assert_eq!(reloaded.enabled_of("plugin.static"), None);
     }
 
+    /// Containment and what a package asks for are kept across a restart,
+    /// and a list written before containment reads as "not contained":
+    /// nothing already installed changes how it runs.
+    #[test]
+    fn containment_survives_a_reload_and_older_records_are_not_contained() {
+        let dir = tmp_dir();
+        std::fs::write(
+            dir.join("managed.toml"),
+            "[[managed]]\nid = \"plugin.old\"\nsource = \"local\"\npublisher = \"local\"\n",
+        )
+        .unwrap();
+        let store = ManagedPluginStore::load(dir.clone());
+        assert!(!store.record("plugin.old").unwrap().contained);
+
+        store
+            .install(ManagedRecord {
+                id: "plugin.shelly".into(),
+                source: "local".into(),
+                contained: true,
+                listen: vec![8123],
+                devices: vec!["/dev/ttyUSB0".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let reloaded = ManagedPluginStore::load(dir.clone());
+        let rec = reloaded.record("plugin.shelly").unwrap();
+        assert!(rec.contained);
+        assert_eq!(rec.listen, vec![8123]);
+        assert_eq!(rec.devices, vec!["/dev/ttyUSB0".to_string()]);
+
+        assert!(reloaded.set_contained("plugin.shelly", false).unwrap());
+        assert!(
+            !reloaded.set_contained("plugin.static", true).unwrap(),
+            "not a managed record"
+        );
+        let again = ManagedPluginStore::load(dir);
+        assert!(!again.record("plugin.shelly").unwrap().contained);
+        // Turning it off keeps what it asks for, for when it is turned on.
+        assert_eq!(again.record("plugin.shelly").unwrap().listen, vec![8123]);
+    }
+
     #[test]
     fn install_clears_tombstone_and_records_the_plugin() {
         let dir = tmp_dir();
@@ -492,6 +559,9 @@ mod tests {
                 enabled: true,
                 installed_at: "2026-07-16".into(),
                 topics: Vec::new(),
+                contained: false,
+                listen: Vec::new(),
+                devices: Vec::new(),
             })
             .unwrap();
 

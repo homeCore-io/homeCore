@@ -1497,6 +1497,9 @@ async fn main() -> Result<()> {
                         ui: None,
                         notices: Vec::new(),
                         installed_version: None,
+                        contained: false,
+                        containment: None,
+                        asks: hc_api::PluginAsks::default(),
                     });
             }
             // Stamp installed_version from what core keeps on disk — the
@@ -1509,6 +1512,12 @@ async fn main() -> Result<()> {
                 if let Some(pr) = map.get_mut(&p.id) {
                     if let Some(v) = managed_plugins.installed_version(&p.id, &p.binary) {
                         pr.installed_version = Some(v);
+                    }
+                    // Whether it runs contained, and what its package asks
+                    // for: an installed package's record says. A plugin
+                    // listed in homecore.toml by hand runs as it always has.
+                    if let Some(rec) = managed_plugins.record(&p.id) {
+                        pr.contain_as(&rec);
                     }
                 }
             }
@@ -1532,6 +1541,11 @@ async fn main() -> Result<()> {
                     binary: PathBuf::from(&p.binary),
                     config: PathBuf::from(effective_config(p)),
                     enabled: p.enabled,
+                    data_dir: hc_api::plugin_install::plugin_data_dir(
+                        &install_base.join("plugins"),
+                        &p.id,
+                    ),
+                    probe: hc_sandbox::probe,
                 })
                 .collect();
             plugin_manager::spawn_all(
@@ -1552,6 +1566,7 @@ async fn main() -> Result<()> {
         let cmds = plugin_commands.clone();
         let bus = pub_bus.clone();
         let sd = shutdown_rx.clone();
+        let plugins_dir = install_base.join("plugins");
         tokio::spawn(async move {
             while let Some(req) = plugin_spawn_rx.recv().await {
                 info!(
@@ -1561,10 +1576,12 @@ async fn main() -> Result<()> {
                 );
                 plugin_manager::spawn_one(
                     plugin_manager::PluginProcess {
+                        data_dir: hc_api::plugin_install::plugin_data_dir(&plugins_dir, &req.id),
                         id: req.id,
                         binary: PathBuf::from(req.binary),
                         config: PathBuf::from(req.config),
                         enabled: req.enabled,
+                        probe: hc_sandbox::probe,
                     },
                     plugins.clone(),
                     cmds.clone(),

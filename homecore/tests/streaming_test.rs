@@ -613,6 +613,9 @@ async fn boot_http_harness() -> Result<HttpHarness> {
                 ui: None,
                 notices: Vec::new(),
                 installed_version: None,
+                contained: false,
+                containment: None,
+                asks: hc_api::PluginAsks::default(),
             },
         );
     }

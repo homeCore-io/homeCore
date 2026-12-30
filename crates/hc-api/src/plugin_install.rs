@@ -59,6 +59,54 @@ pub struct PluginManifest {
     /// copy of the package owns each with its mark (`espresense-2`).
     #[serde(default)]
     pub topics: Vec<String>,
+    /// TCP ports it listens on (an Ecowitt receiver's 8090; `0` for "a free
+    /// port the system picks"). A contained plugin may listen on these and no
+    /// others; the admin is shown them at install.
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    /// Device files it opens (`/dev/ttyUSB0` for a radio stick). A contained
+    /// plugin may open these and no others under `/dev`.
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+/// The most ports or devices one package may ask for: more is a mistake or
+/// an attempt to ask for everything.
+const MAX_ASKS: usize = 32;
+
+/// Refuse a package whose `listen` or `devices` is not what those are.
+pub fn check_asks(listen: &[u16], devices: &[String]) -> Result<()> {
+    if listen.len() > MAX_ASKS {
+        bail!(
+            "plugin.toml: `listen` names {} ports; at most {MAX_ASKS}",
+            listen.len()
+        );
+    }
+    if devices.len() > MAX_ASKS {
+        bail!(
+            "plugin.toml: `devices` names {} devices; at most {MAX_ASKS}",
+            devices.len()
+        );
+    }
+    if let Some(bad) = devices.iter().find(|d| !hc_sandbox::valid_device_path(d)) {
+        bail!(
+            "plugin.toml: `devices` entry {bad:?} is not a device: it must be a file under              /dev, named in full (/dev/ttyUSB0)"
+        );
+    }
+    Ok(())
+}
+
+/// The folder under `plugins/<id>/` that is a contained plugin's own to
+/// write in: what it keeps, its logs, and `tmp/`. Beside its version
+/// folders, so an uninstall takes it and an update does not
+/// ([`remove_old_versions`]).
+pub const DATA_DIR_NAME: &str = "data";
+
+/// A plugin's private folder: `<plugins_dir>/<id>/data`.
+pub fn plugin_data_dir(plugins_dir: &Path, id: &str) -> PathBuf {
+    plugins_dir
+        .join(crate::plugin_config_store::slug(id))
+        .join(DATA_DIR_NAME)
 }
 
 /// Where + how core installs plugins. Built once from config in `main.rs` and
@@ -112,6 +160,13 @@ impl InstallOrigin {
             publisher: "local".into(),
             expected_id: None,
         }
+    }
+
+    /// Whether a package from here runs contained unless an admin says
+    /// otherwise: everything that did not come from homeCore's own registry,
+    /// which today is an uploaded package.
+    pub fn contained_by_default(&self) -> bool {
+        self.source != "registry"
     }
 }
 
@@ -401,7 +456,14 @@ pub fn install_from_archive(
             manifest.binary
         );
     }
+    if manifest.version == DATA_DIR_NAME {
+        bail!(
+            "plugin.toml: `version` {:?} is not a version",
+            manifest.version
+        );
+    }
     crate::topic_access::check_branches(&manifest.topics)?;
+    check_asks(&manifest.listen, &manifest.devices)?;
     if let Some(expected) = origin.expected_id.as_deref() {
         if manifest.id != expected {
             bail!(
@@ -511,6 +573,15 @@ pub fn install_from_archive(
         enabled: true,
         installed_at: String::new(), // stamped by the caller (no clock here)
         topics,
+        // The caller keeps an admin's earlier choice over this default.
+        contained: origin.contained_by_default(),
+        listen: {
+            let mut ports = manifest.listen.clone();
+            ports.sort_unstable();
+            ports.dedup();
+            ports
+        },
+        devices: manifest.devices.clone(),
     };
 
     Ok(InstallOutcome { record, reinstall })
@@ -574,7 +645,8 @@ pub fn remove_old_versions(ctx: &InstallContext, record: &ManagedRecord) -> Vec<
         };
         let name = entry.file_name();
         // A link is not followed: only a real folder here is an old version.
-        if name == keep || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        // The plugin's private folder is no version: it outlives them all.
+        if name == keep || name == DATA_DIR_NAME || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         let path = entry.path();
@@ -856,6 +928,108 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// A package says which ports it listens on and which devices it opens;
+    /// both go on its record, and an uploaded package is contained.
+    #[test]
+    fn what_a_package_asks_for_goes_on_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let archive = archive_with(
+            dir.path(),
+            "id = \"plugin.shelly\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\n\
+             listen = [8123, 0, 8123]\ndevices = [\"/dev/ttyUSB0\"]\n",
+        );
+        let got =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert_eq!(got.record.listen, vec![0, 8123]);
+        assert_eq!(got.record.devices, vec!["/dev/ttyUSB0".to_string()]);
+        assert!(got.record.contained, "an uploaded package runs contained");
+
+        // One that asks for nothing asks for nothing.
+        let plain = archive_with(
+            dir.path(),
+            "id = \"plugin.plain\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\n",
+        );
+        let got = install_from_archive(&plain, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert!(got.record.listen.is_empty() && got.record.devices.is_empty());
+    }
+
+    /// homeCore's own packages run as they always have.
+    #[test]
+    fn a_registry_package_is_not_contained_and_an_uploaded_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let archive = archive_with(
+            dir.path(),
+            "id = \"plugin.demo\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\n",
+        );
+        let origin = InstallOrigin::registry("plugin.demo", "prod-1");
+        let got = install_from_archive(&archive, &ctx, &origin, &admit_any).unwrap();
+        assert!(!got.record.contained);
+        assert!(!origin.contained_by_default());
+        assert!(InstallOrigin::local().contained_by_default());
+    }
+
+    /// "Devices" that are not devices would open someone's files to it.
+    #[test]
+    fn a_package_cannot_ask_for_a_folder_as_a_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        for bad in [
+            "/home",
+            "/dev/../etc",
+            "/etc/passwd",
+            "ttyUSB0",
+            "/dev",
+            "/",
+        ] {
+            let archive = archive_with(
+                dir.path(),
+                &format!(
+                    "id = \"plugin.bad\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\n\
+                     devices = [\"{bad}\"]\n"
+                ),
+            );
+            let err = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} was accepted as a device"));
+            assert!(format!("{err:#}").contains("not a device"), "{err:#}");
+            assert!(!ctx.plugins_dir.join("plugin.bad").exists());
+        }
+        // Nor a version folder named for the private folder.
+        let archive = archive_with(
+            dir.path(),
+            "id = \"plugin.bad\"\nversion = \"data\"\nbinary = \"hc-demo\"\n",
+        );
+        assert!(install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).is_err());
+    }
+
+    /// An update removes the versions before it, never what the plugin keeps.
+    #[test]
+    fn an_update_keeps_the_plugin_s_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let home = ctx.plugins_dir.join("plugin.demo");
+        for v in ["0.1.0", "0.2.0"] {
+            std::fs::create_dir_all(home.join(v)).unwrap();
+        }
+        let data = plugin_data_dir(&ctx.plugins_dir, "plugin.demo");
+        assert_eq!(data, home.join("data"));
+        std::fs::create_dir_all(data.join("tmp")).unwrap();
+        std::fs::write(data.join("kept.json"), "{}").unwrap();
+        let record = ManagedRecord {
+            id: "plugin.demo".into(),
+            version: "0.2.0".into(),
+            binary: home.join("0.2.0").join("hc-demo").display().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            remove_old_versions(&ctx, &record),
+            vec!["0.1.0".to_string()]
+        );
+        assert!(data.join("kept.json").exists());
     }
 
     fn ctx(root: &Path) -> InstallContext {

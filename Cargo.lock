@@ -1413,6 +1413,7 @@ dependencies = [
  "hc-logging",
  "hc-mqtt-client",
  "hc-notify",
+ "hc-sandbox",
  "hc-scripting",
  "hc-state",
  "hc-time",
@@ -1899,6 +1900,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hc-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "hc-scripting"
 version = "0.1.4"
 dependencies = [
@@ -2146,6 +2155,7 @@ dependencies = [
  "hc-logging",
  "hc-mqtt-client",
  "hc-notify",
+ "hc-sandbox",
  "hc-state",
  "hc-time",
  "hc-topic-map",

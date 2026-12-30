@@ -6721,6 +6721,16 @@ pub async fn install_plugin(
     if let Some(was) = mp.enabled_of(&record.id) {
         record.enabled = was;
     }
+    // An update from the same publisher runs as the one before it did: an
+    // admin who turned containment off (or a plugin installed before there
+    // was any) is not put back under it by an update. A new publisher starts
+    // from its own default.
+    if let Some(before) = mp
+        .record(&record.id)
+        .filter(|r| r.publisher == record.publisher)
+    {
+        record.contained = before.contained;
+    }
     if let Err(e) = mp.install(record.clone()) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6771,6 +6781,7 @@ pub async fn install_plugin(
         // turned off would keep saying it.
         entry.notices.retain(|n| n.code != "needs_reinstall");
         entry.enabled = record.enabled;
+        entry.contain_as(&record);
     }
     // Already supervised (reinstall / upgrade) → Restart relaunches the new
     // binary (the supervisor reads binary/config from the record). Fresh install
@@ -6839,6 +6850,8 @@ pub async fn install_plugin(
             "binary": record.binary,
             "config": record.config,
             "reinstall": outcome.reinstall,
+            "contained": record.contained,
+            "asks": { "listen": record.listen, "devices": record.devices },
             "activated": activated,
             "note": if activated {
                 "installed and activated"
@@ -7425,6 +7438,118 @@ async fn restart_on_runtime(
     }
 }
 
+/// Turn containment on or off for one installed plugin (`PATCH /plugins/{id}`
+/// `{"contained": bool}`), save it, and restart the plugin if it is running
+/// so the change holds from now.
+async fn set_plugin_contained(
+    s: &AppState,
+    claims: &hc_auth::Claims,
+    id: &str,
+    value: &Value,
+) -> Result<(), Box<axum::response::Response>> {
+    let refuse = |code: StatusCode, why: String| {
+        Box::new((code, Json(json!({ "error": why }))).into_response())
+    };
+    let Some(contained) = value.as_bool() else {
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "`contained` is true or false".into(),
+        ));
+    };
+    if !claims.is_admin() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "only an admin can turn a plugin's containment on or off".into(),
+        ));
+    }
+    let Some(mp) = s.managed_plugins.clone() else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "installed plugins are not kept on this server".into(),
+        ));
+    };
+    if !s.plugins.read().await.contains_key(id) {
+        return Err(refuse(StatusCode::NOT_FOUND, "plugin not found".into()));
+    }
+    let Some(before) = mp.record(id) else {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            "containment is for plugins installed as packages; this one is set up in \
+             homecore.toml by hand or runs on a plugin runtime"
+                .into(),
+        ));
+    };
+    if before.contained == contained {
+        return Ok(());
+    }
+    match mp.set_contained(id, contained) {
+        Ok(true) => {}
+        Ok(false) => return Err(refuse(StatusCode::NOT_FOUND, "plugin not found".into())),
+        Err(e) => {
+            return Err(refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not save the change, so nothing was changed: {e}"),
+            ))
+        }
+    }
+    let by = audit::entry_from_claims(claims, "").actor_label;
+    if contained {
+        tracing::warn!(
+            plugin_id = %id,
+            by = %by,
+            "{by} turned containment on for {id}: from its next start it is kept to its own \
+             folder. It is restarted now if it is running"
+        );
+    } else {
+        tracing::warn!(
+            plugin_id = %id,
+            by = %by,
+            publisher = %before.publisher,
+            "{by} turned containment off for {id}: it now runs with everything homeCore's own \
+             user can reach, including homeCore's settings and other plugins' files. It is \
+             restarted now if it is running"
+        );
+    }
+    {
+        let mut map = s.plugins.write().await;
+        if let Some(rec) = map.get_mut(id) {
+            rec.contained = contained;
+            if !contained {
+                rec.containment = None;
+                rec.notices.retain(|n| n.code != crate::CANNOT_CONTAIN);
+            }
+        }
+    }
+    let mut audit_e = audit::entry_from_claims(
+        claims,
+        if contained {
+            "plugin.contained"
+        } else {
+            "plugin.uncontained"
+        },
+    )
+    .with_target("plugin", id.to_string());
+    audit_e.detail = json!({ "contained": contained });
+    audit::emit(s, audit_e).await;
+    // A running one restarts under the new rule, and one waiting because it
+    // could not be contained gets its start. A stopped one stays stopped.
+    let cmds = s.plugin_commands.read().await;
+    if let Some(tx) = cmds.get(id) {
+        if tx
+            .send(crate::PluginCommand::RestartIfRunning)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                plugin_id = %id,
+                "Containment for {id} was changed and saved, but its supervisor is gone, so it \
+                 was not restarted; the change holds from its next start"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn patch_plugin(
     State(s): State<AppState>,
     PluginsWrite(claims): PluginsWrite,
@@ -7481,6 +7606,27 @@ pub async fn patch_plugin(
             return (
                 StatusCode::OK,
                 Json(json!({ "plugin_id": id, "display_name": mp.name_of(&id) })),
+            )
+                .into_response();
+        }
+    }
+    // Containment: kept to its own folder, or not. An admin's choice alone:
+    // turning it off lets the plugin read everything homeCore can.
+    if let Some(value) = body.get("contained") {
+        match set_plugin_contained(&s, &claims, &id, value).await {
+            Ok(()) => {}
+            Err(refused) => return *refused,
+        }
+        if body.as_object().is_some_and(|o| o.len() == 1) {
+            let map = s.plugins.read().await;
+            let rec = map.get(&id);
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "plugin_id": id,
+                    "contained": rec.is_some_and(|r| r.contained),
+                    "containment": rec.and_then(|r| r.containment),
+                })),
             )
                 .into_response();
         }
@@ -14000,5 +14146,237 @@ mod refused_and_kept_tests {
                 .unwrap();
             assert_eq!(kept.attributes["above"], json!(above), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::route_tests::{app, call};
+    use super::*;
+    use crate::managed_plugins::{ManagedPluginStore, ManagedRecord};
+
+    /// A router whose state keeps installed plugins, with one uploaded
+    /// (contained) plugin and one from the registry, both supervised.
+    async fn with_plugins() -> (
+        axum::Router,
+        String,
+        AppState,
+        std::sync::Arc<ManagedPluginStore>,
+        tokio::sync::mpsc::Receiver<crate::PluginCommand>,
+        tempfile::TempDir,
+    ) {
+        let (_, token, state, dir) = app().await;
+        let mp = std::sync::Arc::new(ManagedPluginStore::load(dir.path().join("plugins")));
+        let state = state.with_managed_plugins(mp.clone());
+        let uploaded = ManagedRecord {
+            id: "plugin.shelly".into(),
+            source: "local".into(),
+            publisher: "local".into(),
+            version: "0.1.0".into(),
+            enabled: true,
+            contained: true,
+            listen: vec![8123],
+            devices: vec!["/dev/ttyUSB0".into()],
+            ..Default::default()
+        };
+        let official = ManagedRecord {
+            id: "plugin.hue".into(),
+            source: "registry".into(),
+            publisher: "prod-1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for rec in [&uploaded, &official] {
+            mp.install(rec.clone()).unwrap();
+            let mut live =
+                crate::PluginRecord::managed_seed(rec.id.clone(), None, None, true, None);
+            live.contain_as(rec);
+            state.plugins.write().await.insert(rec.id.clone(), live);
+        }
+        // Declared by hand: a live record with no installed record behind it.
+        state.plugins.write().await.insert(
+            "plugin.byhand".into(),
+            crate::PluginRecord::managed_seed("plugin.byhand".into(), None, None, true, None),
+        );
+        state
+            .plugin_commands
+            .write()
+            .await
+            .insert("plugin.shelly".into(), tx);
+        (
+            crate::router(state.clone(), None),
+            token,
+            state,
+            mp,
+            rx,
+            dir,
+        )
+    }
+
+    /// The list and the single record say whether a plugin is contained,
+    /// what is enforced, and what its package asks for.
+    #[tokio::test]
+    async fn a_plugin_s_record_shows_its_containment() {
+        let (app, token, s, _mp, _rx, _dir) = with_plugins().await;
+        s.plugins
+            .write()
+            .await
+            .get_mut("plugin.shelly")
+            .unwrap()
+            .containment = Some(crate::Containment {
+            files: true,
+            listening: false,
+        });
+
+        let (st, one) = call(&app, &token, "GET", "/api/v1/plugins/plugin.shelly", None).await;
+        assert_eq!(st, StatusCode::OK, "{one}");
+        assert_eq!(one["contained"], json!(true));
+        assert_eq!(
+            one["containment"],
+            json!({ "files": true, "listening": false })
+        );
+        assert_eq!(
+            one["asks"],
+            json!({ "listen": [8123], "devices": ["/dev/ttyUSB0"] })
+        );
+
+        let (st, list) = call(&app, &token, "GET", "/api/v1/plugins", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let of = |id: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["plugin_id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(of("plugin.shelly")["contained"], json!(true));
+        let hue = of("plugin.hue");
+        assert_eq!(hue["contained"], json!(false));
+        assert_eq!(hue["containment"], Value::Null);
+        assert_eq!(hue["asks"], json!({ "listen": [], "devices": [] }));
+    }
+
+    /// An admin turns containment off: it is saved, the live record follows,
+    /// a notice that it could not be contained goes, and the plugin is
+    /// restarted (if running). Turning it on again does the same.
+    #[tokio::test]
+    async fn an_admin_turns_containment_off_and_the_plugin_restarts() {
+        let (app, token, s, mp, mut rx, _dir) = with_plugins().await;
+        s.plugins
+            .write()
+            .await
+            .get_mut("plugin.shelly")
+            .unwrap()
+            .notices
+            .push(hc_types::PluginNotice::error(
+                crate::CANNOT_CONTAIN,
+                "not started",
+            ));
+        let patch = |body: Value| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                call(
+                    &app,
+                    &token,
+                    "PATCH",
+                    "/api/v1/plugins/plugin.shelly",
+                    Some(body),
+                )
+                .await
+            }
+        };
+
+        let (st, body) = patch(json!({ "contained": false })).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["contained"], json!(false));
+        assert!(!mp.record("plugin.shelly").unwrap().contained);
+        {
+            let map = s.plugins.read().await;
+            let rec = &map["plugin.shelly"];
+            assert!(!rec.contained);
+            assert!(rec.notices.is_empty(), "the notice stayed");
+            // What it asks for is kept for when it is contained again.
+            assert_eq!(rec.asks.listen, vec![8123]);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::PluginCommand::RestartIfRunning)
+        ));
+        // Saved: a restart of homeCore reads the same.
+        let reloaded = ManagedPluginStore::load(_dir.path().join("plugins"));
+        assert!(!reloaded.record("plugin.shelly").unwrap().contained);
+
+        // The same again changes nothing and restarts nothing.
+        let (st, _) = patch(json!({ "contained": false })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(rx.try_recv().is_err(), "an unchanged setting restarted it");
+
+        let (st, body) = patch(json!({ "contained": true })).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(mp.record("plugin.shelly").unwrap().contained);
+        assert!(s.plugins.read().await["plugin.shelly"].contained);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::PluginCommand::RestartIfRunning)
+        ));
+
+        let (st, body) = patch(json!({ "contained": "no" })).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    /// Only an admin may, and only for an installed package.
+    #[tokio::test]
+    async fn containment_is_an_admin_s_to_change() {
+        let (app, admin, s, mp, mut rx, _dir) = with_plugins().await;
+        for role in [hc_auth::Role::User, hc_auth::Role::ReadOnly] {
+            let user = hc_auth::user::User {
+                id: uuid::Uuid::new_v4(),
+                username: format!("{role:?}").to_lowercase(),
+                password_hash: String::new(),
+                role,
+                created_at: chrono::Utc::now(),
+                token_version: 0,
+                pin_hash: None,
+            };
+            s.store.create_user(&user).await.unwrap();
+            let token = s
+                .jwt
+                .issue(&user.id.to_string(), &user.username, role, 0)
+                .unwrap();
+            let (st, body) = call(
+                &app,
+                &token,
+                "PATCH",
+                "/api/v1/plugins/plugin.shelly",
+                Some(json!({ "contained": false })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{role:?}: {body}");
+        }
+        assert!(mp.record("plugin.shelly").unwrap().contained);
+        assert!(s.plugins.read().await["plugin.shelly"].contained);
+        assert!(rx.try_recv().is_err(), "a refused change restarted it");
+
+        // A plugin set up by hand has no installed record to contain.
+        let (st, body) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.byhand",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        let (st, _) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.nobody",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
     }
 }
