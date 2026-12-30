@@ -436,12 +436,14 @@ pub fn alerts(
 /// one of its alert topics begins the notice's code (hc-hue's
 /// `bridge_unreachable` alert, for its `bridge_unreachable_<bridge>` notice).
 fn says_so_itself(plugins: &PluginAlerts, plugin_id: &str, code: &str) -> bool {
-    plugins
-        .reported
-        .values()
-        .filter(|r| r.plugin_id == plugin_id)
-        .flat_map(|r| &r.alerts)
-        .any(|a| code.starts_with(a.topic.as_str()))
+    // A stopped plugin's own alerts are not shown, so they say nothing.
+    !plugins.stopped.contains(plugin_id)
+        && plugins
+            .reported
+            .values()
+            .filter(|r| r.plugin_id == plugin_id)
+            .flat_map(|r| &r.alerts)
+            .any(|a| code.starts_with(a.topic.as_str()))
 }
 
 #[cfg(test)]

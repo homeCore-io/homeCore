@@ -80,6 +80,10 @@ use crate::{audit, auth_middleware::AuthUser, AppState};
 #[derive(Clone)]
 pub struct BackupPaths {
     pub state_db_path: PathBuf,
+    /// The open state database, so a backup copies it as of one commit
+    /// ([`hc_state::state_snapshot`]). `None` where nothing has it open: at
+    /// start, when a staged restore is put in place.
+    pub state_db: Option<hc_state::state_snapshot::StateDb>,
     pub history_db_path: PathBuf,
     /// Whether the archive holds the history. A backup made only to undo a
     /// change that leaves history alone (or changes it reversibly) skips it:
@@ -581,7 +585,7 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
         .last_modified_time(taken);
 
     // ── Databases ──────────────────────────────────────────────────────────
-    add_file(&mut zip, &paths.state_db_path, "state.redb", opts)?;
+    add_state_db(&mut zip, paths, opts)?;
     if paths.with_history {
         add_history(&mut zip, &paths.history_db_path, opts)?;
     }
@@ -744,7 +748,7 @@ impl Drop for SnapshotFile {
             Err(e) => warn!(
                 path = %self.0.display(),
                 error = %e,
-                "Could not remove {}, the history snapshot of a finished backup ({e}); remove it by hand to free the space",
+                "Could not remove {}, the snapshot of a finished backup ({e}); remove it by hand to free the space",
                 self.0.display()
             ),
         }
@@ -777,7 +781,7 @@ fn remove_stale_snapshots(history: &Path) {
             warn!(
                 path = %dir.display(),
                 error = %e,
-                "Could not list {} to look for history snapshots left by an earlier backup ({e}); the backup goes on, and any left there stay until the next one",
+                "Could not list {} to look for snapshots left by an earlier backup ({e}); the backup goes on, and any left there stay until the next one",
                 dir.display()
             );
             return;
@@ -794,18 +798,83 @@ fn remove_stale_snapshots(history: &Path) {
         match std::fs::remove_file(entry.path()) {
             Ok(()) => info!(
                 path = %entry.path().display(),
-                "Removed {}, a history snapshot left behind by a backup that never finished",
+                "Removed {}, a snapshot left behind by a backup that never finished",
                 entry.path().display()
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!(
                 path = %entry.path().display(),
                 error = %e,
-                "Could not remove {}, a history snapshot left behind by a backup that never finished ({e}); remove it by hand to free the space",
+                "Could not remove {}, a snapshot left behind by a backup that never finished ({e}); remove it by hand to free the space",
                 entry.path().display()
             ),
         }
     }
+}
+
+/// The state database, as it stood after one commit.
+///
+/// It used to be read like any other file, while homeCore went on committing
+/// to it. redb keeps the pages of one commit back and no more, so two commits
+/// during the read (the device flush every second, a plugin registering its
+/// devices) left an archive whose state database did not open, or opened
+/// empty: a backup that could not be restored, found out at the restore.
+///
+/// With the database open here, it is copied beside itself with writes held
+/// off, and the copy goes in the archive. Unlike the history, there is no
+/// falling back to the raw file: a copy that can't be made fails the backup,
+/// which is said, where a torn one is not.
+fn add_state_db<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    paths: &BackupPaths,
+    opts: SimpleFileOptions,
+) -> anyhow::Result<()> {
+    let Some(db) = &paths.state_db else {
+        // Nothing has it open (a test, a tool): the file is at rest.
+        return add_file(zip, &paths.state_db_path, "state.redb", opts);
+    };
+    remove_stale_snapshots(&paths.state_db_path);
+    let snap = SnapshotFile::beside(&paths.state_db_path);
+    db.copy_to(&snap.0).map_err(|e| {
+        anyhow::anyhow!(
+            "could not copy the state database {} for the backup: {e:#}",
+            paths.state_db_path.display()
+        )
+    })?;
+    add_file(zip, &snap.0, "state.redb", opts)
+}
+
+/// Refuse an archive whose state database does not open, or opens empty,
+/// before it replaces a working one. `entry` is the archive's `state.redb`.
+///
+/// A backup made before the state database was copied safely
+/// ([`add_state_db`]) can hold a torn one. Restoring it put a file homeCore
+/// could not open in the live database's place, and the house did not start.
+fn check_state_db<R: Read>(paths: &BackupPaths, entry: &mut R) -> anyhow::Result<()> {
+    let dir = paths
+        .state_db_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", dir.display()))?;
+    // Written out to be opened, and gone when dropped.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "could not make a file in {} to check the backup's state database: {e}",
+            dir.display()
+        )
+    })?;
+    std::io::copy(entry, &mut tmp).map_err(|e| {
+        anyhow::anyhow!("could not read the backup's state database to check it: {e}")
+    })?;
+    tmp.flush()?;
+    hc_state::state_snapshot::check_opens(tmp.path()).map_err(|e| {
+        anyhow::anyhow!(
+            "this backup's state database is damaged ({e:#}), so it is not restored and \
+             everything stays as it is. Restore another backup"
+        )
+    })
 }
 
 /// The history database, as a consistent, compacted snapshot: the file
@@ -1339,13 +1408,14 @@ fn plan_restore_from<R: Read + Seek>(
         taken_at: None,
     };
     for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
+        let mut file = archive.by_index(i)?;
         let Some(name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
             plan.skipped.push(format!("unsafe path at index {i}"));
             continue;
         };
         let name_str = name.display().to_string();
         if name_str == "state.redb" {
+            check_state_db(paths, &mut file)?;
             // Backups from before entries were stamped say 1980: unknown.
             plan.taken_at = file
                 .last_modified()
@@ -1424,7 +1494,40 @@ fn stage_file(paths: &BackupPaths, src: &Path) -> anyhow::Result<()> {
 /// could not be applied, as `restore-failed.zip`: not tried again either (a
 /// start must never loop on a bad archive), but not named as if it had worked.
 pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::Value>> {
-    let pending = paths.pending();
+    apply_pending_at(paths, &paths.pending())
+}
+
+/// The `homecore.toml` a staged restore carries, if one is staged and has
+/// one: the paths in it are where this start will look for the databases and
+/// rules once it is restored, so they are where the restore must put them
+/// ([`apply_pending_at`]).
+pub fn pending_config(paths: &BackupPaths) -> Option<String> {
+    let file = std::fs::File::open(paths.pending()).ok()?;
+    // An archive that can't be read is said by `apply_pending`, which fails on it.
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let mut text = String::new();
+    archive
+        .by_name("config/homecore.toml")
+        .ok()?
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// [`apply_pending`], with the staged archive's own place given: `pending` is
+/// where it was staged (beside the state database of the config in use when
+/// it was uploaded), `paths` where its files go.
+///
+/// The two were one. A backup whose `homecore.toml` names other places for
+/// the databases or the rules (one from another machine, or from before they
+/// were moved) was put where the old config said; the start then went on
+/// with the restored config, opened whatever was at its paths, an old or
+/// empty database, and called the restore applied.
+pub fn apply_pending_at(
+    paths: &BackupPaths,
+    pending: &Path,
+) -> Option<anyhow::Result<serde_json::Value>> {
+    let pending = pending.to_path_buf();
     let file = match std::fs::File::open(&pending) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -1666,11 +1769,12 @@ mod tests {
         fs::create_dir_all(rules_dir.parent().unwrap()).unwrap();
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         fs::create_dir_all(&rules_dir).unwrap();
-        fs::write(&state_db, b"redb-bytes").unwrap();
+        write_state_db(&state_db, "redb-bytes");
         fs::write(&history_db, b"sqlite-bytes").unwrap();
         fs::write(&config_path, b"# core config\n").unwrap();
         BackupPaths {
             state_db_path: state_db,
+            state_db: None,
             history_db_path: history_db,
             with_history: true,
             config_path,
@@ -1682,6 +1786,31 @@ mod tests {
             calendars_dir: Some(dir.join("config/calendars")),
             kept: None,
         }
+    }
+
+    const MARK: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("mark");
+
+    /// A real state database at `path` (a restore opens the one it is given
+    /// before putting it in place), holding `mark` to tell it by.
+    fn write_state_db(path: &Path, mark: &str) {
+        let _ = fs::remove_file(path);
+        let db = redb::Database::create(path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(MARK).unwrap().insert("mark", mark).unwrap();
+        w.commit().unwrap();
+    }
+
+    /// The mark of the state database at `path`; what a file that is no
+    /// database holds instead, as text.
+    fn state_mark(path: &Path) -> String {
+        use redb::ReadableDatabase;
+        let Ok(db) = redb::Database::open(path) else {
+            return String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+        };
+        let r = db.begin_read().unwrap();
+        let t = r.open_table(MARK).unwrap();
+        let mark = t.get("mark").unwrap().unwrap().value().to_string();
+        mark
     }
 
     /// Every file under `dir`, by path relative to it, sorted.
@@ -2221,7 +2350,7 @@ mod tests {
             .expect("something was staged")
             .unwrap();
         assert!(done["restored"].as_array().unwrap().len() >= 4, "{done}");
-        assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"redb-bytes");
+        assert_eq!(state_mark(&paths.state_db_path), "redb-bytes");
         assert!(dst.path().join("config/calendars/bins.ics").exists());
         assert!(!paths.pending().exists());
         assert!(dst.path().join(APPLIED).exists());
@@ -2265,6 +2394,109 @@ mod tests {
             b"[[timers]]\nid = \"t\"\n"
         );
         assert!(dst.path().join("config/modes.toml").exists());
+    }
+
+    /// The state database was read like any other file while homeCore went
+    /// on committing to it, and a copy torn that way did not open. With the
+    /// database open, the archive holds a copy made with writes held off, and
+    /// the copy made beside the database is gone afterwards.
+    #[tokio::test]
+    async fn a_backup_of_the_open_state_database_holds_a_copy_that_opens() {
+        let dir = tempdir().unwrap();
+        let mut paths = make_paths(dir.path(), vec![]);
+        fs::remove_file(&paths.state_db_path).unwrap();
+        let store = hc_state::StateStore::open(
+            &paths.state_db_path.to_string_lossy(),
+            &dir.path().join("h/history.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        paths.state_db = Some(store.state_db());
+        paths.with_history = false;
+
+        let bytes = build_zip(&paths).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        check_state_db(&paths, &mut archive.by_name("state.redb").unwrap())
+            .expect("the archived state database opens");
+        let left: Vec<String> = files_under(dir.path())
+            .into_iter()
+            .filter(|f| f.contains("backup-snapshot"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A backup whose state database is torn (any made while homeCore was
+    /// busy, before backups copied it safely) was staged and put in place:
+    /// the house then had a state database it could not open.
+    #[test]
+    fn a_backup_whose_state_database_does_not_open_is_refused_and_nothing_changes() {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(&src_paths.state_db_path, b"torn").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let paths = make_paths(dst.path(), vec![]);
+        write_state_db(&paths.state_db_path, "live");
+        let e = format!("{:#}", plan_restore(&paths, &bytes).unwrap_err());
+        assert!(e.contains("state database is damaged"), "{e}");
+
+        // One staged all the same (by an older homeCore, say) is not applied.
+        fs::write(paths.pending(), &bytes).unwrap();
+        let e = apply_pending(&paths).expect("something was staged");
+        assert!(e.is_err(), "{e:?}");
+        assert_eq!(state_mark(&paths.state_db_path), "live");
+        assert_eq!(
+            fs::read(&paths.config_path).unwrap(),
+            b"# core config\n",
+            "nothing else was put in place either"
+        );
+        assert!(dst.path().join(FAILED).exists());
+        let left: Vec<String> = files_under(dst.path())
+            .into_iter()
+            .filter(|f| f.contains(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A backup whose homecore.toml keeps the databases somewhere else was
+    /// put where the config in use said, and the start then ran with the
+    /// restored config: on whatever was at its paths, not on what was restored.
+    #[test]
+    fn a_staged_restore_goes_where_its_own_config_says() {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(&src_paths.config_path, b"# from the backup\n").unwrap();
+        fs::write(src.path().join("rules/porch.ron"), b"(name: \"porch\")").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        // Staged beside the state database of the config in use.
+        let dst = tempdir().unwrap();
+        let host = make_paths(dst.path(), vec![]);
+        write_state_db(&host.state_db_path, "live");
+        fs::write(host.pending(), &bytes).unwrap();
+        assert_eq!(
+            pending_config(&host).as_deref(),
+            Some("# from the backup\n")
+        );
+
+        // The backup's config names other places.
+        let mut by_backup = host.clone();
+        by_backup.state_db_path = dst.path().join("elsewhere/state.redb");
+        by_backup.history_db_path = dst.path().join("elsewhere/history.db");
+        by_backup.rules_dir = dst.path().join("elsewhere/rules");
+        apply_pending_at(&by_backup, &host.pending())
+            .expect("something was staged")
+            .unwrap();
+        assert_eq!(state_mark(&by_backup.state_db_path), "redb-bytes");
+        assert!(by_backup.history_db_path.exists());
+        assert!(by_backup.rules_dir.join("porch.ron").exists());
+        assert_eq!(state_mark(&host.state_db_path), "live");
+        assert_eq!(fs::read(&host.config_path).unwrap(), b"# from the backup\n");
+        // Used up where it was staged, so it is not applied again.
+        assert!(!host.pending().exists());
+        assert!(dst.path().join(APPLIED).exists());
+        assert!(pending_config(&host).is_none());
     }
 
     /// A backup that fails part way leaves no half-written file behind.

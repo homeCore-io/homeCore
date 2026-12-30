@@ -264,6 +264,32 @@ impl StreamingRegistry {
         map.insert(request_id, entry);
     }
 
+    /// Reserve a slot unless `entry` is a one-at-a-time action that is
+    /// already running, in which case the running request's id comes back.
+    ///
+    /// One step, under one lock. Asking [`Self::active_single`] and then
+    /// calling [`Self::reserve`] let two requests sent together both find
+    /// the action free and both start it.
+    pub async fn try_reserve(
+        &self,
+        request_id: String,
+        entry: StreamingEntry,
+    ) -> Result<(), String> {
+        let mut map = self.inner.lock().await;
+        if matches!(entry.concurrency, Concurrency::Single) {
+            let running = map.iter().find(|(_, e)| {
+                e.plugin_id == entry.plugin_id
+                    && e.action_id == entry.action_id
+                    && matches!(e.concurrency, Concurrency::Single)
+            });
+            if let Some((active, _)) = running {
+                return Err(active.clone());
+            }
+        }
+        map.insert(request_id, entry);
+        Ok(())
+    }
+
     /// Release a slot on observed terminal, synthetic timeout, or plugin
     /// offline. Idempotent.
     pub async fn release(&self, request_id: &str) -> Option<StreamingEntry> {
@@ -508,6 +534,62 @@ mod tests {
         )
         .await;
         assert!(reg.active_single("p", "a").await.is_none());
+    }
+
+    /// Two requests for a one-at-a-time action sent together both found it
+    /// free (the look and the reservation were separate steps) and both
+    /// reached the plugin. However many ask at once, one gets the slot and
+    /// the rest are told which request holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_one_at_a_time_action_starts_once_however_many_ask_together() {
+        let reg = StreamingRegistry::new();
+        let mut asks = Vec::new();
+        for n in 0..32 {
+            let reg = reg.clone();
+            asks.push(tokio::spawn(async move {
+                reg.try_reserve(
+                    format!("r-{n}"),
+                    StreamingEntry {
+                        plugin_id: "p".into(),
+                        action_id: "a".into(),
+                        concurrency: Concurrency::Single,
+                    },
+                )
+                .await
+            }));
+        }
+        let mut won = Vec::new();
+        let mut busy = Vec::new();
+        for (n, ask) in asks.into_iter().enumerate() {
+            match ask.await.unwrap() {
+                Ok(()) => won.push(format!("r-{n}")),
+                Err(active) => busy.push(active),
+            }
+        }
+        assert_eq!(won.len(), 1, "{won:?}");
+        assert_eq!(busy.len(), 31);
+        assert!(busy.iter().all(|active| *active == won[0]), "{busy:?}");
+        // Another action, and one that may run many times, are not held up.
+        for (rid, action, concurrency) in [
+            ("o-1", "other", Concurrency::Single),
+            ("m-1", "many", Concurrency::Multi),
+            ("m-2", "many", Concurrency::Multi),
+        ] {
+            let entry = StreamingEntry {
+                plugin_id: "p".into(),
+                action_id: action.into(),
+                concurrency,
+            };
+            assert!(reg.try_reserve(rid.into(), entry).await.is_ok(), "{rid}");
+        }
+        // Once it ends, it can be started again.
+        reg.release(&won[0]).await;
+        let again = StreamingEntry {
+            plugin_id: "p".into(),
+            action_id: "a".into(),
+            concurrency: Concurrency::Single,
+        };
+        assert!(reg.try_reserve("r-next".into(), again).await.is_ok());
     }
 }
 

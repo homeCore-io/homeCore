@@ -93,6 +93,40 @@ pub fn unreadable(file: String, e: &anyhow::Error) -> ConfigProblem {
     }
 }
 
+/// The profiles whose instance is also a plugin's: one problem per file.
+///
+/// A profile's devices are `<instance>.<local id>` and it relays every
+/// command on `homecore/devices/<instance>/…`. In a plugin's instance (the
+/// Zigbee2MQTT profile used `zigbee`, which is the Zigbee plugin's) each
+/// command to the plugin's devices was sent a second time by the profile,
+/// and the profile's devices were filed among the plugin's. Nothing said so.
+pub fn profile_instance_problems<'a>(
+    files: &[crate::profiles::ProfileFileStatus],
+    plugin_ids: impl Iterator<Item = &'a str>,
+) -> Vec<ConfigProblem> {
+    let plugins: BTreeMap<&str, &str> = plugin_ids
+        .map(|id| (hc_types::device_id::instance_of(id), id))
+        .collect();
+    files
+        .iter()
+        .filter_map(|f| {
+            let instance = f.instance.as_deref()?;
+            let plugin = plugins.get(instance)?;
+            Some(ConfigProblem {
+                file: f.file.clone(),
+                entry: String::new(),
+                what: "profile".into(),
+                problem: format!(
+                    "its instance `{instance}` is also the plugin {plugin}'s, so commands to that plugin's devices are sent twice and the profile's devices are mixed with the plugin's"
+                ),
+                fix: format!(
+                    "give the profile another `instance` (not `{instance}`), or turn the profile off"
+                ),
+            })
+        })
+        .collect()
+}
+
 /// `path`'s file name, else `fallback`.
 pub fn file_name(path: &Path, fallback: &str) -> String {
     path.file_name()
@@ -161,6 +195,55 @@ fn capitalised(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Zigbee2MQTT profile's instance was `zigbee`, the Zigbee plugin's
+    /// own. With both on, the profile relayed every command to the plugin's
+    /// devices a second time, and nothing said the two were in each other's
+    /// way.
+    #[test]
+    fn a_profile_in_a_plugin_s_instance_is_a_problem() {
+        let file = |file: &str, instance: Option<&str>| crate::profiles::ProfileFileStatus {
+            file: file.into(),
+            name: instance.map(|_| "p".into()),
+            description: None,
+            instance: instance.map(Into::into),
+            shipped: false,
+            differs_from_shipped: false,
+            error: None,
+        };
+        let files = [
+            file("zigbee2mqtt.toml", Some("zigbee")),
+            file("tasmota.toml", Some("tasmota")),
+            file("broken.toml", None),
+        ];
+        let plugins = ["plugin.zigbee", "plugin.hue"];
+        let out = profile_instance_problems(&files, plugins.iter().copied());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].file, "zigbee2mqtt.toml");
+        assert!(
+            out[0].problem.contains("plugin.zigbee"),
+            "{}",
+            out[0].problem
+        );
+        // As an alert: about the file, and not "left out".
+        let by_file = BTreeMap::from([(String::new(), out)]);
+        let alerts = alerts(&by_file, &BTreeMap::new(), Utc::now());
+        let a = &alerts["config:zigbee2mqtt.toml:"];
+        assert!(a
+            .message
+            .starts_with("zigbee2mqtt.toml: its instance `zigbee`"));
+        assert!(!a.message.contains("left out"));
+        // Without the plugin, or in an instance of its own: nothing.
+        assert!(profile_instance_problems(&files, ["plugin.hue"].into_iter()).is_empty());
+        // The profile homeCore ships is in an instance of its own.
+        let shipped = hc_topic_map::shipped::PROFILES
+            .iter()
+            .find(|(f, _)| *f == "zigbee2mqtt.toml")
+            .unwrap()
+            .1;
+        let p = hc_topic_map::loader::load_profile_str(shipped).unwrap();
+        assert_ne!(p.instance(), "zigbee");
+    }
 
     #[test]
     fn a_fix_names_the_id_to_use() {

@@ -364,13 +364,17 @@ async fn signed_in_user(
     }
 }
 
+/// Held while a new PIN is checked against everyone's and saved, so that two
+/// people can't both be given the same one. See [`set_pin`].
+static CHOOSING_A_PIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `PUT /auth/pin` — set your own PIN.
 pub async fn set_pin(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
     Json(body): Json<SetPinBody>,
 ) -> impl IntoResponse {
-    let mut user = match signed_in_user(&s, &claims).await {
+    let user = match signed_in_user(&s, &claims).await {
         Ok(u) => u,
         Err(r) => return *r,
     };
@@ -403,6 +407,11 @@ pub async fn set_pin(
         )
             .into_response();
     }
+    // One person chooses at a time, from the look at everyone's PINs to the
+    // save. The look takes a while (every stored PIN is checked), and two
+    // people choosing the same free PIN together both found it free and both
+    // saved it: at a display it then signed both in as one of them.
+    let _choosing = CHOOSING_A_PIN.lock().await;
     let users = match s.store.list_users().await {
         Ok(u) => u,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -418,12 +427,22 @@ pub async fn set_pin(
         );
     }
     let pin = body.pin;
-    match tokio::task::spawn_blocking(move || hash_pin(&pin)).await {
-        Ok(Ok(h)) => user.pin_hash = Some(h),
+    let pin_hash = match tokio::task::spawn_blocking(move || hash_pin(&pin)).await {
+        Ok(Ok(h)) => h,
         _ => return err(StatusCode::INTERNAL_SERVER_ERROR, "could not store the PIN"),
-    }
-    if let Err(e) = s.store.update_user(&user).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    };
+    // Only the PIN is set, on the record as it is now. The whole record as
+    // read at the top used to be written back after the slow checks above,
+    // so a role or password an admin changed in that second was put back as
+    // it had been, and the sessions the admin had ended worked again.
+    match s
+        .store
+        .update_user_with(user.id, move |u| u.pin_hash = Some(pin_hash))
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
     let e =
         audit::entry_from_claims(&claims, "user.pin_set").with_target("user", user.id.to_string());
@@ -433,13 +452,19 @@ pub async fn set_pin(
 
 /// `DELETE /auth/pin` — no PIN: this person can't unlock a display.
 pub async fn clear_pin(State(s): State<AppState>, AuthUser(claims): AuthUser) -> impl IntoResponse {
-    let mut user = match signed_in_user(&s, &claims).await {
+    let user = match signed_in_user(&s, &claims).await {
         Ok(u) => u,
         Err(r) => return *r,
     };
-    user.pin_hash = None;
-    if let Err(e) = s.store.update_user(&user).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    // Only the PIN, on the record as it is now (see `set_pin`).
+    match s
+        .store
+        .update_user_with(user.id, |u| u.pin_hash = None)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
     let e = audit::entry_from_claims(&claims, "user.pin_cleared")
         .with_target("user", user.id.to_string());
@@ -459,7 +484,7 @@ pub async fn clear_user_pin(
     if !claims.is_admin() {
         return err(StatusCode::FORBIDDEN, "admin role required");
     }
-    let mut user = match s.store.get_user_by_id(id).await {
+    let user = match s.store.get_user_by_id(id).await {
         Ok(Some(u)) => u,
         Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -467,9 +492,11 @@ pub async fn clear_user_pin(
     if user.pin_hash.is_none() {
         return StatusCode::NO_CONTENT.into_response();
     }
-    user.pin_hash = None;
-    if let Err(e) = s.store.update_user(&user).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    // Only the PIN, on the record as it is now (see `set_pin`).
+    match s.store.update_user_with(id, |u| u.pin_hash = None).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
     let mut e =
         audit::entry_from_claims(&claims, "user.pin_cleared").with_target("user", id.to_string());
@@ -560,6 +587,8 @@ mod tests {
         app: axum::Router,
         admin: String,
         person: String,
+        person_id: Uuid,
+        store: hc_state::StateStore,
     }
 
     async fn house() -> House {
@@ -594,7 +623,7 @@ mod tests {
         };
         let (admin, person) = (token(&ids[0]), token(&ids[1]));
         let state = crate::AppState::new(crate::AppStateParams::new(
-            store,
+            store.clone(),
             hc_core::EventBus::new(16),
             jwt,
         ));
@@ -602,6 +631,8 @@ mod tests {
             app: crate::router(state, None),
             admin,
             person,
+            person_id: ids[1].id,
+            store,
         }
     }
 
@@ -877,5 +908,62 @@ mod tests {
         assert!(answers
             .iter()
             .all(|st| *st == StatusCode::UNAUTHORIZED || *st == StatusCode::TOO_MANY_REQUESTS));
+    }
+
+    /// Two people choosing the same free PIN at the same moment both found it
+    /// free and both saved it; at a display it then signed both in as one of
+    /// them. One gets it, the other is told to choose another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_people_choosing_one_pin_together_do_not_both_get_it() {
+        let h = house().await;
+        let body = json!({"pin": "4821", "password": "correct horse"});
+        let (ada, bo) = tokio::join!(
+            call(&h.app, "PUT", "/auth/pin", &h.admin, body.clone()),
+            call(&h.app, "PUT", "/auth/pin", &h.person, body.clone()),
+        );
+        let mut answers = [ada.0, bo.0];
+        answers.sort();
+        assert_eq!(answers, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
+        let with_pin = h
+            .store
+            .list_users()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|u| u.pin_hash.is_some())
+            .count();
+        assert_eq!(with_pin, 1);
+    }
+
+    /// Setting a PIN wrote back the whole user record as it was read before
+    /// the slow checks. A role an admin took away in that time came back,
+    /// and so did the sessions the change had ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn setting_a_pin_keeps_a_role_changed_while_it_was_being_set() {
+        let h = house().await;
+        // Hold the request between its read of the person and its save.
+        let held = CHOOSING_A_PIN.lock().await;
+        let (app, person) = (h.app.clone(), h.person.clone());
+        let setting = tokio::spawn(async move {
+            let body = json!({"pin": "9753", "password": "correct horse"});
+            call(&app, "PUT", "/auth/pin", &person, body).await.0
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!setting.is_finished());
+        h.store
+            .update_user_with(h.person_id, |u| {
+                u.role = hc_auth::Role::ReadOnly;
+                u.token_version += 1;
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        drop(held);
+        assert_eq!(setting.await.unwrap(), StatusCode::NO_CONTENT);
+
+        let bo = h.store.get_user_by_id(h.person_id).await.unwrap().unwrap();
+        assert!(bo.pin_hash.is_some());
+        assert_eq!(bo.role, hc_auth::Role::ReadOnly);
+        assert_eq!(bo.token_version, 1);
     }
 }

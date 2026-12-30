@@ -425,31 +425,8 @@ impl RuleEngine {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
         // Pre-populate device cache from current state store.
-        match self.state.list_devices().await {
-            Ok(devices) => {
-                let count = devices.len();
-                for d in devices {
-                    // **What the device record remembers beats what this
-                    // process just started.** Seeding every attribute with
-                    // `last_seen` made a `TimeElapsed` condition read as if
-                    // the whole house had changed at boot, so "no motion for
-                    // 20 minutes" could not be true until 20 minutes after a
-                    // restart. `attributes_changed_at` is persisted for
-                    // exactly this; `last_seen` remains the fallback for an
-                    // attribute that has not moved since the field existed.
-                    let baseline = d.last_seen;
-                    let ts_map: HashMap<String, DateTime<Utc>> = d
-                        .attributes
-                        .keys()
-                        .map(|k| {
-                            let at = d.attributes_changed_at.get(k).copied().unwrap_or(baseline);
-                            (k.clone(), at)
-                        })
-                        .collect();
-                    self.attr_changed_at.insert(d.device_id.clone(), ts_map);
-                    self.device_cache
-                        .insert(d.device_id, d.attributes.into_iter().collect());
-                }
+        match self.load_device_cache().await {
+            Ok(count) => {
                 info!(count, "Rule engine loaded the current state of {count} devices from the state store, so conditions see them from the start");
             }
             Err(e) => {
@@ -499,7 +476,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the internal bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("internal", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -512,7 +489,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the public bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("public", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -529,7 +506,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the internal bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("internal", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -542,7 +519,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the public bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("public", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -569,6 +546,59 @@ impl RuleEngine {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         info!("Rule engine stopped; no rules run until homeCore starts again");
+    }
+
+    /// Fill what rules read of every device from the state store: at start,
+    /// and after events were skipped. Returns how many devices there are.
+    async fn load_device_cache(&self) -> Result<usize> {
+        let devices = self.state.list_devices().await?;
+        let count = devices.len();
+        let known: std::collections::HashSet<&str> =
+            devices.iter().map(|d| d.device_id.as_str()).collect();
+        // One removed meanwhile (its `DeviceRemoved` among the skipped).
+        for gone in self
+            .device_cache
+            .ids()
+            .into_iter()
+            .filter(|id| !known.contains(id.as_str()))
+        {
+            self.device_cache.remove(&gone);
+            self.attr_changed_at.remove(&gone);
+        }
+        for d in devices {
+            // **What the device record remembers beats what this
+            // process just started.** Seeding every attribute with
+            // `last_seen` made a `TimeElapsed` condition read as if
+            // the whole house had changed at boot, so "no motion for
+            // 20 minutes" could not be true until 20 minutes after a
+            // restart. `attributes_changed_at` is persisted for
+            // exactly this; `last_seen` remains the fallback for an
+            // attribute that has not moved since the field existed.
+            let baseline = d.last_seen;
+            let ts_map: HashMap<String, DateTime<Utc>> = d
+                .attributes
+                .keys()
+                .map(|k| {
+                    let at = d.attributes_changed_at.get(k).copied().unwrap_or(baseline);
+                    (k.clone(), at)
+                })
+                .collect();
+            self.attr_changed_at.insert(d.device_id.clone(), ts_map);
+            self.device_cache
+                .insert(d.device_id, d.attributes.into_iter().collect());
+        }
+        Ok(count)
+    }
+
+    /// Events were skipped (`n` of them, on `bus`): say so, and read every
+    /// device's state from the store again. A device whose change was among
+    /// the skipped kept its old state in what conditions read until it next
+    /// reported, which for a door that had just closed could be hours.
+    async fn fell_behind(&self, bus: &str, n: u64) {
+        warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the {bus} bus; rules those events would have triggered did not run. The system may be overloaded. Device states are read from the state store again, so conditions go by what each device says now");
+        if let Err(e) = self.load_device_cache().await {
+            warn!(error = %e, "Rule engine could not read device states from the state store after skipping events: {e}. A condition may go by a device's old state until that device next reports");
+        }
     }
 
     async fn handle_event(&self, event: &Event) -> Result<()> {
@@ -4560,6 +4590,52 @@ mod tests {
         assert!(engine.device_cache.get("core.mode_guest").is_none());
         assert!(!engine.snapshot_from_cache().contains_key("core.mode_guest"));
         assert!(engine.attr_changed_at.get("core.mode_guest").is_none());
+    }
+
+    /// When the engine fell behind and events were skipped, a device whose
+    /// change was among them kept its old state in what conditions read
+    /// until it next reported. The states are read from the store again.
+    #[tokio::test]
+    async fn after_skipped_events_conditions_go_by_the_stored_device_states() {
+        let (engine, _dir) = an_engine(&[]).await;
+        let mut door = hc_types::device::DeviceState::new("test.door", "Door", "plugin.test");
+        door.attributes.insert("open".into(), json!(true));
+        engine.state.upsert_device(&door).await.unwrap();
+        let gone = hc_types::device::DeviceState::new("test.gone", "Gone", "plugin.test");
+        engine.state.upsert_device(&gone).await.unwrap();
+        engine.load_device_cache().await.unwrap();
+        let open = |engine: &RuleEngine| {
+            engine
+                .device_cache
+                .get("test.door")
+                .and_then(|a| a.get("open").cloned())
+        };
+        assert_eq!(open(&engine), Some(json!(true)));
+
+        // The door closes and a device is removed; the engine misses both.
+        door.attributes.insert("open".into(), json!(false));
+        engine.state.upsert_device(&door).await.unwrap();
+        engine.state.delete_device("test.gone").await.unwrap();
+        assert_eq!(open(&engine), Some(json!(true)));
+
+        // More events than the bus holds before the engine reads any.
+        let bus = engine.pub_bus.clone();
+        let task = tokio::spawn(engine.clone().run(tokio::sync::watch::channel(false).1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for i in 0..200 {
+            let _ = bus.publish(Event::Custom {
+                timestamp: Utc::now(),
+                event_type: "noise".into(),
+                payload: json!({ "n": i }),
+            });
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while open(&engine) != Some(json!(false)) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(open(&engine), Some(json!(false)));
+        assert!(engine.device_cache.get("test.gone").is_none());
+        task.abort();
     }
 
     /// A helper made while core ran was "not found" by every condition on it

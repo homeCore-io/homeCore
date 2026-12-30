@@ -222,6 +222,30 @@ pub async fn require_auth(
             if state.whitelist.iter().any(|net| net.contains(&ip)) {
                 let method = request.method().clone();
                 let path = request.uri().path().to_string();
+                // The address is trusted; a web page open in a browser there
+                // is not. Any page could have that browser send a request
+                // here with no credential (a form, or a `fetch` that needs
+                // no preflight: one with no JSON body), and it ran as an
+                // admin: restart homeCore, stop a plugin, run a scene.
+                if let Some(from) = sent_by_another_site(request.headers(), request.uri()) {
+                    tracing::warn!(
+                        %ip,
+                        %method,
+                        %path,
+                        from = %from,
+                        "Refused {method} {path} from {ip} with 403: it came with no credential \
+                         from a browser page of another site ({from}), and [auth] whitelist \
+                         trusts the programs at {ip}, not the pages its browser opens. A page \
+                         that should call homeCore sends a token or an API key"
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "a request from another site's page needs a credential"
+                        })),
+                    )
+                        .into_response();
+                }
                 tracing::warn!(
                     %ip,
                     %method,
@@ -243,6 +267,37 @@ pub async fn require_auth(
         Json(json!({ "error": "missing or malformed Authorization header" })),
     )
         .into_response()
+}
+
+/// Where a browser says a request came from, when that is a page of another
+/// site: `None` for one a program sent (no such headers) and for a page of
+/// this server's own.
+///
+/// A browser marks every request a page makes: `Sec-Fetch-Site` (anything
+/// but `same-origin`, or `none` for an address typed by a person, is another
+/// site's page), and on older ones `Origin`, which must then name this
+/// server as the request's `Host` does. Scripts, curl, the web app's server
+/// and hc-cli send neither.
+pub(crate) fn sent_by_another_site(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> Option<String> {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(site) = text("sec-fetch-site") {
+        let site = site.trim();
+        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+            return Some(format!("Sec-Fetch-Site: {site}"));
+        }
+        return None;
+    }
+    let origin = text("origin")?.trim();
+    // `scheme://host[:port]`; `null` for a sandboxed page or a file.
+    let named = origin.split_once("://").map(|(_, host)| host);
+    let here = text("host").or_else(|| uri.authority().map(|a| a.as_str()));
+    match (named, here) {
+        (Some(named), Some(here)) if named.eq_ignore_ascii_case(here.trim()) => None,
+        _ => Some(format!("Origin: {origin}")),
+    }
 }
 
 /// Validate a credential that arrived in a query parameter.
@@ -1252,5 +1307,47 @@ mod address_tests {
         assert_eq!(super::bearer_of("Basic abc"), None);
         assert_eq!(super::bearer_of("Bearer "), None);
         assert_eq!(super::bearer_of("Bearerabc"), None);
+    }
+
+    /// A program's request carries no word of a page; a page of this server
+    /// is its own; anything else a browser marks is another site's.
+    #[test]
+    fn a_browser_says_when_a_request_is_another_sites() {
+        let from = |pairs: &[(&str, &str)]| {
+            let mut headers = axum::http::HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            super::sent_by_another_site(&headers, &"/api/v1/devices".parse().unwrap())
+        };
+        // curl, a script, the web app's server (Node sends `sec-fetch-mode`).
+        assert_eq!(from(&[("host", "core:8080")]), None);
+        assert_eq!(
+            from(&[("host", "core:8080"), ("sec-fetch-mode", "cors")]),
+            None
+        );
+        // A page of this server's own, and an address typed by a person.
+        assert_eq!(from(&[("sec-fetch-site", "same-origin")]), None);
+        assert_eq!(from(&[("sec-fetch-site", "none")]), None);
+        assert_eq!(
+            from(&[("host", "Core:8080"), ("origin", "http://core:8080")]),
+            None
+        );
+        // Another site's page, however the browser says it.
+        assert!(from(&[("sec-fetch-site", "cross-site")]).is_some());
+        assert!(from(&[("sec-fetch-site", "same-site")]).is_some());
+        assert!(from(&[("host", "core:8080"), ("origin", "https://evil.example")]).is_some());
+        assert!(from(&[("host", "core:8080"), ("origin", "http://core:5173")]).is_some());
+        assert!(from(&[("host", "core:8080"), ("origin", "null")]).is_some());
+        // What the browser states outright wins over an Origin that looks right.
+        assert!(from(&[
+            ("host", "core:8080"),
+            ("origin", "http://core:8080"),
+            ("sec-fetch-site", "cross-site"),
+        ])
+        .is_some());
     }
 }

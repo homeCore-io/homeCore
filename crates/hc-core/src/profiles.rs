@@ -1592,26 +1592,26 @@ attribute = "on"
         ]);
         set.observe("zigbee2mqtt/bridge/devices", list.to_string().as_bytes());
         assert_eq!(
-            set.suggestion("zigbee.living_room_light").as_deref(),
+            set.suggestion("z2m.living_room_light").as_deref(),
             Some("light")
         );
         assert_eq!(
-            set.suggestion("zigbee.back_door").as_deref(),
+            set.suggestion("z2m.back_door").as_deref(),
             Some("contact_sensor")
         );
         assert_eq!(
-            set.suggested_name("zigbee.back_door").as_deref(),
+            set.suggested_name("z2m.back_door").as_deref(),
             Some("Back door")
         );
         assert_eq!(
-            set.suggested_name("zigbee.living_room_light").as_deref(),
+            set.suggested_name("z2m.living_room_light").as_deref(),
             Some("Living room light")
         );
         assert_eq!(
-            set.suggestion("zigbee.kitchen_plug").as_deref(),
+            set.suggestion("z2m.kitchen_plug").as_deref(),
             Some("power_monitor")
         );
-        assert_eq!(set.suggestion("zigbee.mystery"), None);
-        assert_eq!(set.suggestion("zigbee.Coordinator"), None);
+        assert_eq!(set.suggestion("z2m.mystery"), None);
+        assert_eq!(set.suggestion("z2m.Coordinator"), None);
     }
 }

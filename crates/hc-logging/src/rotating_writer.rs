@@ -251,6 +251,14 @@ fn prune_old_logs(dir: &Path, prefix: &str, max_age_days: u32) {
         if !name.starts_with(&rotated_prefix) || *name == *active {
             continue;
         }
+        // A rotated file's name goes on with when it was rotated, which
+        // starts with a digit. Anything else after the dot is another
+        // writer's file: with prefixes `homecore` and `homecore.rules`,
+        // the first writer deleted the second's rotated files by its own
+        // age limit, and its active file out from under it.
+        if !name[rotated_prefix.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
         if !name.ends_with(".log") && !name.ends_with(".log.gz") {
             continue;
         }
@@ -340,6 +348,35 @@ mod tests {
 
         assert!(!rotated.exists(), "an old rotated file is pruned");
         assert_eq!(std::fs::read_to_string(&active).unwrap(), "old\nnew\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two writers in one folder, one's prefix beginning the other's
+    /// (`hc` and `hc.rules`): the first pruned the second's files, its
+    /// active one included, by its own age limit.
+    #[test]
+    fn pruning_leaves_another_writers_files_alone() {
+        let dir = temp_dir("prune-other");
+        let mine = dir.join("hc.2026-01-01.log");
+        let theirs_active = dir.join("hc.rules.log");
+        let theirs_rotated = dir.join("hc.rules.2026-01-01.log.gz");
+        for f in [&mine, &theirs_active, &theirs_rotated] {
+            std::fs::write(f, b"x").unwrap();
+            age(f, 30);
+        }
+
+        prune_old_logs(&dir, "hc", 7);
+
+        assert!(!mine.exists(), "its own old rotated file goes");
+        assert!(
+            theirs_active.exists(),
+            "the other writer's active file stays"
+        );
+        assert!(theirs_rotated.exists(), "and so does its rotated one");
+        // The other writer still prunes its own.
+        prune_old_logs(&dir, "hc.rules", 7);
+        assert!(!theirs_rotated.exists());
+        assert!(theirs_active.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

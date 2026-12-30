@@ -481,8 +481,10 @@ async fn main() -> Result<()> {
     // homecore.toml, that is the config this start runs with.
     let staged_restore = {
         let central = hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
-        let paths = hc_api::backup::BackupPaths {
+        let paths_by = |config: &AppConfig| hc_api::backup::BackupPaths {
             state_db_path: PathBuf::from(&config.storage.state_db_path),
+            // Nothing has it open yet.
+            state_db: None,
             history_db_path: PathBuf::from(&config.storage.history_db_path),
             with_history: true,
             config_path: config_path.clone(),
@@ -505,7 +507,30 @@ async fn main() -> Result<()> {
             calendars_dir: Some(PathBuf::from(&config.calendars.dir)),
             kept: None,
         };
-        match hc_api::backup::apply_pending(&paths) {
+        // Staged beside the state database of the config in use when it was
+        // uploaded: this one.
+        let staged_by = paths_by(&config);
+        // Its files go where its own homecore.toml says, since that is the
+        // config this start goes on with. They used to go where this one
+        // says: a backup that keeps its databases or rules elsewhere was
+        // restored to places the start then never looked in.
+        let paths = match hc_api::backup::pending_config(&staged_by) {
+            None => staged_by.clone(),
+            Some(text) => match toml::from_str::<AppConfig>(&text) {
+                Ok(mut restored) => {
+                    restored.resolve_paths(&base_dir);
+                    paths_by(&restored)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: the homecore.toml in the staged restore does not parse ({e}); \
+                         its files are put where the config in use says"
+                    );
+                    staged_by.clone()
+                }
+            },
+        };
+        match hc_api::backup::apply_pending_at(&paths, &staged_by.pending()) {
             None => None,
             Some(Ok(done)) => {
                 eprintln!("Restored a staged backup: {done}");
@@ -719,6 +744,9 @@ async fn main() -> Result<()> {
     };
     let (mut mqtt_client, mut mqtt_rx) = MqttClient::new(mqtt_cfg.clone());
     let publish_handle = mqtt_client.publish_handle();
+    // The plugin supervisors don't count time core is off its broker as a
+    // plugin's silence.
+    plugin_manager::follow_core_link(publish_handle.link());
 
     // Set up a ready signal so plugins are launched only after the internal
     // MQTT client has subscribed to homecore/#.  This prevents registration
@@ -826,9 +854,21 @@ async fn main() -> Result<()> {
 
     // Devices and scenes added, edited or removed — by anything — are
     // announced from the store, so no edit path can forget to.
+    // A device added, or one whose name or other details changed, is also
+    // the moment to look again at automations held off for naming a device
+    // homeCore did not know (`rule_resolver::spawn_recompile_held`, below).
+    let devices_changed = Arc::new(tokio::sync::Notify::new());
     {
         let bus = pub_bus.clone();
+        let devices_changed = Arc::clone(&devices_changed);
         store.on_change(move |event| {
+            if matches!(
+                event,
+                hc_types::event::Event::DeviceAdded { .. }
+                    | hc_types::event::Event::DeviceMetadataChanged { .. }
+            ) {
+                devices_changed.notify_one();
+            }
             let _ = bus.publish(event);
         });
     }
@@ -1541,8 +1581,15 @@ async fn main() -> Result<()> {
         store.clone(),
         std::sync::Arc::clone(&source_rules_handle),
         std::sync::Arc::clone(&rules_handle),
-        Some(purge_fn),
+        Some(purge_fn.clone()),
     )?;
+    rule_resolver::spawn_recompile_held(
+        devices_changed,
+        store.clone(),
+        std::sync::Arc::clone(&source_rules_handle),
+        std::sync::Arc::clone(&rules_handle),
+        Some(purge_fn),
+    );
 
     // Hot-reload plugin config: an operator editing config/plugins/<id>.toml (or
     // an API PUT) restarts that plugin so it re-reads its config. Bound at
@@ -1707,6 +1754,7 @@ async fn main() -> Result<()> {
         .collect();
     let backup_paths = hc_api::backup::BackupPaths {
         state_db_path: std::path::PathBuf::from(&config.storage.state_db_path),
+        state_db: Some(store.state_db()),
         history_db_path: std::path::PathBuf::from(&config.storage.history_db_path),
         with_history: true,
         config_path: config_path.clone(),

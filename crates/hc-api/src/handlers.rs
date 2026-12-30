@@ -783,6 +783,19 @@ pub async fn command_device(
     DeviceIdPath(id): DeviceIdPath,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    // A command is a JSON object: an attribute write or `{"action": …}`.
+    // Anything else (`"on"`, `42`, a list) used to be answered "accepted"
+    // and published as it was, with no command id to answer it by; no plugin
+    // can act on it, so moments later it was reported as a command the
+    // plugin never confirmed.
+    if !body.is_object() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "a command is a JSON object, such as {\"on\": true} or {\"action\": \"start\"}"
+            })),
+        );
+    }
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
     // has always said 404. An id that can't be a device at all is 400
@@ -1948,6 +1961,18 @@ pub async fn create_glue(
                  shows no members active until one of them changes"
             );
         }
+    }
+    // The same for a threshold, which is worked out when its source reports.
+    // A new one said `above: false` whatever its source read, until the
+    // source next changed: one made over a reading already past the line
+    // (a freezer already warm) stayed "below" and started nothing.
+    if dev.device_type.as_deref() == Some("threshold") {
+        hc_core::glue::threshold::recalculate(&s.store, &s.event_bus, &device_id).await;
+    }
+    // And a schedule: one made inside one of its own blocks said
+    // `active: false` until the next minute's tick.
+    if dev.device_type.as_deref() == Some("schedule") {
+        hc_core::glue::schedule::recalculate(&s.store, &s.event_bus, &device_id).await;
     }
 
     // Re-read, so the response carries the evaluated counts rather than the
@@ -4133,6 +4158,14 @@ pub async fn import_scenes(
     ScenesWrite(claims): ScenesWrite,
     Json(scenes): Json<Vec<hc_types::rule::Scene>>,
 ) -> impl IntoResponse {
+    // The same check as creating or changing one scene. An import used to
+    // skip it, so a scene naming something that is no device id (`lamp`, from
+    // an export made before ids had an instance) was stored, and every time
+    // it ran it failed at that entry with some of its devices commanded and
+    // the rest not.
+    if let Some(bad) = not_device_ids(scenes.iter().flat_map(|scene| scene.states.keys())) {
+        return bad.into_response();
+    }
     // All or none: judged before any is stored.
     for scene in &scenes {
         if let Err(no) = crate::device_action_roles::may_save_scene(&s, &claims, scene).await {
@@ -5358,9 +5391,58 @@ pub(crate) async fn fetch_plugin_file_with(
                 json!({ "error": "the file is too large" }),
             ));
         }
-        if reply["done"].as_bool() != Some(false) || piece.is_empty() {
-            return Ok(bytes);
+        match plugin_file_ended(reply["done"].as_bool(), piece.is_empty()) {
+            Ok(true) => return Ok(bytes),
+            Ok(false) => {}
+            Err(why) => {
+                tracing::warn!(
+                    plugin_id = %id,
+                    file,
+                    bytes = bytes.len(),
+                    "Plugin {id} stopped sending {file} after {} bytes: {why}. The request gets \
+                     502 rather than part of the file; asking again starts over",
+                    bytes.len()
+                );
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": format!("the plugin stopped sending the file: {why}") }),
+                ));
+            }
         }
+    }
+}
+
+/// Whether a piece is a file's last: the plugin says `done`, or says nothing
+/// of it (a plugin that sends a file whole).
+///
+/// An empty piece that said more was to come also ended the file, as if it
+/// were whole: the part fetched so far was served with a 200 and cached for a
+/// year under an address that never changes.
+fn plugin_file_ended(done: Option<bool>, piece_is_empty: bool) -> Result<bool, &'static str> {
+    match (done, piece_is_empty) {
+        (Some(false), true) => Err("it sent an empty piece and said there was more"),
+        (Some(false), false) => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod plugin_file_tests {
+    use super::plugin_file_ended;
+
+    /// An empty piece with more promised used to end the file as if it were
+    /// complete, so a cut-off file was served and cached for good.
+    #[test]
+    fn an_empty_piece_with_more_promised_is_an_error_not_the_end() {
+        assert_eq!(plugin_file_ended(Some(false), false), Ok(false));
+        assert_eq!(plugin_file_ended(Some(true), false), Ok(true));
+        assert_eq!(
+            plugin_file_ended(Some(true), true),
+            Ok(true),
+            "an empty file"
+        );
+        assert_eq!(plugin_file_ended(None, false), Ok(true), "sent whole");
+        assert!(plugin_file_ended(Some(false), true).is_err());
     }
 }
 
@@ -5720,6 +5802,13 @@ pub async fn deregister_plugin(
     Path(id): Path<String>,
     Query(q): Query<UninstallQuery>,
 ) -> impl IntoResponse {
+    // Not while an install or update runs. An uninstall in the middle of an
+    // update of the same plugin (its download can take minutes) removed the
+    // plugin, its settings and its files, and the update then finished:
+    // the plugin was back, running, with fresh settings. The other way
+    // round, this removed the files of a plugin just recorded as installed.
+    let _installing = crate::config_writer::plugin_install_lock().lock().await;
+
     // 1. Stop the managed child if we supervise it (best-effort). Stopping first
     //    prevents the plugin re-registering devices we're about to delete.
     //    Its channel goes too: after the Stop its supervisor sees the channel
@@ -6140,9 +6229,9 @@ pub async fn install_plugin(
 
     // One install at a time: each chooses its id from what is there when it
     // starts, so two "Add another" at once both took `plugin.zwave-2`, and
-    // two installs of one id staged the same files.
-    static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _installing = INSTALLING.lock().await;
+    // two installs of one id staged the same files. An uninstall waits for
+    // it too (see `plugin_install_lock`).
+    let _installing = crate::config_writer::plugin_install_lock().lock().await;
 
     // A package must come from the publisher of what it installs over, unless
     // the operator replaces the publisher on purpose.
@@ -7008,10 +7097,14 @@ pub async fn get_plugin_stream_sse(
     // `ws::authenticate_ws` so the streaming endpoints behave similarly,
     // plus header fallback so programmatic clients can reuse their Bearer
     // token without URL-encoding it.
+    // The scheme in any case (`bearer_of`), as everywhere else. Matched
+    // exactly here, `bearer <key>` was no token at all, and from a
+    // whitelisted address the caller read any stream as a local admin,
+    // whatever the key was narrowed to.
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
+        .and_then(crate::auth_middleware::bearer_of)
         .map(str::to_string);
     let claims = match crate::auth_middleware::peer(&s, marker, addr) {
         Err(resp) => return *resp,
@@ -7077,94 +7170,120 @@ pub async fn get_plugin_stream_sse(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
     // Subscribe BEFORE reading the cache so any event that lands between
     // the snapshot and the first recv() is still captured on the live bus.
-    let mut bus_rx = s.raw_bus.subscribe();
+    let bus_rx = s.raw_bus.subscribe();
     let cache_snapshot = s.stream_cache.snapshot(&plugin_id, &request_id).await;
 
-    tokio::spawn(async move {
-        // Step 1: replay cached events. The plan's "retained last event
-        // is the resilience floor" is implemented by this cache (rather
-        // than by MQTT retained) so late subscribers see the full history
-        // up to the cache limit.
-        let mut last_terminal = false;
-        for val in &cache_snapshot {
-            let stage = val.get("stage").and_then(|s| s.as_str()).unwrap_or("");
-            let data = serde_json::to_string(val).unwrap_or_default();
-            let sse_event = SseEvent::default().event("stream").data(data);
-            // Bounded: a client that stops reading would hold this task
-            // and its bus receiver for good.
-            if tx
-                .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            if matches!(stage, "complete" | "error" | "canceled" | "timeout") {
-                last_terminal = true;
-            }
-        }
-        if last_terminal {
-            return;
-        }
-
-        // Step 2: forward live events, skipping the ones the replay already
-        // sent. bus_rx was subscribed before the snapshot, so the live
-        // channel can open with the snapshot's tail, in order; nothing else
-        // is skipped, so events that share a `ts` (fast text deltas) all
-        // arrive.
-        let mut replayed = crate::streaming::ReplayOverlap::new(cache_snapshot);
-        loop {
-            match bus_rx.recv().await {
-                Ok(hc_types::event::Event::MqttMessage { topic, payload, .. })
-                    if topic == target_topic =>
-                {
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    let Ok(val) = serde_json::from_slice::<Value>(&payload) else {
-                        continue;
-                    };
-                    if replayed.already_sent(&val) {
-                        continue;
-                    }
-                    let stage = val
-                        .get("stage")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let text = serde_json::to_string(&val).unwrap_or_default();
-                    let sse_event = SseEvent::default().event("stream").data(text);
-                    if tx
-                        .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if matches!(
-                        stage.as_str(),
-                        "complete" | "error" | "canceled" | "timeout"
-                    ) {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(
-                        missed = n,
-                        "Progress stream: fell behind the event bus and missed {n} events; some \
-                         progress updates were not sent to the client"
-                    );
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            }
-        }
-    });
+    tokio::spawn(forward_stream_events(
+        tx,
+        bus_rx,
+        cache_snapshot,
+        target_topic,
+    ));
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     axum::response::Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// What a progress stream sends its reader: the events kept so far, then
+/// each new one on `target_topic`, until a terminal stage or the reader
+/// leaves.
+async fn forward_stream_events(
+    tx: tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    mut bus_rx: tokio::sync::broadcast::Receiver<hc_types::event::Event>,
+    cache_snapshot: Vec<Value>,
+    target_topic: String,
+) {
+    use axum::response::sse::Event as SseEvent;
+    // Step 1: replay cached events. The plan's "retained last event
+    // is the resilience floor" is implemented by this cache (rather
+    // than by MQTT retained) so late subscribers see the full history
+    // up to the cache limit.
+    let mut last_terminal = false;
+    for val in &cache_snapshot {
+        let stage = val.get("stage").and_then(|s| s.as_str()).unwrap_or("");
+        let data = serde_json::to_string(val).unwrap_or_default();
+        let sse_event = SseEvent::default().event("stream").data(data);
+        // Bounded: a client that stops reading would hold this task
+        // and its bus receiver for good.
+        if tx
+            .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if matches!(stage, "complete" | "error" | "canceled" | "timeout") {
+            last_terminal = true;
+        }
+    }
+    if last_terminal {
+        return;
+    }
+
+    // Step 2: forward live events, skipping the ones the replay already
+    // sent. bus_rx was subscribed before the snapshot, so the live
+    // channel can open with the snapshot's tail, in order; nothing else
+    // is skipped, so events that share a `ts` (fast text deltas) all
+    // arrive.
+    let mut replayed = crate::streaming::ReplayOverlap::new(cache_snapshot);
+    loop {
+        // Whichever comes first: the next event, or the reader gone.
+        // This loop used to notice a reader had left only when it next
+        // had an event for it. For a request id nothing more is said
+        // about (a mistyped one, or a plugin that died mid-action) that
+        // is never: the task and its bus receiver stayed until homeCore
+        // restarted, woken by every MQTT message.
+        let next = tokio::select! {
+            () = tx.closed() => return,
+            next = bus_rx.recv() => next,
+        };
+        match next {
+            Ok(hc_types::event::Event::MqttMessage { topic, payload, .. })
+                if topic == target_topic =>
+            {
+                if payload.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_slice::<Value>(&payload) else {
+                    continue;
+                };
+                if replayed.already_sent(&val) {
+                    continue;
+                }
+                let stage = val
+                    .get("stage")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let text = serde_json::to_string(&val).unwrap_or_default();
+                let sse_event = SseEvent::default().event("stream").data(text);
+                if tx
+                    .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if matches!(
+                    stage.as_str(),
+                    "complete" | "error" | "canceled" | "timeout"
+                ) {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(
+                    missed = n,
+                    "Progress stream: fell behind the event bus and missed {n} events; some \
+                         progress updates were not sent to the client"
+                );
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 pub async fn start_plugin(
@@ -7477,13 +7596,11 @@ pub async fn patch_plugin(
     if let Some(level) = body["log_level"].as_str() {
         if let Some(path) = new_rec.config_path.as_ref() {
             let patch = json!({ "logging": { "level": level } });
-            let written = std::fs::read_to_string(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|current| crate::config_writer::apply_section_patch(&current, &patch))
-                .and_then(|next| {
-                    crate::config_writer::write_atomic(std::path::Path::new(path), next.as_bytes())
-                        .map_err(anyhow::Error::from)
-                });
+            // Read, changed and written under the plugin config lock: a save
+            // of the plugin's settings at the same moment used to lose one
+            // of the two changes.
+            let written =
+                crate::config_writer::patch_plugin_config_file(std::path::Path::new(path), &patch);
             if let Err(e) = written {
                 tracing::warn!(
                     plugin = %id,
@@ -7960,6 +8077,12 @@ pub async fn put_plugin_config(
         // and can't be read is an error: read as empty, a patch replaced the
         // whole file with just the patch, and a masked secret had nothing to
         // be restored from.
+        //
+        // Held from this read to the write below, which nothing waits
+        // between: two saves at once (or a save and a log level change) each
+        // read the file and wrote it whole, and the first one's change was
+        // lost.
+        let _edit = crate::config_writer::plugin_config_lock();
         let current = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -8434,8 +8557,26 @@ async fn run_plugin_action(
         .unwrap_or(hc_types::Concurrency::Multi);
     let timeout_ms = action_meta.as_ref().and_then(|a| a.timeout_ms);
 
-    if is_streaming && matches!(concurrency, hc_types::Concurrency::Single) {
-        if let Some(active_rid) = s.streaming_registry.active_single(&id, &action).await {
+    // Mint the request_id here so streaming slot reservation races cleanly.
+    let request_id = uuid::Uuid::new_v4().to_string();
+
+    if is_streaming {
+        // Looking for a run in progress and taking the slot are one step
+        // (`try_reserve`). They used to be two, so two requests for a
+        // one-at-a-time action sent together both found it free and both
+        // went to the plugin, which has no guard of its own.
+        let reserved = s
+            .streaming_registry
+            .try_reserve(
+                request_id.clone(),
+                crate::streaming::StreamingEntry {
+                    plugin_id: id.clone(),
+                    action_id: action.clone(),
+                    concurrency,
+                },
+            )
+            .await;
+        if let Err(active_rid) = reserved {
             let stream_topic = format!("homecore/plugins/{id}/commands/{active_rid}/events",);
             return (
                 StatusCode::CONFLICT,
@@ -8447,12 +8588,6 @@ async fn run_plugin_action(
             )
                 .into_response();
         }
-    }
-
-    // Mint the request_id here so streaming slot reservation races cleanly.
-    let request_id = uuid::Uuid::new_v4().to_string();
-
-    if is_streaming {
         s.streaming_registry
             .record_owner(
                 request_id.clone(),
@@ -8462,16 +8597,6 @@ async fn run_plugin_action(
                     crate::plugin_access::starter_key(&claims),
                     crate::plugin_access::is_open(action_meta.as_ref().map(|a| a.requires_role)),
                 ),
-            )
-            .await;
-        s.streaming_registry
-            .reserve(
-                request_id.clone(),
-                crate::streaming::StreamingEntry {
-                    plugin_id: id.clone(),
-                    action_id: action.clone(),
-                    concurrency,
-                },
             )
             .await;
         if let (Some(ms), Some(pub_handle)) = (timeout_ms, s.publish.clone()) {
@@ -8581,6 +8706,18 @@ pub async fn patch_automation(
         rule.enabled = enabled;
     }
     if let Some(priority) = patch.priority {
+        // The same range as creating or replacing a rule. Without it a
+        // priority outside the range was taken here, and from then on every
+        // save of the whole rule was refused for it.
+        if !(-1000..=1000).contains(&priority) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "priority must be between -1000 and 1000"
+                })),
+            )
+                .into_response();
+        }
         rule.priority = priority;
     }
 
@@ -8588,7 +8725,14 @@ pub async fn patch_automation(
     // (a device deleted, its alert deleted) is refused and changes nothing.
     // Turned off, it is kept as it is, saying why.
     let compiled_rule = match rule_resolver::compile_rule_for_store(&s.store, &rule).await {
-        Ok(compiled) => compiled,
+        Ok(compiled) => {
+            // One that can run carries no error. A rule saved off with a
+            // reason (its device was gone) kept that reason when it was
+            // turned on here after the device came back: it ran, and was
+            // shown as not running.
+            rule.error = None;
+            compiled
+        }
         Err(e) if !rule.enabled => {
             rule.error = Some(e.to_string());
             rule.clone()
@@ -8765,9 +8909,17 @@ async fn apply_rules_enabled(
     let mut updated = Vec::new();
     let mut compiled = Vec::new();
     let mut failed = Vec::new();
-    for rule in wanted {
+    // Rules saved with a reason they couldn't run that can run now.
+    let mut runs_again = HashSet::new();
+    for mut rule in wanted {
         match rule_resolver::compile_rule(&rule, &devices) {
             Ok(ready) => {
+                // One that can run carries no error. Kept, a rule held off
+                // while its device was gone was turned on here once the
+                // device was back and still shown as not running.
+                if rule.error.take().is_some() {
+                    runs_again.insert(rule.id);
+                }
                 compiled.push(ready);
                 updated.push(rule);
             }
@@ -8814,12 +8966,16 @@ async fn apply_rules_enabled(
     }
 
     {
-        // Only `enabled` is set, on the rule as it is now: one edited since
-        // it was read above keeps that edit.
+        // Only `enabled` is set (and an error that no longer holds taken
+        // off), on the rule as it is now: one edited since it was read above
+        // keeps that edit.
         let mut rules = source_rh.write().await;
         for rule in &updated {
             if let Some(current) = rules.iter_mut().find(|r| r.id == rule.id) {
                 current.enabled = rule.enabled;
+                if runs_again.contains(&rule.id) {
+                    current.error = None;
+                }
             }
         }
     }
@@ -8988,12 +9144,25 @@ pub async fn clone_automation(
     cloned.name = format!("Copy of {}", original.name);
     cloned.enabled = false; // disabled until operator reviews
     cloned.error = None;
-    // A copy is the copier's to enable: they must be one who may save it.
-    if let Ok(compiled) = rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
-        if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled).await {
-            return no.into_response();
+    // Decided once, before anything is written. A copy of a rule that can't
+    // run (its device is gone) used to be written and listed, and only then
+    // found not to compile: the answer was 422, so the copy looked like it
+    // had failed, and every retry made one more. It is off anyway, so it is
+    // kept like any rule saved off that can't run: with its reason.
+    let compiled = match rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
+        Ok(compiled) => {
+            // A copy is the copier's to enable: they must be one who may save it.
+            if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled).await
+            {
+                return no.into_response();
+            }
+            compiled
         }
-    }
+        Err(e) => {
+            cloned.error = Some(e.to_string());
+            cloned.clone()
+        }
+    };
 
     if let Some(fs) = &s.rule_file_store {
         if let Err(e) = fs.write_rule(&cloned) {
@@ -9007,16 +9176,7 @@ pub async fn clone_automation(
 
     hc_core::rule_loader::upsert_rules(&mut *source_rh.write().await, [cloned.clone()]);
     if let Some(rh) = &s.rules_handle {
-        match rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
-            Ok(compiled) => hc_core::rule_loader::upsert_rules(&mut *rh.write().await, [compiled]),
-            Err(e) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
+        hc_core::rule_loader::upsert_rules(&mut *rh.write().await, [compiled]);
     }
     announce_rules(&s, &[cloned.id]).await;
     (StatusCode::CREATED, Json(json!(cloned))).into_response()
@@ -9507,22 +9667,55 @@ pub async fn list_events(
 
 // ---------- Calendars ----------
 
+/// Where a fetched calendar comes from, without what makes its address a
+/// secret: `https://calendar.google.com` for a private iCal address there.
+///
+/// A calendar's subscription address is the key to it (the long token in a
+/// Google or iCloud private address). The list used to give it whole to
+/// anyone who may read automations: a read-only account or a household
+/// member could copy it and keep reading the calendar from anywhere, after
+/// their account was gone too. An address that can't be read as one is not
+/// shown at all.
+fn calendar_source_site(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            },
+            None => format!("{}:", parsed.scheme()),
+        },
+        Err(_) => "hidden".to_string(),
+    }
+}
+
 /// `GET /api/v1/calendars`
 ///
 /// Lists all loaded calendars with metadata and event counts.
-pub async fn list_calendars(State(s): State<AppState>, _: AutomationsRead) -> impl IntoResponse {
+///
+/// `source_url` is whole only for a caller who may fetch calendars
+/// (`automations:write`); anyone else gets where it is from and no more.
+pub async fn list_calendars(
+    State(s): State<AppState>,
+    AutomationsRead(claims): AutomationsRead,
+) -> impl IntoResponse {
     let Some(cal_handle) = &s.calendar else {
         return (StatusCode::OK, Json(json!([]))).into_response();
     };
+    let whole = claims.has_scope("automations:write");
     let calendars = cal_handle.read().await;
     let list: Vec<Value> = calendars
         .iter()
         .map(|c| {
+            let source_url = match &c.source_url {
+                Some(url) if !whole => Some(calendar_source_site(url)),
+                other => other.clone(),
+            };
             json!({
                 "id":            c.id,
                 "event_count":   c.events.len(),
                 "upcoming_count": c.upcoming_count(),
-                "source_url":    c.source_url,
+                "source_url":    source_url,
                 "fetched_at":    c.fetched_at,
                 "refresh_hours": c.refresh_hours,
                 "loaded_at":     c.loaded_at,
@@ -13026,7 +13219,7 @@ mod route_tests {
     }
 
     /// A rule that sets one device, as a person would save it.
-    fn rule_for(name: &str, device: &str, enabled: bool) -> Rule {
+    pub(super) fn rule_for(name: &str, device: &str, enabled: bool) -> Rule {
         serde_json::from_value(json!({
             "id": Uuid::new_v4(),
             "name": name,
@@ -13043,7 +13236,7 @@ mod route_tests {
 
     /// The router again, over `rules` as saved and as the engine compiled
     /// them against the store's devices.
-    async fn with_rules(mut s: AppState, rules: Vec<Rule>) -> (axum::Router, AppState) {
+    pub(super) async fn with_rules(mut s: AppState, rules: Vec<Rule>) -> (axum::Router, AppState) {
         let compiled = rule_resolver::compile_rules_for_store(&s.store, rules.clone())
             .await
             .unwrap();
@@ -13359,5 +13552,440 @@ mod route_tests {
             json!(["core.mode_away"]),
             "{body}"
         );
+    }
+}
+
+#[cfg(test)]
+mod refused_and_kept_tests {
+    //! Requests that used to be taken and then went wrong later, and answers
+    //! that said one thing while another had happened.
+    use super::route_tests::{app, call, rule_for, with_rules};
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    /// A progress stream's task noticed its reader had left only when it next
+    /// had an event to send. For a request nothing more is said about, that
+    /// was never: the task and its place on the event bus stayed for good.
+    #[tokio::test]
+    async fn a_progress_stream_ends_when_its_reader_leaves() {
+        let bus = hc_core::EventBus::new(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(forward_stream_events(
+            tx,
+            bus.subscribe(),
+            Vec::new(),
+            "homecore/plugins/plugin.test/commands/r-1/events".to_string(),
+        ));
+        // Reading, it stays: other traffic on the bus does not end it.
+        bus.publish(hc_types::event::Event::MqttMessage {
+            timestamp: chrono::Utc::now(),
+            topic: "homecore/devices/test/lamp/state".into(),
+            payload: b"{}".to_vec(),
+            retain: false,
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("the task went on after its reader left")
+            .unwrap();
+    }
+
+    /// `Authorization: bearer <token>` (the scheme in lower case) was no
+    /// token at all on the progress stream, so from a whitelisted address the
+    /// caller read it as the address's admin, whatever its own token allowed.
+    #[tokio::test]
+    async fn a_lower_case_bearer_is_still_its_own_token_on_a_progress_stream() {
+        let (_, _admin, mut s, _dir) = app().await;
+        s.whitelist = std::sync::Arc::new(vec!["192.168.1.200/32".parse().unwrap()]);
+        let reader = hc_auth::User {
+            id: Uuid::new_v4(),
+            username: "guest".into(),
+            password_hash: String::new(),
+            role: hc_auth::Role::ReadOnly,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        s.store.create_user(&reader).await.unwrap();
+        let token = s
+            .jwt
+            .issue(&reader.id.to_string(), &reader.username, reader.role, 0)
+            .unwrap();
+        let app = crate::router(s.clone(), None);
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            let mut req = Request::builder()
+                .uri("/api/v1/plugins/plugin.test/command/r-1/stream")
+                .header("authorization", format!("{scheme} {token}"))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((
+                    [192, 168, 1, 200],
+                    1234,
+                ))));
+            let res = app.clone().oneshot(req).await.unwrap();
+            // A read-only account holds no `plugins:read`.
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{scheme}");
+        }
+    }
+
+    /// A command that is not a JSON object was answered "accepted" and sent
+    /// as it was; nothing can act on it, and it then counted as a command its
+    /// plugin never confirmed.
+    #[tokio::test]
+    async fn a_command_that_is_not_an_object_is_refused() {
+        let (app, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        for body in [json!("on"), json!(42), json!([{ "on": true }]), json!(null)] {
+            let (st, answer) = call(
+                &app,
+                &token,
+                "PATCH",
+                "/api/v1/devices/test.lamp/state",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+            assert!(answer["error"].is_string(), "{answer}");
+        }
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/devices/test.lamp/state",
+            Some(json!({ "on": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{answer}");
+    }
+
+    /// An import skipped the check every other way of saving a scene makes:
+    /// a scene naming something that is no device id was stored, and failed
+    /// part way each time it ran.
+    #[tokio::test]
+    async fn an_imported_scene_names_device_ids_or_nothing_is_stored() {
+        let (app, token, s, _dir) = app().await;
+        let scenes = json!([
+            { "id": Uuid::new_v4(), "name": "Good", "states": { "test.lamp": { "on": true } } },
+            { "id": Uuid::new_v4(), "name": "Old", "states": { "lamp": { "on": true } } },
+        ]);
+        let (st, answer) = call(&app, &token, "POST", "/api/v1/scenes/import", Some(scenes)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["invalid_device_ids"], json!(["lamp"]), "{answer}");
+        assert!(s.store.list_scenes().await.unwrap().is_empty());
+
+        let good = json!([
+            { "id": Uuid::new_v4(), "name": "Good", "states": { "test.lamp": { "on": true } } },
+        ]);
+        let (st, answer) = call(&app, &token, "POST", "/api/v1/scenes/import", Some(good)).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+        assert_eq!(s.store.list_scenes().await.unwrap().len(), 1);
+    }
+
+    /// `PATCH /automations/{id}` took any priority, and a rule given one
+    /// outside the range could no longer be saved whole.
+    #[tokio::test]
+    async fn a_priority_out_of_range_is_refused_on_a_patch_too() {
+        let (_, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let rule = rule_for("Lamp on", "test.lamp", true);
+        let (app, s) = with_rules(s, vec![rule.clone()]).await;
+        let uri = format!("/api/v1/automations/{}", rule.id);
+        for priority in [1001, -1001, 5000] {
+            let (st, answer) = call(
+                &app,
+                &token,
+                "PATCH",
+                &uri,
+                Some(json!({ "priority": priority })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{priority}: {answer}");
+        }
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        assert_eq!(saved[0].priority, 0);
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            &uri,
+            Some(json!({ "priority": 1000 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert_eq!(answer["priority"], json!(1000));
+    }
+
+    /// A rule saved off with the reason it couldn't run kept that reason when
+    /// it was turned on after its device came back, alone or in bulk: it ran
+    /// and was shown as not running.
+    #[tokio::test]
+    async fn turning_on_a_rule_that_can_run_again_takes_its_old_error_off() {
+        let (_, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let mut one = rule_for("One", "test.lamp", false);
+        one.error = Some("references a device that is gone".into());
+        let mut two = rule_for("Two", "test.lamp", false);
+        two.error = Some("references a device that is gone".into());
+        let (app, s) = with_rules(s, vec![one.clone(), two.clone()]).await;
+
+        let uri = format!("/api/v1/automations/{}", one.id);
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            &uri,
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert_eq!(answer["enabled"], json!(true));
+        assert!(answer["error"].is_null(), "{answer}");
+
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/automations",
+            Some(json!({ "ids": [two.id], "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert!(answer["rules"][0]["error"].is_null(), "{answer}");
+
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        for rule in &saved {
+            assert!(rule.enabled, "{}", rule.name);
+            assert_eq!(rule.error, None, "{}", rule.name);
+        }
+        let (_, listed) = call(&app, &token, "GET", "/api/v1/automations", None).await;
+        for rule in listed.as_array().unwrap() {
+            assert!(rule["error"].is_null(), "{rule}");
+        }
+    }
+
+    /// A copy of a rule that can't run was written and listed, and then
+    /// answered 422 as if it had not been made; each retry made another.
+    #[tokio::test]
+    async fn a_copy_of_a_rule_that_cannot_run_is_made_and_says_why() {
+        let (_, token, mut s, dir) = app().await;
+        let files = crate::rule_file_store::RuleFileStore::new(dir.path().join("rules"));
+        std::fs::create_dir_all(dir.path().join("rules")).unwrap();
+        let broken = rule_for("Broken", "test.ghost", false);
+        files.write_rule(&broken).unwrap();
+        s.rule_file_store = Some(files);
+        let (app, s) = with_rules(s, vec![broken.clone()]).await;
+
+        let uri = format!("/api/v1/automations/{}/clone", broken.id);
+        let (st, copy) = call(&app, &token, "POST", &uri, None).await;
+        assert_eq!(st, StatusCode::CREATED, "{copy}");
+        assert_eq!(copy["name"], json!("Copy of Broken"));
+        assert_eq!(copy["enabled"], json!(false));
+        assert!(copy["error"].is_string(), "{copy}");
+
+        let id: Uuid = serde_json::from_value(copy["id"].clone()).unwrap();
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        let live = s.rules_handle.as_ref().unwrap().read().await.clone();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().any(|r| r.id == id && r.error.is_some()));
+        // The engine holds it too, off.
+        assert!(live.iter().any(|r| r.id == id && !r.enabled));
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("rules")).unwrap().count(),
+            2
+        );
+    }
+
+    /// A calendar's subscription address is the key to it. The list gave it
+    /// whole to anyone who may read automations.
+    #[tokio::test]
+    async fn only_who_may_fetch_calendars_is_given_their_addresses() {
+        let (_, admin, mut s, _dir) = app().await;
+        let entry = |id: &str, source_url: Option<&str>| hc_core::calendar_store::CalendarEntry {
+            id: id.into(),
+            path: std::path::PathBuf::from(format!("{id}.ics")),
+            source_url: source_url.map(str::to_string),
+            fetched_at: None,
+            refresh_hours: Some(24),
+            events: Vec::new(),
+            loaded_at: chrono::Utc::now(),
+        };
+        const SECRET: &str =
+            "https://calendar.google.com/calendar/ical/someone/private-0123abcd/basic.ics?key=k";
+        s.calendar = Some(std::sync::Arc::new(tokio::sync::RwLock::new(vec![
+            entry("family", Some(SECRET)),
+            entry("holidays", None),
+        ])));
+        let reader = hc_auth::User {
+            id: Uuid::new_v4(),
+            username: "guest".into(),
+            password_hash: String::new(),
+            role: hc_auth::Role::ReadOnly,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        s.store.create_user(&reader).await.unwrap();
+        let guest = s
+            .jwt
+            .issue(&reader.id.to_string(), &reader.username, reader.role, 0)
+            .unwrap();
+        let app = crate::router(s.clone(), None);
+
+        let (st, list) = call(&app, &admin, "GET", "/api/v1/calendars", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list[0]["source_url"], json!(SECRET));
+        assert!(list[1]["source_url"].is_null());
+
+        let (st, list) = call(&app, &guest, "GET", "/api/v1/calendars", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list[0]["source_url"], json!("https://calendar.google.com"));
+        assert!(!list.to_string().contains("private-0123abcd"), "{list}");
+        // An uploaded one still reads as uploaded.
+        assert!(list[1]["source_url"].is_null());
+    }
+
+    #[test]
+    fn a_calendars_site_holds_no_path_login_or_key() {
+        assert_eq!(
+            calendar_source_site("https://user:pw@p12-caldav.icloud.com:8443/published/2/abc?x=1"),
+            "https://p12-caldav.icloud.com:8443"
+        );
+        assert_eq!(
+            calendar_source_site("webcal://example.org/a/secret.ics"),
+            "webcal://example.org"
+        );
+        assert_eq!(calendar_source_site("not an address/secret"), "hidden");
+    }
+
+    /// `[auth] whitelist` makes a request with no credential an admin's. Any
+    /// web page open in a browser at such an address could send one (no JSON
+    /// body, so no preflight) and have it run: a scene, a plugin stopped,
+    /// homeCore restarted. A program there is still let in.
+    #[tokio::test]
+    async fn the_whitelist_does_not_cover_another_sites_page_in_a_browser() {
+        let (_, _token, mut s, _dir) = app().await;
+        s.whitelist = std::sync::Arc::new(vec!["192.168.1.200/32".parse().unwrap()]);
+        let app = crate::router(s.clone(), None);
+        let ask =
+            |method: &'static str, uri: String, marks: &'static [(&'static str, &'static str)]| {
+                let app = app.clone();
+                async move {
+                    let mut req = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "core.lan:8080");
+                    for (name, value) in marks {
+                        req = req.header(*name, *value);
+                    }
+                    let mut req = req.body(Body::empty()).unwrap();
+                    req.extensions_mut()
+                        .insert(ConnectInfo(std::net::SocketAddr::from((
+                            [192, 168, 1, 200],
+                            1234,
+                        ))));
+                    app.oneshot(req).await.unwrap().status()
+                }
+            };
+        let run_scene = || format!("/api/v1/scenes/{}/activate", Uuid::new_v4());
+
+        // A script, and the web app's server (Node marks its requests so).
+        assert_eq!(
+            ask("POST", run_scene(), &[]).await,
+            StatusCode::NOT_FOUND,
+            "let in, and there is no such scene"
+        );
+        assert_eq!(
+            ask(
+                "GET",
+                "/api/v1/devices".into(),
+                &[("sec-fetch-mode", "cors")]
+            )
+            .await,
+            StatusCode::OK
+        );
+        // A page homeCore itself served.
+        assert_eq!(
+            ask("POST", run_scene(), &[("origin", "http://core.lan:8080")]).await,
+            StatusCode::NOT_FOUND
+        );
+        // Another site's page.
+        for marks in [
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("sec-fetch-site", "same-site")][..],
+            &[("origin", "https://evil.example")][..],
+            &[("origin", "null")][..],
+        ] {
+            assert_eq!(
+                ask("POST", run_scene(), marks).await,
+                StatusCode::FORBIDDEN,
+                "{marks:?}"
+            );
+        }
+    }
+
+    /// A new threshold said `above: false` whatever its source read, until
+    /// the source next changed.
+    #[tokio::test]
+    async fn a_new_threshold_is_worked_out_as_it_is_made() {
+        let (_, _token, s, _dir) = app().await;
+        let mut freezer = DeviceState::new("test.freezer", "Freezer", "plugin.test");
+        freezer.attributes.insert("temperature".into(), json!(-2.0));
+        s.store.upsert_device(&freezer).await.unwrap();
+        let made = |name: &str, line: f64| CreateGlueBody {
+            glue_type: "threshold".into(),
+            id: format!("core.threshold_{name}"),
+            name: name.into(),
+            config: json!({
+                "source_device_id": "test.freezer",
+                "source_attribute": "temperature",
+                "threshold": line,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        };
+        for (name, line, above) in [("warm", -10.0, true), ("fine", 5.0, false)] {
+            let resp = create_glue(
+                State(s.clone()),
+                DevicesWrite(crate::auth_middleware::whitelist_claims()),
+                Json(made(name, line)),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                answer["attributes"]["above"],
+                json!(above),
+                "{name}: {answer}"
+            );
+            let kept = s
+                .store
+                .get_device(&format!("core.threshold_{name}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.attributes["above"], json!(above), "{name}");
+        }
     }
 }

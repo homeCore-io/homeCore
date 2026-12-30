@@ -27,6 +27,39 @@ pub fn core_config_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Held from reading a plugin's config file to writing it back, as
+/// [`core_config_lock`] is for homecore.toml.
+///
+/// A save of a plugin's settings and a change of its log level each read the
+/// file, changed it and wrote it whole, with nothing between them: two at
+/// once (two saves, or a save and a log level) kept only the last one's
+/// change. One lock for every plugin's file: each is held for a read and a
+/// write, never across a wait.
+pub fn plugin_config_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by an install or update of a plugin for all of it, and by an
+/// uninstall: one of them at a time, so an uninstall can't remove a plugin
+/// from under the update that is putting it in place. A tokio lock, since
+/// both wait (on a download, on the broker) while holding it.
+pub fn plugin_install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
+/// Read a plugin's config at `path`, lay `patch` over it by section, and
+/// write it back, as one step no other edit of a plugin's config can land
+/// in the middle of.
+pub fn patch_plugin_config_file(path: &Path, patch: &serde_json::Value) -> Result<()> {
+    let _edit = plugin_config_lock();
+    let current =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let next = apply_section_patch(&current, patch)?;
+    write_atomic(path, next.as_bytes()).with_context(|| format!("write {}", path.display()))
+}
+
 pub fn persist_plugin_enabled(config_path: &Path, plugin_id: &str, enabled: bool) -> Result<()> {
     let _edit = core_config_lock();
     let content = std::fs::read_to_string(config_path)
@@ -424,6 +457,46 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod plugin_config_lock_tests {
+    use super::*;
+
+    /// A save of a plugin's settings and a change of its log level each read
+    /// the file and wrote it whole: at once, one of the changes was lost.
+    #[test]
+    fn edits_of_a_plugin_config_made_at_once_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        std::fs::write(&path, "[logging]\nlevel = \"info\"\n").unwrap();
+        std::thread::scope(|s| {
+            for n in 0..16 {
+                let path = &path;
+                s.spawn(move || {
+                    let patch = serde_json::json!({ format!("s{n}"): { "set": true } });
+                    patch_plugin_config_file(path, &patch).unwrap();
+                });
+            }
+        });
+        let doc: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for n in 0..16 {
+            assert_eq!(
+                doc.get(format!("s{n}")).and_then(|s| s.get("set")),
+                Some(&toml::Value::Boolean(true)),
+                "edit {n} was lost"
+            );
+        }
+        assert_eq!(doc["logging"]["level"].as_str(), Some("info"));
+    }
+
+    /// An uninstall waits for the install or update that is running.
+    #[tokio::test]
+    async fn an_uninstall_waits_for_a_running_install() {
+        let installing = plugin_install_lock().lock().await;
+        assert!(plugin_install_lock().try_lock().is_err());
+        drop(installing);
+    }
 }
 
 #[cfg(test)]

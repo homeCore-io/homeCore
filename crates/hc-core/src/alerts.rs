@@ -79,6 +79,8 @@ pub struct AlertsHandle {
     /// What each config file's last load left out, by file: see
     /// [`crate::config_problems`].
     config: Arc<RwLock<BTreeMap<String, Vec<crate::config_problems::ConfigProblem>>>>,
+    /// The ecosystem profiles, for one whose instance is a plugin's too.
+    profiles: Arc<std::sync::OnceLock<Arc<crate::profiles::ProfileSet>>>,
 }
 
 impl Default for AlertsHandle {
@@ -97,6 +99,7 @@ impl Default for AlertsHandle {
             automations: Default::default(),
             notify_channel: Default::default(),
             config: Default::default(),
+            profiles: Default::default(),
         }
     }
 }
@@ -141,6 +144,9 @@ pub struct PluginAlerts {
     /// Plugins refused something that isn't theirs lately, by plugin id: see
     /// [`refusals`].
     pub refused: BTreeMap<String, Refusal>,
+    /// Plugins someone stopped, until they start again. What one of these
+    /// last reported no longer holds: see [`from_plugins`].
+    pub stopped: std::collections::BTreeSet<String>,
 }
 
 /// A plugin refused something that isn't its own: the latest, and since when.
@@ -289,6 +295,8 @@ impl PluginAlerts {
                 timestamp,
                 ..
             } => match status.as_str() {
+                // Running again: what it reports counts once more.
+                "starting" => self.stopped.remove(plugin_id),
                 "offline" | "not_responding" => {
                     // A stop after being up (or the first) is counted: a
                     // plugin that starts, connects and dies every half
@@ -320,24 +328,32 @@ impl PluginAlerts {
                 // Stopped by someone is not down; active is back, unless it
                 // keeps stopping: then only staying up is (see `settle`).
                 "active" => {
+                    let restarted = self.stopped.remove(plugin_id);
                     let looping = self
                         .drops
                         .get(plugin_id)
                         .is_some_and(|d| d.len() >= PLUGIN_DROPS_LOOP);
-                    match self.down.get_mut(plugin_id) {
+                    let back = match self.down.get_mut(plugin_id) {
                         Some(d) if looping => {
                             d.back = Some(*timestamp);
                             true
                         }
                         Some(_) => self.down.remove(plugin_id).is_some(),
                         None => false,
-                    }
+                    };
+                    back || restarted
                 }
-                // And what a stopped plugin last said no longer holds.
+                // And what a stopped plugin last said no longer holds: its
+                // notices, and its alerts. The alerts stayed for good: only
+                // the plugin could clear a storm warning or a "bridge
+                // unreachable" it had raised, and it was not running. They
+                // are kept (the broker keeps them too, and gives them back
+                // at any restart) but not shown until it runs again.
                 "stopped" => {
                     self.drops.remove(plugin_id);
                     let down = self.down.remove(plugin_id).is_some();
-                    self.notices.remove(plugin_id).is_some() || down
+                    let stopped = self.stopped.insert(plugin_id.clone());
+                    self.notices.remove(plugin_id).is_some() || down || stopped
                 }
                 _ => false,
             },
@@ -389,6 +405,16 @@ impl PluginAlerts {
             .collect()
     }
 
+    /// Every plugin homeCore knows of: the ones it runs, and any other heard
+    /// from (one on a runtime elsewhere).
+    pub fn known_ids(&self) -> impl Iterator<Item = &str> {
+        self.runs
+            .iter()
+            .chain(self.instances.keys())
+            .chain(self.kinds.keys())
+            .map(String::as_str)
+    }
+
     fn kind(&self, plugin_id: &str, topic: &str) -> Option<&PluginAlertKind> {
         self.kinds.get(plugin_id)?.iter().find(|k| k.topic == topic)
     }
@@ -418,6 +444,14 @@ impl AlertsHandle {
     /// off: see [`automations_off`].
     pub fn watch_automations(&self, rules: Arc<crate::RuleSet>) {
         let _ = self.automations.set(rules);
+        self.wake.notify_one();
+    }
+
+    /// Watch these ecosystem profiles for one in a plugin's instance: see
+    /// [`crate::config_problems::profile_instance_problems`].
+    pub fn watch_profiles(&self, profiles: Arc<crate::profiles::ProfileSet>) {
+        // Set once; a second call (tests) keeps the first.
+        let _ = self.profiles.set(profiles);
         self.wake.notify_one();
     }
 
@@ -803,6 +837,17 @@ async fn run(
         if let Ok(config) = handle.config.read() {
             after.extend(crate::config_problems::alerts(&config, &before, now));
         }
+        if let Some(profiles) = handle.profiles.get() {
+            let files = profiles.files();
+            if !files.is_empty() {
+                let problems =
+                    crate::config_problems::profile_instance_problems(&files, plugins.known_ids());
+                if !problems.is_empty() {
+                    let by_file = BTreeMap::from([(String::new(), problems)]);
+                    after.extend(crate::config_problems::alerts(&by_file, &before, now));
+                }
+            }
+        }
         if let Some(automations) = handle.automations.get() {
             // Which automations a removed device turned off changes only when
             // the automations do: look again only after an edit, not on
@@ -840,6 +885,15 @@ async fn run(
             }
         }
         primed = true;
+        // An alert standing since before this start is not a new one to an
+        // automation either. Each was announced as new at every start, so
+        // "on a leak alert, announce it" ran again whenever homeCore
+        // restarted with the leak still there. Clients still get the event.
+        let stood: std::collections::BTreeSet<&String> = after
+            .keys()
+            .filter(|id| !before.contains_key(*id) && standing.contains(*id))
+            .collect();
+        let stood: std::collections::BTreeSet<String> = stood.into_iter().cloned().collect();
         let mut now_standing: std::collections::BTreeSet<String> = after.keys().cloned().collect();
         if started.elapsed() < STANDING_GRACE {
             now_standing.extend(standing.iter().cloned());
@@ -859,7 +913,7 @@ async fn run(
                 let _ = pub_bus.publish(Event::AlertRaised {
                     timestamp: now,
                     alert: alert.clone(),
-                    update: before.contains_key(id),
+                    update: before.contains_key(id) || stood.contains(id),
                 });
             }
         }
@@ -1368,7 +1422,8 @@ pub fn try_rule(
 /// The alerts plugins say are true now, as the house chose to see them: a
 /// kind turned off (or off by default and never turned on) raises nothing,
 /// a severity is never above `error`, and an alert for a device that is gone
-/// is dropped. An alert still called for keeps when it was raised.
+/// or from a plugin someone stopped is dropped. An alert still called for
+/// keeps when it was raised.
 pub fn from_plugins(
     devices: &[DeviceState],
     plugins: &PluginAlerts,
@@ -1381,6 +1436,9 @@ pub fn from_plugins(
     let mut out = BTreeMap::new();
     for (device_id, reported) in &plugins.reported {
         let plugin_id = &reported.plugin_id;
+        if plugins.stopped.contains(plugin_id) {
+            continue;
+        }
         // A plugin speaks for its own devices, and for itself.
         let name = match by_id.get(device_id.as_str()) {
             Some(d) if &d.plugin_id == plugin_id => d.effective_name().to_string(),
@@ -1658,6 +1716,7 @@ mod tests {
         let sent_file = dir.path().join("alerts.sent");
         std::fs::write(&sent_file, r#"["config:glue.toml:two"]"#).unwrap();
         let bus = EventBus::new(64);
+        let mut events = bus.subscribe();
         let handle = AlertsHandle::new();
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut svc = NotificationService::new();
@@ -1706,6 +1765,22 @@ mod tests {
         assert!(sent[0].contains("three"));
         let noted = std::fs::read_to_string(&sent_file).unwrap();
         assert!(noted.contains("three") && noted.contains("two"));
+        // Nor is the standing one new to an automation: it was announced as
+        // a new alert at every start, so "when an alert is raised" ran again.
+        let mut new_to_rules = BTreeMap::new();
+        while let Ok(e) = events.try_recv() {
+            if let Event::AlertRaised { alert, update, .. } = e {
+                new_to_rules.entry(alert.id).or_insert(!update);
+            }
+        }
+        assert_eq!(
+            new_to_rules,
+            BTreeMap::from([
+                ("config:glue.toml:one".to_string(), true),
+                ("config:glue.toml:two".to_string(), false),
+                ("config:glue.toml:three".to_string(), true),
+            ])
+        );
     }
 
     /// A provider that does not answer holds up its own message only: the
@@ -2127,6 +2202,45 @@ mod tests {
             alerts: vec![],
         }));
         assert!(from_plugins(&devices, &p, &[], &BTreeMap::new(), now).is_empty());
+    }
+
+    /// A plugin's alerts stayed after someone stopped it: only the plugin
+    /// could clear its storm warning or "bridge unreachable", and it was not
+    /// running. They go while it is stopped, and are back when it runs.
+    #[test]
+    fn a_stopped_plugin_s_alerts_are_not_shown_until_it_runs_again() {
+        let devices = [wled("wled_1")];
+        let now = Utc::now();
+        let alert = || vec![PluginAlert::new("restarted", "Restarted")];
+        let mut p = plugins_saying("wled_1", "plugin.wled", alert());
+        p.absorb(&Event::PluginAlerts {
+            timestamp: now,
+            plugin_id: "plugin.wled".into(),
+            device_id: "plugin.wled".into(),
+            alerts: alert(),
+        });
+        let shown = |p: &PluginAlerts| from_plugins(&devices, p, &[], &BTreeMap::new(), now).len();
+        assert_eq!(shown(&p), 2);
+
+        assert!(p.absorb(&status("plugin.wled", "stopped", now)));
+        assert_eq!(shown(&p), 0, "its own alert and its device's both go");
+        // The broker hands its kept alerts back (homeCore restarted): still stopped.
+        p.absorb(&Event::PluginAlerts {
+            timestamp: now,
+            plugin_id: "plugin.wled".into(),
+            device_id: "wled_1".into(),
+            alerts: vec![PluginAlert::new("restarted", "Restarted again")],
+        });
+        assert_eq!(shown(&p), 0);
+        // Going offline on its way down does not bring them back.
+        p.absorb(&status("plugin.wled", "offline", now));
+        assert!(p.stopped.contains("plugin.wled"));
+
+        assert!(p.absorb(&status("plugin.wled", "active", now)));
+        assert_eq!(shown(&p), 2, "running again, what it says counts");
+        // Another plugin's stop changes nothing here.
+        p.absorb(&status("plugin.hue", "stopped", now));
+        assert_eq!(shown(&p), 2);
     }
 
     #[test]

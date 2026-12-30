@@ -398,6 +398,19 @@ pub struct ModeManager {
     alerts: Option<crate::alerts::AlertsHandle>,
 }
 
+/// The longest the mode loop sleeps before it looks at the clock again.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+
+/// How often every mode is worked out again from the sun with no transition
+/// due: the daily refresh of "today" times, and anything missed.
+const RECONCILE_EVERY: Duration = Duration::from_secs(3600);
+
+/// How long to sleep towards a transition `until` away: no more than a
+/// minute, so a clock that steps is noticed within one.
+fn nap(until: Duration) -> Duration {
+    until.min(LOOK_AGAIN)
+}
+
 impl ModeManager {
     pub fn new(
         bus: EventBus,
@@ -512,14 +525,30 @@ impl ModeManager {
             self.modes_path.display()
         );
 
+        let mut reconciled = tokio::time::Instant::now();
         loop {
             let (sleep_dur, next_transition) = self.compute_sleep(&modes);
 
             tokio::select! {
                 // ── Solar transition ──────────────────────────────────────
-                _ = tokio::time::sleep(sleep_dur) => {
-                    if let Some((_, ref mode_id, new_on)) = next_transition {
-                        self.flip_mode(mode_id, new_on, &modes).await;
+                // The wait is worked out from the wall clock and slept on
+                // one that never steps. Slept in one piece, hours long, a
+                // clock put right meanwhile (a board with no clock of its
+                // own that started three hours behind, a machine paused)
+                // left the mode that much late; a clock put back flipped
+                // it early, and the reconcile below flipped it back. So
+                // the clock is looked at again every minute, and a mode
+                // flips only once the clock says its time has come.
+                _ = tokio::time::sleep(nap(sleep_dur)) => {
+                    let due = next_transition
+                        .as_ref()
+                        .is_some_and(|(at, _, _)| hc_time::now_local() >= *at);
+                    if !due && reconciled.elapsed() < RECONCILE_EVERY {
+                        continue;
+                    }
+                    reconciled = tokio::time::Instant::now();
+                    if let (true, Some((_, ref mode_id, new_on))) = (due, &next_transition) {
+                        self.flip_mode(mode_id, *new_on, &modes).await;
                     }
                     // Reconcile every mode against the current solar position.
                     // Handles the simultaneous-edge case (e.g. sunset =
@@ -962,6 +991,22 @@ mod tests {
 
     fn naive_time(h: u32, m: u32) -> chrono::NaiveTime {
         chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    /// The wait for a sun time was slept in one piece, worked out from the
+    /// wall clock and slept on one that never steps: hours long, so a clock
+    /// put right meanwhile (a board started three hours behind) left the
+    /// mode that much late. The clock is looked at again within a minute.
+    #[test]
+    fn the_wait_for_a_sun_time_looks_at_the_clock_every_minute() {
+        assert_eq!(nap(Duration::from_secs(8 * 3600)), Duration::from_secs(60));
+        assert_eq!(nap(Duration::from_secs(60)), Duration::from_secs(60));
+        // The last stretch is slept exactly, so the mode flips on time.
+        assert_eq!(
+            nap(Duration::from_millis(12_345)),
+            Duration::from_millis(12_345)
+        );
+        assert_eq!(nap(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]

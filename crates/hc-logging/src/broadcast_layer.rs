@@ -37,17 +37,40 @@ impl<S: Subscriber> Layer<S> for BroadcastLayer {
         // Masked before anyone can read it: the stream, /logs, /diagnostics.
         let line = line_from_event(event).redacted();
 
-        // Push into ring buffer
-        if let Ok(mut ring) = self.ring.lock() {
+        // Into the ring and out to live subscribers under one lock, so a
+        // reader that takes the lock to subscribe and copy the ring
+        // ([`subscribe_with_history`]) gets every line once: in its copy or
+        // on its receiver, never both and never neither. Sending never
+        // waits. A poisoned lock (a panic while logging) still broadcasts.
+        let mut ring = self.ring.lock().ok();
+        if let Some(ring) = ring.as_mut() {
             if ring.len() >= self.capacity {
                 ring.pop_front();
             }
             ring.push_back(line.clone());
         }
-
-        // Broadcast to live subscribers (ignore SendError — no subscribers is fine)
+        // No subscribers is the usual case, not a failure.
         let _ = self.tx.send(line);
     }
+}
+
+/// The last `history` lines kept, and a receiver for every line after them.
+///
+/// Taken together under the ring's lock, which the layer holds while it adds
+/// a line and sends it. Copying the ring first and subscribing afterwards
+/// lost every line logged in between: a log stream sent its history, which
+/// can take a while on a slow connection, and only then began to listen.
+pub fn subscribe_with_history(
+    ring: &LogRing,
+    tx: &LogSender,
+    history: usize,
+) -> (Vec<LogLine>, broadcast::Receiver<LogLine>) {
+    // A poisoned lock still holds the lines: a panic while logging must not
+    // cost the reader the log that says why.
+    let ring = ring.lock().unwrap_or_else(|e| e.into_inner());
+    let rx = tx.subscribe();
+    let start = ring.len().saturating_sub(history);
+    (ring.iter().skip(start).cloned().collect(), rx)
 }
 
 /// A tracing event as a [`LogLine`], stamped now.
@@ -120,5 +143,37 @@ impl tracing::field::Visit for FieldVisitor {
             self.fields
                 .insert(field.name().to_string(), serde_json::Value::Number(n));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// A log stream copied the ring, sent that history, and only then
+    /// subscribed: a line logged in between was in neither. Taken together,
+    /// every line is in the history or on the receiver, once.
+    #[test]
+    fn history_and_the_live_tail_meet_with_no_line_lost_or_doubled() {
+        let (layer, tx, ring) = BroadcastLayer::new(100);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("one");
+            tracing::info!("two");
+            let (history, mut rx) = subscribe_with_history(&ring, &tx, 10);
+            // Logged while the history is still on its way out.
+            tracing::info!("three");
+
+            let said: Vec<_> = history.iter().map(|l| l.message.as_str()).collect();
+            assert_eq!(said, ["one", "two"]);
+            assert_eq!(rx.try_recv().unwrap().message, "three");
+            assert!(rx.try_recv().is_err(), "nothing from the history again");
+
+            // Only as much history as asked for.
+            let (history, _rx) = subscribe_with_history(&ring, &tx, 1);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].message, "three");
+        });
     }
 }

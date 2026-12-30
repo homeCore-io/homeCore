@@ -6476,6 +6476,12 @@ handle_event()
           └── execute_actions(device_snapshot)      ← threaded to all script sites
 ```
 
+The steps of one run share that snapshot until a step waits (`Delay`,
+`DelayPerMode`, `WaitForEvent`, `WaitForExpression`, `WaitAlertCleared`,
+`RunRuleActions`, or steps holding one). After a wait the snapshot is taken
+again from the cache, so "wait 10 minutes, then if the door is still open"
+asks about the door after the wait, not at the firing.
+
 **DashMap cache** (`Arc<DashMap<String, HashMap<String, JsonValue>>>`):
 - Pre-populated at startup from `state.list_devices()`
 - Updated on every `DeviceStateChanged` event before rule evaluation

@@ -13,14 +13,14 @@
 #
 # Device IDs in homeCore:
 #   A Zigbee2MQTT friendly name becomes the local id of a homeCore device in
-#   the profile's instance (`zigbee`): lower-cased, spaces made `_`.
-#   Example: Z2M device "Living Room Light" → homeCore ID "zigbee.living_room_light"
+#   the profile's instance (`z2m`): lower-cased, spaces made `_`.
+#   Example: Z2M device "Living Room Light" → homeCore ID "z2m.living_room_light"
 #   Tip: use underscore-separated names in Z2M (e.g. "living_room_light") for
 #   cleaner device IDs.
 
 [ecosystem]
 name        = "zigbee2mqtt"
-instance    = "zigbee"
+instance    = "z2m"
 description = "Zigbee2MQTT bridge"
 
 
@@ -29,7 +29,7 @@ description = "Zigbee2MQTT bridge"
 #
 # Zigbee2MQTT publishes one complete JSON object per device on a single topic.
 # All attributes present in the payload are mapped through field_map and coerce,
-# then written to homecore/devices/zigbee/{device}/state.
+# then written to homecore/devices/z2m/{device}/state.
 #
 # field_map: rename Z2M attribute keys to homeCore canonical attribute names.
 #   Format:  z2m_key = "homecore_attribute"
@@ -144,7 +144,7 @@ json_field = "state"
 # ---------------------------------------------------------------------------
 
 [[ecosystem.cmd_topics]]
-source = "homecore/devices/zigbee/{device}/cmd"
+source = "homecore/devices/z2m/{device}/cmd"
 target = "zigbee2mqtt/{device}/set"
 
   [ecosystem.cmd_topics.field_map]

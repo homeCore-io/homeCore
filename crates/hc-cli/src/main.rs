@@ -516,8 +516,20 @@ async fn make_client(cli: &Cli, cfg: &Config) -> Result<Client> {
         return Ok(Client::new(Transport::Tcp { base_url, token }));
     }
 
-    let token = cfg.credentials.as_ref().map(|c| c.token.clone());
+    // The stored login only when it was made for the address it is about to
+    // be sent to. It used to go to the config's TCP address whichever host
+    // had issued it: a login made with `--url https://house` was sent, on
+    // every later command without `--url`, to http://127.0.0.1:8080.
+    let token = stored_token_for(cfg, &cfg.tcp_url);
     pick_local(&cfg.uds_path, &cfg.tcp_url, token).await
+}
+
+/// The stored login's token, when the login was made for `base_url`.
+fn stored_token_for(cfg: &Config, base_url: &str) -> Option<String> {
+    cfg.credentials
+        .as_ref()
+        .filter(|c| c.host.trim_end_matches('/') == base_url.trim_end_matches('/'))
+        .map(|c| c.token.clone())
 }
 
 /// The TCP address and token, resolved the same way `make_client` does.
@@ -528,12 +540,10 @@ fn tcp_target(cli: &Cli, cfg: &Config) -> (String, Option<String>) {
         .unwrap_or_else(|| cfg.tcp_url.clone())
         .trim_end_matches('/')
         .to_string();
-    let token = cli.token.clone().or_else(|| {
-        cfg.credentials
-            .as_ref()
-            .filter(|c| c.host.trim_end_matches('/') == base_url)
-            .map(|c| c.token.clone())
-    });
+    let token = cli
+        .token
+        .clone()
+        .or_else(|| stored_token_for(cfg, &base_url));
     (base_url, token)
 }
 
@@ -1481,6 +1491,30 @@ fn rand_password(len: usize) -> String {
             CHARSET[i] as char
         })
         .collect()
+}
+
+#[cfg(test)]
+mod stored_token_tests {
+    use super::*;
+
+    /// A login made with `--url https://house` was sent as the Bearer token
+    /// to the config's own TCP address on every command without `--url`.
+    #[test]
+    fn a_stored_login_goes_only_to_the_address_it_was_made_for() {
+        let cfg = Config {
+            tcp_url: "http://127.0.0.1:8080".into(),
+            credentials: Some(StoredCredentials {
+                host: "https://house.example/".into(),
+                token: "the-token".into(),
+            }),
+            ..Config::default()
+        };
+        assert_eq!(stored_token_for(&cfg, &cfg.tcp_url), None);
+        assert_eq!(
+            stored_token_for(&cfg, "https://house.example"),
+            Some("the-token".into())
+        );
+    }
 }
 
 #[cfg(test)]

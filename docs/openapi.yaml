@@ -27,6 +27,13 @@ info:
     `X-Forwarded-For` is never consulted, so a reverse proxy in front of core
     presents *its own* address, not the client's.
 
+    The whitelist trusts the programs at an address, not the pages its browser
+    opens. A request with no credential that a browser marks as coming from
+    another site's page (`Sec-Fetch-Site` other than `same-origin` or `none`,
+    or an `Origin` that is not this server) is refused with `403`, whatever
+    its address. Scripts and other programs send neither header and are let
+    in as before. Since core 0.3.24.
+
     **Authorization** is by scope, not role. Handlers declare a required scope
     such as `devices:read` or `automations:write`, and roles map onto sets of
     scopes — so "which role can call this" is a property of the scope, and each
@@ -936,6 +943,15 @@ paths:
           $ref: "#/components/responses/DeviceActionForAdmins"
         "400":
           $ref: "#/components/responses/InvalidDeviceId"
+        "422":
+          description: |
+            The body is not a JSON object (`"on"`, `42`, a list). A command is
+            an attribute write or `{"action": …}`; nothing is sent. Before core
+            0.3.24 such a body was answered 202 and published as it was.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "202":
           description: |
             Command accepted and published to MQTT. `correlation_id` is the id
@@ -1589,7 +1605,10 @@ paths:
       summary: Update enabled state and/or priority only
       description: |
         Turning on a rule that can't run (a deleted device, or its alert rule
-        deleted) is refused with 422, and nothing is written.
+        deleted) is refused with 422, and nothing is written. A `priority`
+        outside -1000 to 1000 is refused with 422 too, as on create and
+        replace (since core 0.3.24). A rule that can run is answered with no
+        `error`: one kept from when it could not is taken off.
       tags: [automations]
       security:
         - bearerAuth: []
@@ -1606,6 +1625,8 @@ paths:
                   type: boolean
                 priority:
                   type: integer
+                  minimum: -1000
+                  maximum: 1000
             example:
               enabled: false
       responses:
@@ -1620,7 +1641,9 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "422":
-          description: It can't run, so it can't be turned on; `error` says why
+          description: |
+            It can't run, so it can't be turned on, or `priority` is outside
+            -1000 to 1000; `error` says which
 
     delete:
       operationId: deleteAutomation
@@ -5053,6 +5076,10 @@ paths:
         reviews it), and any `error` on the original is cleared. The clone is written to a new
         `.ron` file and registered with the running rule engine. No request body.
 
+        A copy of a rule that can't run (it names a device that is gone) is made all the
+        same, off, with `error` saying why, like any rule saved off that can't run. Before
+        core 0.3.24 the copy was made and the answer was 422.
+
         Requires the `automations:write` permission.
       tags: [automations]
       security:
@@ -5074,12 +5101,6 @@ paths:
           $ref: "#/components/responses/InvalidAutomationId"
         "404":
           $ref: "#/components/responses/NotFound"
-        "422":
-          description: The clone was written to disk but failed to compile for the rule engine
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Failed to write the clone's rule file
           content:
@@ -5569,6 +5590,11 @@ paths:
         The body is deserialized into the full `Scene` type, so `id`, `name`,
         and `states` must all be present on every element (there are no serde
         defaults) even though `id` is discarded.
+
+        Every key of every scene's `states` must be a device id, as when one
+        scene is created or changed. If any is not, nothing is stored and the
+        answer is 400 naming them (since core 0.3.24; before, such a scene was
+        stored and failed part way each time it ran).
       tags: [scenes]
       security:
         - bearerAuth: []
@@ -5594,6 +5620,8 @@ paths:
                     description: Number of scenes stored
               example:
                 imported: 3
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -8157,7 +8185,12 @@ paths:
                       description: Events whose start is in the future
                     source_url:
                       type: [string, "null"]
-                      description: Set only when the calendar was fetched via `POST /calendars/fetch`
+                      description: |
+                        Set only when the calendar was fetched via `POST /calendars/fetch`.
+                        The whole address for a caller with `automations:write`. For
+                        anyone else only where it is from (`https://calendar.google.com`),
+                        since core 0.3.24: a subscription address is the key to the
+                        calendar. An address that can't be read as one shows as `hidden`.
                     fetched_at:
                       type: [string, "null"]
                       format: date-time

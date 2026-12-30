@@ -217,12 +217,14 @@ async fn handle_socket(
     //   bus_closed          — log broadcast channel closed (server shutdown)
     //   socket_closed       — recv returned None (client went away)
     let reason: &'static str = 'sock: {
-        // History flush.
-        let history: Vec<LogLine> = {
-            let ring = state.ring.lock().unwrap();
-            let start = ring.len().saturating_sub(history_count);
-            ring.iter().skip(start).cloned().collect()
-        };
+        // History, and a receiver for everything after it, taken together.
+        // Subscribing only once the history had been sent lost every line
+        // logged while it was going out.
+        let (history, mut rx) = hc_logging::broadcast_layer::subscribe_with_history(
+            &state.ring,
+            &state.tx,
+            history_count,
+        );
         for line in history {
             if !filter.passes(&line) {
                 continue;
@@ -236,7 +238,6 @@ async fn handle_socket(
         }
 
         // Live tail.
-        let mut rx = state.tx.subscribe();
         let mut recheck = tokio::time::interval(std::time::Duration::from_secs(30));
         recheck.tick().await;
         loop {

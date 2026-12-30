@@ -585,6 +585,10 @@ impl Core {
         // Alert engine: works out what needs attention from the stored
         // devices and the time rules, and announces the difference (H4).
         if let Some(handle) = self.alerts.clone() {
+            // A profile in a plugin's instance is said as an alert.
+            if let Some(p) = self.profiles.clone() {
+                handle.watch_profiles(p);
+            }
             alerts::spawn(
                 self.pub_bus.clone(),
                 self.state.clone(),

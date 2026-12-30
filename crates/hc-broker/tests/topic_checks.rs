@@ -184,3 +184,106 @@ async fn a_login_core_made_uses_only_the_topics_it_may() {
     let topics = heard(&mut core_ev, Duration::from_millis(500)).await;
     assert_eq!(topics, ["homecore/plugins/plugin.wled/x"]);
 }
+
+/// A login connecting as `client_id` and keeping its session, and whether
+/// the broker said it had one saved.
+async fn keeping_session(
+    port: u16,
+    client_id: &str,
+    user: &str,
+    pass: &str,
+) -> (AsyncClient, EventLoop, bool) {
+    let mut o = MqttOptions::new(client_id, "127.0.0.1", port);
+    o.set_credentials(user, pass);
+    o.set_clean_session(false);
+    o.set_keep_alive(Duration::from_secs(5));
+    let (c, mut ev) = AsyncClient::new(o, 64);
+    let t = std::time::Instant::now();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ev.poll()).await {
+            Ok(Ok(Event::Incoming(Packet::ConnAck(ack)))) => return (c, ev, ack.session_present),
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) if t.elapsed() < Duration::from_secs(10) => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            other => panic!("{user} did not connect as {client_id}: {other:?}"),
+        }
+    }
+}
+
+/// The broker keeps a session under its client id alone. A plugin that
+/// connected with a device's client id was handed the device's saved session
+/// and, with it, messages on topics it may not subscribe to, without ever
+/// asking for them. The device itself still gets its session back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_session_is_not_handed_to_a_login_that_may_not_have_its_topics() {
+    let port = free_port();
+    Broker::new(BrokerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        v5_port: None,
+        clients: vec![ClientAcl {
+            client_id: "internal.core".into(),
+            password: "core-pw".into(),
+            allow_pub: vec![],
+            allow_sub: vec![],
+        }],
+        live_logins: Some(LiveLogins(Arc::new(|_, user, pass| {
+            matches!(user, "shelly-login" | "plugin.hue") && pass == "p"
+        }))),
+        // A device login stays outside `homecore/`; a plugin has its own topics.
+        topic_checks: Some(TopicChecks(Arc::new(
+            |user, topic, _access: Access| match user {
+                "shelly-login" => topic.starts_with("shellies/"),
+                _ => topic.starts_with(&format!("homecore/plugins/{user}/")),
+            },
+        ))),
+        ..Default::default()
+    })
+    .spawn()
+    .unwrap();
+
+    let (core, mut core_ev) = client(port, "internal.core", "core-pw", None).await;
+    tokio::spawn(async move {
+        loop {
+            if core_ev.poll().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+
+    // The device subscribes, keeping its session, and goes away.
+    let (device, mut device_ev, had) = keeping_session(port, "shelly-1", "shelly-login", "p").await;
+    assert!(!had);
+    device
+        .subscribe("shellies/shelly-1/command", QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    heard(&mut device_ev, Duration::from_millis(500)).await;
+    device.disconnect().await.unwrap();
+    heard(&mut device_ev, Duration::from_millis(300)).await;
+    drop(device_ev);
+
+    // It comes back: its session, and what was sent meanwhile.
+    core.publish("shellies/shelly-1/command", QoS::AtLeastOnce, false, "a")
+        .await
+        .unwrap();
+    let (device, mut device_ev, had) = keeping_session(port, "shelly-1", "shelly-login", "p").await;
+    assert!(had, "the device's own session was not kept");
+    assert_eq!(
+        heard(&mut device_ev, Duration::from_secs(1)).await,
+        ["shellies/shelly-1/command"]
+    );
+    device.disconnect().await.unwrap();
+    heard(&mut device_ev, Duration::from_millis(300)).await;
+    drop(device_ev);
+
+    // A plugin connects with the device's client id: no session, no messages.
+    let (_plugin, mut plugin_ev, had) = keeping_session(port, "shelly-1", "plugin.hue", "p").await;
+    assert!(!had, "the plugin was given the device's session");
+    core.publish("shellies/shelly-1/command", QoS::AtLeastOnce, false, "b")
+        .await
+        .unwrap();
+    let topics = heard(&mut plugin_ev, Duration::from_secs(2)).await;
+    assert!(topics.is_empty(), "{topics:?}");
+}

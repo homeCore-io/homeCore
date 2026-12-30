@@ -688,15 +688,18 @@ impl StateBridge {
                     sink(&line);
                 }
                 if let Some(ref tx) = self.log_tx {
-                    // Push into ring buffer for late subscribers.
-                    if let Some(ref ring) = self.log_ring {
-                        if let Ok(mut r) = ring.lock() {
-                            if r.len() >= r.capacity() {
-                                r.pop_front();
-                            }
-                            r.push_back(line.clone());
+                    // Into the ring for late subscribers and out to live
+                    // ones under the ring's lock, as core's own lines go: a
+                    // log stream that subscribes and copies the ring under
+                    // that lock then gets each line once.
+                    let mut ring = self.log_ring.as_ref().and_then(|r| r.lock().ok());
+                    if let Some(r) = ring.as_mut() {
+                        if r.len() >= r.capacity() {
+                            r.pop_front();
                         }
+                        r.push_back(line.clone());
                     }
+                    // No one listening is the usual case, not a failure.
                     let _ = tx.send(line);
                 }
             }
@@ -992,7 +995,9 @@ impl StateBridge {
                     as_read.keep_changes_since(&now, &mut device);
                 }
             }
-            self.store.upsert_device(&device).await?;
+            if !self.write_back(&device, existed).await? {
+                return Ok(());
+            }
         }
 
         if came_online {
@@ -1616,6 +1621,26 @@ impl StateBridge {
         Ok(())
     }
 
+    /// Write a device a report was worked out for. One that was read from
+    /// the store (`existed`) is written only if it is still there: `false`
+    /// when someone removed it while the report was handled, and then
+    /// nothing follows from the report. It used to be written back whole,
+    /// so a device removed at the wrong moment was added again at once.
+    async fn write_back(&self, device: &DeviceState, existed: bool) -> Result<bool> {
+        if !existed {
+            self.store.upsert_device(device).await?;
+            return Ok(true);
+        }
+        let written = self.store.upsert_known_device(device).await?;
+        if !written {
+            debug!(
+                device_id = %device.device_id,
+                "Device removed while its report was handled; the report is dropped"
+            );
+        }
+        Ok(written)
+    }
+
     async fn handle_availability(&self, device_id: &str, available: bool) -> Result<()> {
         let stored = self.store.get_device(device_id).await?;
         let existed = stored.is_some();
@@ -1642,7 +1667,9 @@ impl StateBridge {
             let devices = self.store.list_devices().await?;
             device.canonical_name = Some(ensure_unique_canonical_name(&device, &devices));
         }
-        self.store.upsert_device(&device).await?;
+        if !self.write_back(&device, existed).await? {
+            return Ok(());
+        }
 
         // Only emit an event when availability actually changes — plugins
         // re-publish availability on every refresh cycle, and emitting an
@@ -3098,6 +3125,56 @@ mod alert_tests {
         );
         let stored = store.get_device("hue.scene_1").await.unwrap().unwrap();
         assert_eq!(stored.attributes["active"], serde_json::json!(true));
+    }
+
+    /// A report read the device, someone removed it, and the report wrote it
+    /// back: the device was added again the moment it had been removed.
+    #[tokio::test]
+    async fn a_report_for_a_device_removed_meanwhile_does_not_bring_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let pub_bus = EventBus::new(16);
+        let announce = pub_bus.clone();
+        store.on_change(move |e| {
+            let _ = announce.publish(e);
+        });
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus.clone(), store.clone());
+        let topic = "homecore/devices/yolink/door_1/state";
+        bridge
+            .handle_mqtt(topic, br#"{"open":false}"#)
+            .await
+            .unwrap();
+
+        // As the report had it when it began, then the removal, then its write.
+        let mut read = store.get_device("yolink.door_1").await.unwrap().unwrap();
+        assert!(store.delete_device("yolink.door_1").await.unwrap());
+        let mut rx = pub_bus.subscribe();
+        read.attributes
+            .insert("open".into(), serde_json::json!(true));
+        assert!(!bridge.write_back(&read, true).await.unwrap());
+        read.available = false;
+        assert!(!bridge.write_back(&read, true).await.unwrap());
+        assert!(store.get_device("yolink.door_1").await.unwrap().is_none());
+        assert!(
+            !matches!(rx.try_recv(), Ok(Event::DeviceAdded { .. })),
+            "nothing is announced as added"
+        );
+        // A device still there is written as before.
+        bridge
+            .handle_mqtt("homecore/devices/yolink/door_2/state", br#"{"open":false}"#)
+            .await
+            .unwrap();
+        let mut two = store.get_device("yolink.door_2").await.unwrap().unwrap();
+        two.attributes
+            .insert("open".into(), serde_json::json!(true));
+        assert!(bridge.write_back(&two, true).await.unwrap());
+        let now = store.get_device("yolink.door_2").await.unwrap().unwrap();
+        assert_eq!(now.attributes["open"], serde_json::json!(true));
     }
 
     /// A plugin repeating "online" for a device already online is noted, not

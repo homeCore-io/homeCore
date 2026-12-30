@@ -549,6 +549,18 @@ impl AlertRule {
                 }
             }
         }
+        // The same time twice was saved and then never raised: a window
+        // that starts and ends at 22:00 held no moment at all.
+        if let (Some(a), Some(u)) = (
+            self.after.as_deref().and_then(parse_time_of_day),
+            self.until.as_deref().and_then(parse_time_of_day),
+        ) {
+            if a == u {
+                return Err(
+                    "`after` and `until` are the same time: leave both out for all day".into(),
+                );
+            }
+        }
         if self.for_minutes == Some(0) {
             return Err("`for_minutes` must be at least 1, or left out".into());
         }
@@ -598,7 +610,8 @@ impl AlertRule {
 
     /// Whether `now` (local time of day) is inside the rule's window. No
     /// times means always; only `after` means until midnight; only `until`
-    /// means from midnight.
+    /// means from midnight; the same time twice means all day (a rule saved
+    /// that way before it was refused never raised).
     pub fn in_window(&self, now: NaiveTime) -> bool {
         let after = self.after.as_deref().and_then(parse_time_of_day);
         let until = self.until.as_deref().and_then(parse_time_of_day);
@@ -606,7 +619,7 @@ impl AlertRule {
             (None, None) => true,
             (Some(a), None) => now >= a,
             (None, Some(u)) => now < u,
-            (Some(a), Some(u)) if a <= u => now >= a && now < u,
+            (Some(a), Some(u)) if a < u => now >= a && now < u,
             (Some(a), Some(u)) => now >= a || now < u,
         }
     }
@@ -706,6 +719,20 @@ mod tests {
         assert!(!rule(Some("22:00"), None).in_window(t("01:00")));
         assert!(rule(None, Some("06:00")).in_window(t("01:00")));
         assert!(rule(None, None).in_window(t("12:00")));
+    }
+
+    /// A window from 22:00 until 22:00 was saved without complaint and then
+    /// never raised: no time is both at or after 22:00 and before it. It is
+    /// refused now, and one already stored means all day.
+    #[test]
+    fn a_window_that_starts_and_ends_at_the_same_time_is_refused_and_reads_as_all_day() {
+        let r = rule(Some("22:00"), Some("22:00"));
+        assert!(r.validate().unwrap_err().contains("same time"));
+        assert!(r.in_window(t("22:00")));
+        assert!(r.in_window(t("03:00")));
+        assert!(r.in_window(t("21:59")));
+        // The seconds a time picker adds make no difference.
+        assert!(rule(Some("22:00"), Some("22:00:00")).validate().is_err());
     }
 
     #[test]

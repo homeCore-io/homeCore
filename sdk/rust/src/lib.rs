@@ -2564,6 +2564,9 @@ impl PluginClient {
                     if let Some(dt) = hc_types::device_id::parse_device_topic(&p.topic) {
                         let device_id = dt.device_id();
                         match dt.kind {
+                            // A command the broker kept and sent again
+                            // at this subscribe: not one to run.
+                            "cmd" if session::replayed_command(&p) => {}
                             // A command for one of this plugin's devices.
                             "cmd" => match serde_json::from_slice::<Value>(&p.payload) {
                                 Ok(cmd) => on_command(device_id, cmd),
@@ -3481,18 +3484,33 @@ async fn dispatch_action(mgmt: &ManagementHandle, client: &AsyncClient, cmd: &Va
     // An action answered later, on this task.
     if !BUILT_IN_ACTIONS.contains(&action.as_str()) {
         if let Some(fut) = mgmt.async_handler.as_ref().and_then(|h| h(cmd)) {
-            let mut resp = fut.await;
-            if !resp.is_object() {
-                resp = json!({ "status": "ok", "result": resp });
-            }
-            resp["request_id"] =
-                Value::String(cmd["request_id"].as_str().unwrap_or("").to_string());
-            return resp;
+            return with_request_id(
+                fut.await,
+                cmd["request_id"].as_str().unwrap_or("").to_string(),
+            );
         }
     }
 
     // Fall through to synchronous built-ins + custom handler.
     handle_management_cmd(mgmt, cmd)
+}
+
+/// A handler's answer with the request's id on it. An answer that is not a
+/// JSON object (a string, a list, a number) is the result of a request that
+/// worked.
+///
+/// Only the asynchronous handler's answer was wrapped so: the same value from
+/// a [custom handler](ManagementHandle::with_custom_handler) had the id
+/// written into it as a key, which panics on anything but an object, so the
+/// action was answered "the plugin failed" though it had run.
+fn with_request_id(resp: Value, request_id: String) -> Value {
+    let mut resp = if resp.is_object() {
+        resp
+    } else {
+        json!({ "status": "ok", "result": resp })
+    };
+    resp["request_id"] = Value::String(request_id);
+    resp
 }
 
 /// Keep the REST access core sent, tell the plugin, and answer.
@@ -3528,16 +3546,10 @@ async fn dispatch_api_access(mgmt: &ManagementHandle, cmd: &Value) -> Value {
         }
     }
     if let Some(fut) = mgmt.async_handler.as_ref().and_then(|h| h(cmd)) {
-        let mut resp = fut.await;
-        if !resp.is_object() {
-            resp = json!({ "status": "ok", "result": resp });
-        }
-        resp["request_id"] = Value::String(request_id);
-        return resp;
+        return with_request_id(fut.await, request_id);
     }
-    if let Some(mut resp) = mgmt.custom_handler.as_ref().and_then(|h| h(cmd)) {
-        resp["request_id"] = Value::String(request_id);
-        return resp;
+    if let Some(resp) = mgmt.custom_handler.as_ref().and_then(|h| h(cmd)) {
+        return with_request_id(resp, request_id);
     }
     match parsed {
         Ok(_) => json!({ "request_id": request_id, "status": "ok" }),
@@ -3795,9 +3807,8 @@ fn handle_management_cmd(mgmt: &ManagementHandle, cmd: &Value) -> Value {
         }
         _ => {
             if let Some(ref h) = mgmt.custom_handler {
-                if let Some(mut resp) = h(cmd) {
-                    resp["request_id"] = Value::String(request_id);
-                    return resp;
+                if let Some(resp) = h(cmd) {
+                    return with_request_id(resp, request_id);
                 }
             }
             serde_json::json!({
@@ -4277,6 +4288,36 @@ mod async_and_files_tests {
         let r = dispatch_management_cmd(&mgmt, &c, &json!({ "action": "fine", "request_id": "f" }))
             .await;
         assert_eq!(r["status"], "ok");
+    }
+
+    /// A custom handler that answered with a string or a list had the
+    /// request id written into that as a key, which panics: the action ran
+    /// and homeCore was told the plugin had failed. The asynchronous handler's
+    /// same answer was already taken as the result.
+    #[tokio::test]
+    async fn a_custom_handler_may_answer_with_something_other_than_an_object() {
+        let mgmt = bare().with_custom_handler(|cmd| match cmd["action"].as_str() {
+            Some("text") => Some(json!("done")),
+            Some("list") => Some(json!([1, 2])),
+            Some("api_access") => Some(json!(true)),
+            _ => None,
+        });
+        let c = client();
+        for (action, result) in [
+            ("text", json!("done")),
+            ("list", json!([1, 2])),
+            ("api_access", json!(true)),
+        ] {
+            let r = dispatch_management_cmd(
+                &mgmt,
+                &c,
+                &json!({ "action": action, "request_id": "r1" }),
+            )
+            .await;
+            assert_eq!(r["status"], "ok", "{action}: {r}");
+            assert_eq!(r["result"], result, "{action}: {r}");
+            assert_eq!(r["request_id"], "r1");
+        }
     }
 }
 

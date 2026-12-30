@@ -439,50 +439,72 @@ impl RuleWatcher {
                 }
 
                 // Full reload fallback.
-                let dir2 = dir_clone.clone();
-                match tokio::task::spawn_blocking(move || load_all(&dir2)).await {
-                    Ok(Ok(new_rules)) => {
-                        *source_handle.write().await = new_rules.clone();
-                        let rules_for_purge = new_rules.clone();
-                        let compiled = match crate::rule_resolver::compile_rules_for_store(
-                            &store, new_rules,
-                        )
-                        .await
-                        {
-                            Ok(rules) => rules,
-                            Err(e) => {
-                                warn!(dir = %dir_clone.display(), error = %e, "Rule files in {} changed but the rules could not be prepared to run: {e}. The rules that were running keep running; fix the files and save again", dir_clone.display());
-                                continue;
-                            }
-                        };
-                        let count = compiled.len();
-                        *handle.write().await = compiled;
-                        let dir3 = dir_clone.clone();
-                        if let Ok(map) =
-                            tokio::task::spawn_blocking(move || scan_paths(&dir3)).await
-                        {
-                            *path_index.write().await = map;
-                        }
-                        if let Some(ref cb) = on_reload {
-                            cb(&rules_for_purge);
-                        }
-                        info!(
-                            count,
-                            "Rule files in {} changed; loaded all {count} rules again",
-                            dir_clone.display()
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        warn!(dir = %dir_clone.display(), error = %e, "Rule files in {} changed but the folder could not be read: {e}. The rules that were running keep running", dir_clone.display());
-                    }
-                    Err(e) => {
-                        warn!(dir = %dir_clone.display(), error = %e, "Loading the rule files in {} again crashed: {e}. The rules that were running keep running; the next change to a file there tries again", dir_clone.display());
-                    }
-                }
+                full_reload(
+                    &dir_clone,
+                    &store,
+                    &source_handle,
+                    &handle,
+                    &path_index,
+                    &on_reload,
+                )
+                .await;
             }
         });
 
         Ok(Self { _watcher: watcher })
+    }
+}
+
+/// Load every rule file again and swap the result in.
+async fn full_reload(
+    dir: &Path,
+    store: &StateStore,
+    source_handle: &Arc<RuleSet>,
+    handle: &Arc<RuleSet>,
+    path_index: &Arc<RwLock<HashMap<PathBuf, uuid::Uuid>>>,
+    on_reload: &Option<RulesReloadCallback>,
+) {
+    let dir2 = dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || load_all(&dir2)).await {
+        Ok(Ok(new_rules)) => {
+            *source_handle.write().await = new_rules.clone();
+            let compiled = match crate::rule_resolver::compile_rules_for_store(store, new_rules)
+                .await
+            {
+                Ok(rules) => rules,
+                Err(e) => {
+                    warn!(dir = %dir.display(), error = %e, "Rule files in {} changed but the rules could not be prepared to run: {e}. The rules that were running keep running; fix the files and save again", dir.display());
+                    return;
+                }
+            };
+            let count = compiled.len();
+            *handle.write().await = compiled;
+            let dir3 = dir.to_path_buf();
+            match tokio::task::spawn_blocking(move || scan_paths(&dir3)).await {
+                Ok(map) => *path_index.write().await = map,
+                Err(e) => {
+                    warn!(dir = %dir.display(), error = %e, "Listing the rule files in {} crashed after loading them: {e}. The rules are loaded; the next change to one file loads every file again instead of that one", dir.display())
+                }
+            }
+            // The rules as they run, not as written. Handed the rules as
+            // written, the engine took one that no longer compiles (a
+            // device it names is gone) for on, and left its runs in flight
+            // and its waits going, though it had just been held off.
+            if let Some(cb) = on_reload {
+                cb(&handle.read().await);
+            }
+            info!(
+                count,
+                "Rule files in {} changed; loaded all {count} rules again",
+                dir.display()
+            );
+        }
+        Ok(Err(e)) => {
+            warn!(dir = %dir.display(), error = %e, "Rule files in {} changed but the folder could not be read: {e}. The rules that were running keep running", dir.display());
+        }
+        Err(e) => {
+            warn!(dir = %dir.display(), error = %e, "Loading the rule files in {} again crashed: {e}. The rules that were running keep running; the next change to a file there tries again", dir.display());
+        }
     }
 }
 
@@ -739,6 +761,28 @@ mod watcher_tests {
         std::fs::remove_file(r.rules.join("old.ron")).unwrap();
         r.batch(&["old.ron"]).await;
         assert_eq!(r.names().await, vec!["New".to_string()]);
+    }
+
+    /// Loading every file again told the engine about the rules as written.
+    /// One that no longer compiles (it names a device that is gone) is held
+    /// off, but as written it is on: its runs in flight and its waits were
+    /// left going. One changed file's reload already told it the truth.
+    #[tokio::test]
+    async fn a_full_reload_tells_the_engine_which_rules_are_held_off() {
+        let ghost = format!(
+            r#"Rule(id: "{ID}", name: "Ghost", enabled: true, priority: 0, trigger: ManualTrigger, actions: [(action: SetDeviceState(device_id: "test.ghost", state: {{"on": true}}))])"#
+        );
+        let r = Reloader::new(&[("ghost.ron", &ghost)]).await;
+        let told: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+        let sink = Arc::clone(&told);
+        let cb: RulesReloadCallback = Arc::new(move |rules: &[Rule]| {
+            *sink.lock().unwrap() = rules.iter().map(|r| (r.name.clone(), r.enabled)).collect();
+        });
+        full_reload(&r.rules, &r.store, &r.source, &r.live, &r.index, &Some(cb)).await;
+        assert_eq!(*told.lock().unwrap(), vec![("Ghost".to_string(), false)]);
+        // As written it is still on, so it runs again once the device is back.
+        assert!(r.source.read().await[0].enabled);
+        assert!(r.live.read().await[0].error.is_some());
     }
 
     /// A broken file makes a `[BROKEN]` stub. Fixing it, or deleting it,

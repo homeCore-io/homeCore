@@ -308,6 +308,24 @@ impl DeviceStore {
     /// The previous record is compared under `writing`, so two writers racing
     /// on one device each compare against what the other actually left.
     pub fn upsert(&self, state: &DeviceState) -> Result<DeviceWrite> {
+        Ok(self
+            .write(state, false)?
+            .expect("a write that may add a device always writes"))
+    }
+
+    /// [`upsert`](Self::upsert), but only if the device is still there:
+    /// `None`, and nothing written, when it is not.
+    ///
+    /// For a writer that read the device, worked on it and writes it back (a
+    /// state report, an availability). Someone removing the device in between
+    /// had it written straight back as a new device: it was in the list
+    /// again, and among the removed devices too. The check is made under the
+    /// lock [`delete`](Self::delete) holds, so the two cannot cross.
+    pub fn upsert_existing(&self, state: &DeviceState) -> Result<Option<DeviceWrite>> {
+        self.write(state, true)
+    }
+
+    fn write(&self, state: &DeviceState, only_existing: bool) -> Result<Option<DeviceWrite>> {
         let json = serde_json::to_string(state).context("device state serialisation failed")?;
         let _writing = self.writing.lock().unwrap();
         let write_txn = self.db.begin_write()?;
@@ -323,6 +341,8 @@ impl DeviceStore {
                 None if table.get(state.device_id.as_str())?.is_some() => {
                     DeviceWrite::MetadataChanged
                 }
+                // Dropping the transaction writes nothing.
+                None if only_existing => return Ok(None),
                 None => DeviceWrite::Added,
             };
             table.insert(state.device_id.as_str(), json.as_str())?;
@@ -334,7 +354,7 @@ impl DeviceStore {
         // Unmarked under the cache lock: a state-only change landing after
         // this marks its device again, and the next flush writes it.
         self.dirty.lock().unwrap().remove(&state.device_id);
-        Ok(kind)
+        Ok(Some(kind))
     }
 
     /// Change a device as it stands now: `change` is given the newest record
@@ -652,6 +672,38 @@ mod seen_tests {
             "the full write superseded it"
         );
         assert_eq!(on_disk(&db, "lamp").last_seen, lamp.last_seen);
+    }
+
+    /// A state report read the device, and wrote it back after someone had
+    /// removed it: the device was added again, listed and removed at once.
+    #[test]
+    fn a_device_removed_meanwhile_is_not_written_back() {
+        let (_dir, _db, store) = store();
+        let mut lamp = DeviceState::new("test.lamp", "Lamp", "plugin.test");
+        store.upsert(&lamp).unwrap();
+
+        // Still there: written, state or metadata.
+        lamp.attributes.insert("on".into(), serde_json::json!(true));
+        assert_eq!(
+            store.upsert_existing(&lamp).unwrap(),
+            Some(DeviceWrite::StateOnly)
+        );
+        lamp.name = "Lamp two".into();
+        assert_eq!(
+            store.upsert_existing(&lamp).unwrap(),
+            Some(DeviceWrite::MetadataChanged)
+        );
+
+        // Removed while the report was being worked out.
+        assert!(store.delete("test.lamp").unwrap());
+        lamp.attributes
+            .insert("on".into(), serde_json::json!(false));
+        assert!(!store.upsert_state_only(&lamp));
+        assert_eq!(store.upsert_existing(&lamp).unwrap(), None);
+        assert!(store.get("test.lamp").unwrap().is_none());
+        assert!(store.list().unwrap().is_empty());
+        // A new device still goes in the usual way.
+        assert_eq!(store.upsert(&lamp).unwrap(), DeviceWrite::Added);
     }
 
     #[test]

@@ -424,6 +424,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// How long the registry's server has to take a connection.
+const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long it may send nothing, before its answer or in the middle of one.
+/// Not a limit on the whole download: a runtime is hundreds of megabytes.
+const IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The HTTP client the registry is fetched with: one that gives up on a
+/// server that stops answering.
+///
+/// It had no time limit of any kind. A registry that took the connection and
+/// then said nothing (or a download whose route went away halfway) left the
+/// install waiting for good, holding the lock that lets one install run at a
+/// time, so every later install waited behind it; nothing was logged.
+fn http_client(
+    connect_within: std::time::Duration,
+    idle_for: std::time::Duration,
+) -> reqwest::Client {
+    match reqwest::Client::builder()
+        .connect_timeout(connect_within)
+        .read_timeout(idle_for)
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "Could not build the registry's HTTP client with its time limits ({e}); using \
+                 one without, so a registry that stops answering can hold an install up until \
+                 the request is given up"
+            );
+            reqwest::Client::new()
+        }
+    }
+}
+
 /// A client for a remote (or local) signed registry index.
 ///
 /// The index is fetched and signature-checked **fresh on every call** — never
@@ -441,7 +476,7 @@ impl RegistryClient {
         Self {
             url,
             public_key,
-            http: reqwest::Client::new(),
+            http: http_client(CONNECT_WITHIN, IDLE_FOR),
         }
     }
 
@@ -624,13 +659,29 @@ async fn fetch_bytes(
         return local(path);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut resp = http.get(url).send().await?.error_for_status()?;
+        // Said in words: reqwest's own "operation timed out" names neither
+        // who stopped nor what was being waited for.
+        let stalled = |e: reqwest::Error, got: usize| {
+            if e.is_timeout() {
+                anyhow::anyhow!(
+                    "the server stopped answering after {got} bytes of {url}; try again"
+                )
+            } else {
+                anyhow::Error::from(e)
+            }
+        };
+        let mut resp = http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| stalled(e, 0))?
+            .error_for_status()?;
         let total = resp
             .content_length()
             .or((listed_size > 0).then_some(listed_size));
         let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 * 1024 * 1024) as usize);
         progress(0, total);
-        while let Some(chunk) = resp.chunk().await? {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| stalled(e, bytes.len()))? {
             bytes.extend_from_slice(&chunk);
             progress(bytes.len() as u64, total);
         }
@@ -653,6 +704,48 @@ mod tests {
 
     fn sample() -> Vec<u8> {
         br#"{"schema":"1","plugins":[{"id":"plugin.lutron","name":"Lutron","versions":[{"version":"1.2.0","artifacts":[{"os":"linux","arch":"x86_64","url":"https://x/hc-lutron.tar.zst","sha256":"ab"}]}]}]}"#.to_vec()
+    }
+
+    /// The registry client had no time limit: a server that took the
+    /// connection and never answered, or stopped partway through a file,
+    /// held the install (and the one-install-at-a-time lock) for good.
+    #[tokio::test]
+    async fn a_registry_that_stops_answering_fails_the_fetch_instead_of_hanging() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut n = 0;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                if n == 1 {
+                    // The second time: start a file, then go quiet.
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhalf")
+                        .await
+                        .unwrap();
+                }
+                held.push(stream);
+                n += 1;
+            }
+        });
+        let short = std::time::Duration::from_millis(200);
+        let http = http_client(short, short);
+        let url = format!("http://{addr}/index.json");
+        for what in ["never answers", "stops partway"] {
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                fetch_bytes(&http, &url, 0, &|_, _| {}),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a server that {what} was waited on for good"));
+            let e = format!("{:#}", got.expect_err(what));
+            assert!(e.contains("stopped answering"), "{what}: {e}");
+        }
+        server.abort();
     }
 
     #[test]

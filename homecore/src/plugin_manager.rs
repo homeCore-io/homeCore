@@ -395,6 +395,7 @@ async fn supervise(
         // the same lines arrive over MQTT and only the tail is kept.
         let heard = Arc::new(AtomicBool::new(false));
         let launched = Utc::now();
+        let mut silence = Silence::since(Instant::now());
         for stream in [
             child.stdout.take().map(OutputStream::Out),
             child.stderr.take().map(OutputStream::Err),
@@ -492,7 +493,7 @@ async fn supervise(
                     }
                     break 'wait uptime
                 }
-                why = gone_quiet(&plugins, &entry.id, launched, &heard) => {
+                why = gone_quiet(&plugins, &entry.id, launched, &heard, &mut silence) => {
                     // Running but silent is the worst way to fail: it looks fine.
                     // Say so, with what it printed, and start it again.
                     let last = tail
@@ -596,14 +597,37 @@ async fn supervise(
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
+/// Whether core is on its broker, as [`follow_core_link`] was told. `true`
+/// until it is told anything.
+static CORE_LINK: std::sync::OnceLock<watch::Receiver<bool>> = std::sync::OnceLock::new();
+
+/// Give the supervisors core's own broker connection to follow, so they do
+/// not take a plugin as hung while core itself can hear no one. Call once,
+/// before any plugin is started.
+pub fn follow_core_link(link: watch::Receiver<bool>) {
+    if CORE_LINK.set(link).is_err() {
+        warn!(
+            "The plugin supervisors were given homeCore's broker connection to follow a second \
+             time; they keep following the first"
+        );
+    }
+}
+
+fn core_linked() -> bool {
+    CORE_LINK.get().is_none_or(|link| *link.borrow())
+}
+
 /// Resolves only when a running plugin has gone quiet: no heartbeat within
 /// [`CONNECT_GRACE`] of its launch, or none for [`SILENT_AFTER`] since its
-/// last. Says which. Sets `heard` once one arrives.
+/// last. Says which. Sets `heard` once one arrives. `silence` is kept by the
+/// caller for the whole run, since this future is made again on every pass
+/// of the supervisor's loop.
 async fn gone_quiet(
     plugins: &Arc<RwLock<HashMap<String, PluginRecord>>>,
     plugin_id: &str,
     launched: chrono::DateTime<Utc>,
     heard: &AtomicBool,
+    silence: &mut Silence,
 ) -> &'static str {
     loop {
         tokio::time::sleep(QUIET_CHECK).await;
@@ -613,11 +637,66 @@ async fn gone_quiet(
             .get(plugin_id)
             .and_then(|r| r.last_heartbeat)
             .filter(|t| *t >= launched);
-        if let Some(why) = quiet(launched, beat, Utc::now()) {
+        if let Some(why) = silence.look(beat, core_linked(), Instant::now()) {
             return why;
         }
         if beat.is_some() {
             heard.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How long a running plugin has said nothing, counted on a clock that only
+/// runs forward at one pace.
+///
+/// The heartbeat's time of day used to be compared with the time of day now.
+/// When the system clock was set forward by more than [`SILENT_AFTER`] (the
+/// first time sync on a machine with no clock of its own, a resume from
+/// sleep), every plugin's last heartbeat was at once "five minutes old", and
+/// every plugin was stopped and started again. The same happened when core
+/// lost its own broker connection for that long: it heard no heartbeat
+/// because it heard nothing, and restarted plugins that were fine.
+struct Silence {
+    /// The last heartbeat seen, to tell a new one by.
+    last: Option<chrono::DateTime<Utc>>,
+    /// When a new heartbeat was last seen; the launch, until the first.
+    since: Instant,
+}
+
+impl Silence {
+    fn since(launch: Instant) -> Self {
+        Self {
+            last: None,
+            since: launch,
+        }
+    }
+
+    /// Take one look: `beat` is the plugin's last heartbeat since its launch,
+    /// `core_linked` whether core is on its broker. Whether the plugin has
+    /// gone quiet as of `now`, and why.
+    fn look(
+        &mut self,
+        beat: Option<chrono::DateTime<Utc>>,
+        core_linked: bool,
+        now: Instant,
+    ) -> Option<&'static str> {
+        if beat.is_some() && beat != self.last {
+            self.last = beat;
+            self.since = now;
+        }
+        if !core_linked {
+            // Core can hear no plugin now: none of this time counts against
+            // one, and each gets a full wait once core is back.
+            self.since = now;
+            return None;
+        }
+        let silent = now.saturating_duration_since(self.since);
+        match self.last {
+            None if silent > CONNECT_GRACE => {
+                Some("hasn't connected to homeCore's broker since it started")
+            }
+            Some(_) if silent > SILENT_AFTER => Some("has stopped answering homeCore's checks"),
+            _ => None,
         }
     }
 }
@@ -629,24 +708,6 @@ fn ago(d: Duration) -> String {
         0..=119 => format!("{s} s"),
         120..=7199 => format!("{} min", s / 60),
         _ => format!("{} h", s / 3600),
-    }
-}
-
-/// Whether a plugin launched at `launched`, last heard at `beat`, is quiet
-/// `now`, and why.
-fn quiet(
-    launched: chrono::DateTime<Utc>,
-    beat: Option<chrono::DateTime<Utc>>,
-    now: chrono::DateTime<Utc>,
-) -> Option<&'static str> {
-    let past =
-        |since: chrono::DateTime<Utc>, d: Duration| (now - since).to_std().is_ok_and(|e| e > d);
-    match beat {
-        None if past(launched, CONNECT_GRACE) => {
-            Some("hasn't connected to homeCore's broker since it started")
-        }
-        Some(t) if past(t, SILENT_AFTER) => Some("has stopped answering homeCore's checks"),
-        _ => None,
     }
 }
 
@@ -1250,21 +1311,66 @@ mod quiet_tests {
 
     #[test]
     fn a_plugin_that_never_beats_is_quiet_after_the_grace() {
-        let t0 = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
-        assert_eq!(quiet(t0, None, t0 + Span::seconds(60)), None);
+        let t0 = Instant::now();
+        let mut s = Silence::since(t0);
+        assert_eq!(s.look(None, true, t0 + Duration::from_secs(60)), None);
         assert_eq!(
-            quiet(t0, None, t0 + Span::seconds(121)),
+            s.look(None, true, t0 + Duration::from_secs(121)),
             Some("hasn't connected to homeCore's broker since it started")
         );
     }
 
     #[test]
     fn a_plugin_that_beat_is_quiet_only_once_it_stops() {
-        let t0 = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
-        let beat = t0 + Span::seconds(1);
-        assert_eq!(quiet(t0, Some(beat), t0 + Span::seconds(200)), None);
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0);
+        let beat = Some(wall + Span::seconds(1));
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(1)), None);
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(200)), None);
+        // A new beat starts the wait again.
+        let next = Some(wall + Span::seconds(260));
+        assert_eq!(s.look(next, true, t0 + Duration::from_secs(260)), None);
+        assert_eq!(s.look(next, true, t0 + Duration::from_secs(500)), None);
         assert_eq!(
-            quiet(t0, Some(beat), beat + Span::seconds(301)),
+            s.look(next, true, t0 + Duration::from_secs(561)),
+            Some("has stopped answering homeCore's checks")
+        );
+    }
+
+    /// The heartbeat's time of day was compared with the time of day now, so
+    /// a system clock set forward (a first time sync, a resume from sleep)
+    /// made every plugin look silent and restarted all of them. Only time
+    /// that passed here counts now, whatever the heartbeat's stamp says.
+    #[test]
+    fn a_clock_set_forward_does_not_make_a_plugin_quiet() {
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0);
+        // Stamped a day before "now" by the clock on the wall, heard a
+        // moment ago by ours.
+        let beat = Some(wall - Span::days(1));
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(10)), None);
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(15)), None);
+    }
+
+    /// While core is off its own broker it hears no heartbeat from anyone:
+    /// after five minutes of that it restarted every plugin, though each
+    /// would have carried on once the broker was back.
+    #[test]
+    fn time_core_is_off_its_broker_does_not_count_against_a_plugin() {
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0);
+        let beat = Some(wall);
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(5)), None);
+        for at in [100, 400, 900] {
+            assert_eq!(s.look(beat, false, t0 + Duration::from_secs(at)), None);
+        }
+        // Back on the broker: a full wait from here, then it is quiet.
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(1100)), None);
+        assert_eq!(
+            s.look(beat, true, t0 + Duration::from_secs(1201)),
             Some("has stopped answering homeCore's checks")
         );
     }

@@ -76,15 +76,22 @@ pub async fn run(
             }
             Ok(())
         }
-        EventsCommand::Watch { types, device } => watch(target, output, types, device).await,
+        EventsCommand::Watch { types, device } => {
+            watch(target, output, types, device, QUIET_AFTER).await
+        }
     }
 }
+
+/// How long the stream may say nothing before it is taken as gone. homeCore
+/// pings every 30 s, so a live one is never this quiet.
+const QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(75);
 
 async fn watch(
     target: &Target,
     output: &str,
     types: &Option<String>,
     device: &Option<String>,
+    quiet_after: std::time::Duration,
 ) -> Result<()> {
     let url = stream_url(target, types, device)?;
     let mut delay = std::time::Duration::from_secs(1);
@@ -97,7 +104,22 @@ async fn watch(
                 }
                 connected_once = true;
                 delay = std::time::Duration::from_secs(1);
-                while let Some(msg) = ws.next().await {
+                loop {
+                    // A connection that died without a word (a cable pulled,
+                    // the server's machine switched off) never ends this
+                    // read: the command sat there for good, printing nothing
+                    // and never reconnecting.
+                    let msg = match tokio::time::timeout(quiet_after, ws.next()).await {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => break,
+                        Err(_) => {
+                            eprintln!(
+                                "hc-cli: no word from homeCore for {} s; taking the connection as lost",
+                                quiet_after.as_secs()
+                            );
+                            break;
+                        }
+                    };
                     match msg {
                         Ok(Message::Text(text)) => {
                             let Ok(event) = serde_json::from_str::<Value>(&text) else {
@@ -235,6 +257,44 @@ mod tests {
             base_url: url.into(),
             token: token.map(str::to_string),
         }
+    }
+
+    /// A connection that went silent without closing was read for ever: no
+    /// events, no "reconnecting", and a script waiting on the command never
+    /// heard another thing.
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_is_dropped_and_connected_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                // Shake hands, then say nothing and never close.
+                held.push(tokio_tungstenite::accept_async(stream).await.unwrap());
+                seen_tx.send(()).unwrap();
+            }
+        });
+        let t = target(&format!("http://{addr}"), None);
+        let watching = tokio::spawn(async move {
+            watch(
+                &t,
+                "json",
+                &None,
+                &None,
+                std::time::Duration::from_millis(100),
+            )
+            .await
+        });
+        for n in 1..=2 {
+            tokio::time::timeout(std::time::Duration::from_secs(10), seen.recv())
+                .await
+                .unwrap_or_else(|_| panic!("connection {n} never came"))
+                .unwrap();
+        }
+        watching.abort();
+        server.abort();
     }
 
     #[test]

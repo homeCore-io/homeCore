@@ -104,6 +104,18 @@ pub struct EcosystemRouter {
     /// retained `online` a device or bridge announces on (re)connect teaches
     /// its name before its first state report.
     raw_vars: std::sync::Mutex<HashMap<Arc<str>, HashMap<String, String>>>,
+    /// Per instance, the topic name each local id was first made from, and
+    /// the names since turned away for making an id another already has.
+    names: std::sync::Mutex<HashMap<Arc<str>, Names>>,
+}
+
+/// Whose each local id of an instance is: see [`EcosystemRouter::is_another_s`].
+#[derive(Default, Clone)]
+struct Names {
+    /// By local id, the topic name it was first made from.
+    first: HashMap<String, String>,
+    /// Topic names turned away, so each is said once.
+    refused: std::collections::HashSet<String>,
 }
 
 impl EcosystemRouter {
@@ -379,6 +391,7 @@ impl EcosystemRouter {
 
         Ok(Self {
             raw_vars: std::sync::Mutex::new(HashMap::new()),
+            names: std::sync::Mutex::new(HashMap::new()),
             state_entries,
             availability_entries,
             cmd_entries,
@@ -396,7 +409,10 @@ impl EcosystemRouter {
         // Try state topics first.
         for entry in &self.state_entries {
             if let Some(vars) = match_segments(&entry.segments, topic) {
-                let result = self.apply_state(entry, &vars, payload)?;
+                // `None`: the id is another topic name's; said in `is_another_s`.
+                let Some(result) = self.apply_state(entry, &vars, payload)? else {
+                    return Ok(None);
+                };
                 debug!(%topic, device_id = %result_device_id(&result), "State topic matched");
                 return Ok(Some(result));
             }
@@ -418,10 +434,13 @@ impl EcosystemRouter {
         entry: &CompiledState,
         vars: &HashMap<String, String>,
         raw_payload: &[u8],
-    ) -> Result<InboundResult> {
+    ) -> Result<Option<InboundResult>> {
         let config = &entry.config;
         // Resolve device ID.
         let local = resolve_local_id(config, &entry.segments, vars)?;
+        if self.is_another_s(entry.instance.as_ref(), &local, &entry.segments, vars) {
+            return Ok(None);
+        }
         let device_id = format!("{}.{local}", entry.instance);
         self.learn_raw_vars(&entry.instance, vars);
         let device = describe_device(entry, &local, vars);
@@ -442,13 +461,13 @@ impl EcosystemRouter {
         // say): no reading. As a scalar it would read as "" — off, for a
         // relay — and as a full state it would wipe the device's.
         if raw_str.is_empty() {
-            return Ok(InboundResult::State {
+            return Ok(Some(InboundResult::State {
                 profile: Arc::clone(&entry.profile_name),
                 device_id,
                 payload: Value::Object(Map::new()),
                 partial: true,
                 device,
-            });
+            }));
         }
 
         let mut json_value: Value = if let Ok(v) = serde_json::from_str(raw_str) {
@@ -482,13 +501,13 @@ impl EcosystemRouter {
             }
             let mut obj = Map::new();
             obj.insert(attr_name, json_value);
-            return Ok(InboundResult::State {
+            return Ok(Some(InboundResult::State {
                 profile: Arc::clone(&entry.profile_name),
                 device_id,
                 payload: Value::Object(obj),
                 partial: true, // scalar topics are always partial updates
                 device,
-            });
+            }));
         }
 
         // Full JSON object — apply field_map and coercions.
@@ -502,13 +521,13 @@ impl EcosystemRouter {
         let nothing = mapped.as_object().is_some_and(Map::is_empty);
         let partial = nothing || config.partial.unwrap_or(true);
 
-        Ok(InboundResult::State {
+        Ok(Some(InboundResult::State {
             profile: Arc::clone(&entry.profile_name),
             device_id,
             payload: mapped,
             partial,
             device,
-        })
+        }))
     }
 
     fn apply_availability(
@@ -518,17 +537,19 @@ impl EcosystemRouter {
         raw_payload: &[u8],
     ) -> Result<Option<InboundResult>> {
         let config = &entry.config;
-        self.learn_raw_vars(&entry.instance, vars);
         let device_var = device_capture(&entry.segments, vars);
 
         let device_id = match device_var {
-            Some(d) => format!(
-                "{}.{}",
-                entry.instance,
-                checked_local(&local_part(d), &config.pattern)?
-            ),
+            Some(d) => {
+                let local = checked_local(&local_part(d), &config.pattern)?;
+                if self.is_another_s(entry.instance.as_ref(), &local, &entry.segments, vars) {
+                    return Ok(None);
+                }
+                format!("{}.{local}", entry.instance)
+            }
             None => return Ok(None),
         };
+        self.learn_raw_vars(&entry.instance, vars);
 
         let raw_str = std::str::from_utf8(raw_payload)
             .unwrap_or("")
@@ -615,6 +636,52 @@ impl EcosystemRouter {
         Ok(source.map(|_| results))
     }
 
+    /// Whether `local` already stands for a device with another topic name.
+    ///
+    /// An id is made by lower-casing a topic name and turning everything
+    /// else into `_`, so `Living Room` and `living_room` both make
+    /// `living_room`. They were taken as one device: each one's reports
+    /// overwrote the other's, and a command reached only one of them. The
+    /// first name seen keeps the id; a later one is turned away and said
+    /// once, so its messages are not taken for the first's.
+    fn is_another_s(
+        &self,
+        instance: &str,
+        local: &str,
+        segments: &[Segment],
+        vars: &HashMap<String, String>,
+    ) -> bool {
+        // The device's own name in the topic. Without one (a fixed topic)
+        // there is nothing two devices could differ by.
+        let Some(name) = device_capture(segments, vars) else {
+            return false;
+        };
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        let known = match names.get_mut(instance) {
+            Some(k) => k,
+            None => names.entry(Arc::from(instance)).or_default(),
+        };
+        match known.first.get(local) {
+            Some(first) if first == name => false,
+            Some(first) => {
+                if known.refused.insert(name.clone()) {
+                    warn!(
+                        instance,
+                        local_id = local,
+                        first = %first,
+                        second = %name,
+                        "Two devices of {instance} have topic names that make the same homeCore id {instance}.{local}: {first:?} and {name:?}. {first:?} keeps the id; messages from {name:?} are ignored until one of the two is renamed on the device so the names differ by more than case and punctuation"
+                    );
+                }
+                true
+            }
+            None => {
+                known.first.insert(local.to_string(), name.clone());
+                false
+            }
+        }
+    }
+
     /// Remember the captures of an instance's topic that its ids change.
     fn learn_raw_vars(&self, instance: &Arc<str>, vars: &HashMap<String, String>) {
         let changed: Vec<(String, String)> = vars
@@ -658,6 +725,20 @@ impl EcosystemRouter {
         let mut raw = self.raw_vars.lock().unwrap();
         for (instance, names) in was {
             raw.entry(instance).or_default().extend(names);
+        }
+        // And whose each id is: a reload must not hand an id to the other
+        // of two names that clash, whichever reports first after it.
+        let was = older
+            .names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        for (instance, known) in was {
+            let mine = names.entry(instance).or_default();
+            for (local, name) in known.first {
+                mine.first.entry(local).or_insert(name);
+            }
         }
     }
 
@@ -1069,6 +1150,50 @@ attribute = "on"
     fn make_router(toml_src: &str) -> EcosystemRouter {
         let profile = load_profile_str(toml_src).unwrap();
         EcosystemRouter::new(vec![profile], None).unwrap()
+    }
+
+    /// `Living Room` and `living_room` both make the id `living_room`.
+    /// They were one device to homeCore: each one's reports overwrote the
+    /// other's, and a command reached whichever reported last. The first
+    /// keeps the id, and the second is turned away.
+    #[test]
+    fn two_topic_names_that_make_one_id_are_not_one_device() {
+        let router = make_router(Z2M_PROFILE);
+        let on = br#"{"state":"ON"}"#;
+        assert!(router
+            .route_inbound("zigbee2mqtt/Living Room", on)
+            .unwrap()
+            .is_some());
+        // The other device, state and availability: not the first's.
+        assert!(router
+            .route_inbound("zigbee2mqtt/living_room", br#"{"state":"OFF"}"#)
+            .unwrap()
+            .is_none());
+        assert!(router
+            .route_inbound(
+                "zigbee2mqtt/living_room/availability",
+                br#"{"state":"offline"}"#
+            )
+            .unwrap()
+            .is_none());
+        // The first goes on reporting, and commands go to it.
+        assert!(router
+            .route_inbound("zigbee2mqtt/Living Room", on)
+            .unwrap()
+            .is_some());
+        let sent = router
+            .route_outbound("homecore/devices/zigbee/living_room/cmd", br#"{"on":true}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent[0].target_topic, "zigbee2mqtt/Living Room/set");
+
+        // A reloaded router remembers whose the id is.
+        let reloaded = make_router(Z2M_PROFILE);
+        reloaded.learn_from(&router);
+        assert!(reloaded
+            .route_inbound("zigbee2mqtt/living_room", on)
+            .unwrap()
+            .is_none());
     }
 
     // --- Z2M inbound state ---
@@ -1503,7 +1628,7 @@ payload = "raw_bool"
     #[test]
     fn z2m_example_takes_shared_names() {
         let z2m = example("zigbee2mqtt");
-        let cmd = "homecore/devices/zigbee/lamp/cmd";
+        let cmd = "homecore/devices/z2m/lamp/cmd";
         let out = outbound(
             &z2m,
             cmd,

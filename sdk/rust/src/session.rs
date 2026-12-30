@@ -225,7 +225,7 @@ pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
         crate::not_a_device_topic(&publish.topic);
         return None;
     };
-    if t.kind != "cmd" {
+    if t.kind != "cmd" || replayed_command(publish) {
         return None;
     }
     match serde_json::from_slice(&publish.payload) {
@@ -240,6 +240,26 @@ pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
             None
         }
     }
+}
+
+/// Whether a message on a command topic is one the broker kept and sent
+/// again because this plugin subscribed, at start or after a reconnect. Says
+/// so with a warning.
+///
+/// A command is for now: homeCore never keeps one. But a rule's MQTT step, or
+/// any other client, can publish one retained, and it was then run again at
+/// every reconnect and every start of the plugin: a garage door that toggled
+/// each time. The broker marks only that replay as retained, never a command
+/// as it is sent, so nothing live is dropped.
+pub(crate) fn replayed_command(publish: &rumqttc::Publish) -> bool {
+    if publish.retain {
+        warn!(
+            topic = %publish.topic,
+            "Not running the command on {}: it is a retained message, kept by the broker and sent again because this plugin subscribed, not a command sent now. Whoever published it retained should clear the topic (an empty retained message) and send commands unretained",
+            publish.topic
+        );
+    }
+    publish.retain
 }
 
 /// A session the SDK drives: see
@@ -494,5 +514,22 @@ mod tests {
             command_of(&publish("homecore/devices/roku.tv/cmd", br#"{"on":true}"#)),
             None
         );
+    }
+
+    /// A command published retained (by a rule's MQTT step, say) came back
+    /// from the broker at every subscribe, so it ran again each time the
+    /// plugin reconnected or started.
+    #[test]
+    fn a_retained_command_replayed_at_subscribe_is_not_run() {
+        let mut publish = rumqttc::Publish::new(
+            "homecore/devices/garage/door/cmd",
+            QoS::AtLeastOnce,
+            br#"{"action":"toggle"}"#.to_vec(),
+        );
+        assert!(!replayed_command(&publish));
+        assert!(command_of(&publish).is_some(), "sent now: run");
+        publish.retain = true;
+        assert!(replayed_command(&publish));
+        assert_eq!(command_of(&publish), None, "kept and sent again: not run");
     }
 }

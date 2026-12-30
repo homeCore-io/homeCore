@@ -275,6 +275,12 @@ impl GlueManager {
             Some(watcher)
         });
 
+        // A threshold is made saying "not above", whatever its source
+        // reads, and was only worked out when the source next changed: one
+        // on a setpoint or a number helper stayed wrong for as long as that
+        // took. The ones glue.toml made at start are worked out here.
+        self.recalculate_thresholds().await;
+
         info!("Helper devices started (switches, counters, numbers, selects, text, buttons, date and time, groups, thresholds, schedules): they take commands and follow their source devices from now on");
         loop {
             tokio::select! {
@@ -325,6 +331,9 @@ impl GlueManager {
                         if let Some(a) = &self.alerts {
                             a.set_config_problems(&config::file_name_of(path), problems);
                         }
+                        // A new threshold, or one whose line the file moved,
+                        // says where its source is now, not at its next change.
+                        self.recalculate_thresholds().await;
                     }
                 }
             }
@@ -388,6 +397,16 @@ impl GlueManager {
                     threshold::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
                 }
             }
+        }
+    }
+
+    /// Work out every threshold from its source as it reads now.
+    async fn recalculate_thresholds(&self) {
+        for dev in self
+            .state
+            .list_devices_with_prefix(&core_prefix(threshold::THRESHOLD_ID_PREFIX))
+        {
+            threshold::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
         }
     }
 
@@ -552,6 +571,61 @@ mod tests {
         let mut dev = DeviceState::new(device_id, device_id, GLUE_PLUGIN_ID);
         dev.device_type = Some(device_type.to_string());
         dev
+    }
+
+    /// A threshold made from glue.toml said "not above" until its source
+    /// next changed, however high the source already read; and one whose
+    /// line the file moved kept its old answer the same way.
+    #[tokio::test]
+    async fn a_threshold_from_glue_toml_is_worked_out_when_it_is_loaded() {
+        let state = store().await;
+        let mut source = DeviceState::new("test.tank", "Tank", "plugin.test");
+        source
+            .attributes
+            .insert("level".into(), serde_json::json!(80));
+        state.upsert_device(&source).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glue.toml");
+        let entry = |line: u32| {
+            format!(
+                "[[glue]]\ntype = \"threshold\"\nid = \"core.threshold_tank\"\nname = \"Tank high\"\n\
+                 source_device_id = \"test.tank\"\nsource_attribute = \"level\"\nthreshold = {line}.0\n\
+                 override_from_config = true\n"
+            )
+        };
+        std::fs::write(&path, entry(50)).unwrap();
+        assert!(config::load_and_check(&path, &state).await.is_empty());
+        let above = |state: StateStore| async move {
+            state
+                .get_device("core.threshold_tank")
+                .await
+                .unwrap()
+                .unwrap()
+                .attributes["above"]
+                .clone()
+        };
+        assert_eq!(above(state.clone()).await, false, "as it is made");
+
+        let manager = GlueManager::new(EventBus::new(16), EventBus::new(16), state.clone())
+            .with_config_path(path.clone());
+        let task = tokio::spawn(manager.start());
+        let becomes = |want: bool| {
+            let state = state.clone();
+            async move {
+                for _ in 0..200 {
+                    if above(state.clone()).await == want {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                panic!("the threshold never read above = {want}");
+            }
+        };
+        becomes(true).await;
+        // The line moved above the reading, in the file.
+        std::fs::write(&path, entry(90)).unwrap();
+        becomes(false).await;
+        task.abort();
     }
 
     /// A helper glue.toml leaves out — a bare id, an unknown type, or the
