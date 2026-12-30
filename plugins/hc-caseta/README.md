@@ -27,7 +27,7 @@ rows lack (a Pico's buttons) and adds new ones, without changing what you set.
 (`DbXmlInfo.xml` is RadioRA 2's; a Caséta bridge has none.)
 
 homeCore records the install itself, so there is no `[[plugins]]` block to
-write. It owns the config file too — `config/plugins/plugin.caseta.toml` under
+write. It owns the config file too — `plugins/plugin.caseta/data/config/plugin.caseta.toml` under
 homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Supported device types

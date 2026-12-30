@@ -263,6 +263,52 @@ pub fn tmp_dir(data_dir: &Path) -> PathBuf {
 /// The environment variable a confined plugin finds its private folder in.
 pub const DATA_DIR_ENV: &str = "HOMECORE_PLUGIN_DATA";
 
+/// The variables of homeCore's own environment a contained plugin is
+/// started with, when they are set. Every `LC_*` is passed too. Nothing else
+/// is: homeCore's environment can hold its secrets (a key, a token, a proxy
+/// address with a password in it), and a contained plugin is one that is
+/// not trusted with them.
+pub const PASSED_ENV: &[&str] = &[
+    // Where programs are found: an interpreter, a helper.
+    "PATH",
+    // The time zone and language.
+    "TZ",
+    "LANG",
+    "LANGUAGE",
+    // Where the certificates to trust are, when the machine says so here
+    // (NixOS does). Names of files, not secrets.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NIX_SSL_CERT_FILE",
+];
+
+/// Of `vars`, those a contained plugin is given ([`PASSED_ENV`]).
+pub fn passed_env<I>(vars: I) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|n| PASSED_ENV.contains(&n) || n.starts_with("LC_"))
+        })
+        .collect()
+}
+
+/// Give `command` the environment of a contained plugin and nothing more:
+/// [`PASSED_ENV`] from this process, a temporary folder of its own (`TMPDIR`;
+/// `/tmp` is everyone's), where its private folder is ([`DATA_DIR_ENV`]),
+/// and that folder as `HOME`, so a program that keeps a cache or a history
+/// "at home" keeps it there. What the caller sets afterwards is added.
+pub fn scrub_env(command: &mut std::process::Command, data_dir: &Path) {
+    command.env_clear();
+    command.envs(passed_env(std::env::vars_os()));
+    command
+        .env("TMPDIR", tmp_dir(data_dir))
+        .env(DATA_DIR_ENV, data_dir)
+        .env("HOME", data_dir);
+}
+
 /// The policy for a plugin: its own places, and the least of the system a
 /// program needs to run and to reach the network by name.
 ///
@@ -271,7 +317,12 @@ pub const DATA_DIR_ENV: &str = "HOMECORE_PLUGIN_DATA";
 /// and `/sys`.
 pub fn plugin_policy(places: &PluginPlaces) -> Policy {
     let mut policy = system_policy();
-    policy.read_write.push(places.config.clone());
+    // Its settings file is in its own folder, which the folder's rule
+    // covers. A program run by hand with settings elsewhere (the `contained`
+    // example) gets that one file.
+    if !places.config.starts_with(&places.data_dir) {
+        policy.read_write.push(places.config.clone());
+    }
     policy.read_write.push(places.data_dir.clone());
     policy.read_execute.extend(places.program.iter().cloned());
     policy
@@ -496,5 +547,56 @@ mod tests {
     #[test]
     fn only_linux_confines() {
         assert_eq!(probe(), Support::Unsupported(Unsupported::NotLinux));
+    }
+
+    #[test]
+    fn a_contained_plugin_gets_a_short_list_of_the_environment() {
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let given = passed_env([
+            (os("PATH"), os("/usr/bin")),
+            (os("TZ"), os("America/New_York")),
+            (os("LANG"), os("en_US.UTF-8")),
+            (os("LC_ALL"), os("C")),
+            (os("SSL_CERT_FILE"), os("/etc/ssl/certs/ca.crt")),
+            (os("HOMECORE_JWT_SECRET"), os("secret")),
+            (os("AWS_SECRET_ACCESS_KEY"), os("secret")),
+            (os("HTTPS_PROXY"), os("http://user:pw@proxy")),
+            (os("HOME"), os("/home/someone")),
+            (os("LD_PRELOAD"), os("/tmp/x.so")),
+            (os("PATHS"), os("no")),
+        ]);
+        let names: Vec<&str> = given.iter().map(|(n, _)| n.to_str().unwrap()).collect();
+        assert_eq!(names, ["PATH", "TZ", "LANG", "LC_ALL", "SSL_CERT_FILE"]);
+
+        let mut command = std::process::Command::new("true");
+        command.env("LEFT_BY_THE_CALLER", "gone");
+        scrub_env(&mut command, Path::new("/srv/hc/plugins/plugin.a/data"));
+        let set: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(n, v)| {
+                (
+                    n.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let value = |name: &str| {
+            set.iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            value("TMPDIR").as_deref(),
+            Some("/srv/hc/plugins/plugin.a/data/tmp")
+        );
+        assert_eq!(
+            value(DATA_DIR_ENV).as_deref(),
+            Some("/srv/hc/plugins/plugin.a/data")
+        );
+        assert_eq!(
+            value("HOME").as_deref(),
+            Some("/srv/hc/plugins/plugin.a/data")
+        );
+        assert_eq!(value("LEFT_BY_THE_CALLER"), None);
     }
 }

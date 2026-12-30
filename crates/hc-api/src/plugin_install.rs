@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::managed_plugins::ManagedRecord;
 use crate::plugin_config_store::PluginConfigStore;
@@ -90,24 +90,52 @@ pub fn check_asks(listen: &[u16], devices: &[String]) -> Result<()> {
     }
     if let Some(bad) = devices.iter().find(|d| !hc_sandbox::valid_device_path(d)) {
         bail!(
-            "plugin.toml: `devices` entry {bad:?} is not a device: it must be a file under              /dev, named in full (/dev/ttyUSB0)"
+            "plugin.toml: `devices` entry {bad:?} is not a device: it must be a file under \
+             /dev, named in full (/dev/ttyUSB0)"
         );
     }
     Ok(())
 }
 
-/// The folder under `plugins/<id>/` that is a contained plugin's own to
-/// write in: what it keeps, its logs, and `tmp/`. Beside its version
+/// What a store's index said a version asks for beyond its own folder: what
+/// the person installing was shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedAsks {
+    #[serde(default)]
+    pub devices: Vec<String>,
+    #[serde(default)]
+    pub listen: Vec<u16>,
+}
+
+/// Refuse a package that asks for a port or a device its store's index did
+/// not list: what was agreed to is what the index said.
+pub fn check_asks_listed(listed: &ListedAsks, listen: &[u16], devices: &[String]) -> Result<()> {
+    let ports: Vec<String> = listen
+        .iter()
+        .filter(|p| !listed.listen.contains(p))
+        .map(|p| format!("port {p}"))
+        .collect();
+    let devs: Vec<String> = devices
+        .iter()
+        .filter(|d| !listed.devices.contains(d))
+        .cloned()
+        .collect();
+    let more: Vec<String> = ports.into_iter().chain(devs).collect();
+    if !more.is_empty() {
+        bail!(
+            "the package asks for more than its listing said it would ({}), so it was not \
+             installed. Its publisher has to release it again with a listing that matches",
+            more.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The folder under `plugins/<id>/` that is the plugin's own to write in:
+/// its settings, what it keeps, its logs, and `tmp/`. Beside its version
 /// folders, so an uninstall takes it and an update does not
 /// ([`remove_old_versions`]).
-pub const DATA_DIR_NAME: &str = "data";
-
-/// A plugin's private folder: `<plugins_dir>/<id>/data`.
-pub fn plugin_data_dir(plugins_dir: &Path, id: &str) -> PathBuf {
-    plugins_dir
-        .join(crate::plugin_config_store::slug(id))
-        .join(DATA_DIR_NAME)
-}
+pub use crate::plugin_config_store::{plugin_data_dir, DATA_DIR_NAME};
 
 /// Where + how core installs plugins. Built once from config in `main.rs` and
 /// held on `AppState`.
@@ -124,6 +152,15 @@ pub struct InstallContext {
     /// plugins that aren't installed packages: they own their branch before
     /// any install does, as the broker sees it.
     pub listed_topics: Vec<(String, Vec<String>)>,
+}
+
+impl InstallContext {
+    /// Where plugin settings are found: each installed plugin's own folder,
+    /// and the shared folder for the rest.
+    pub fn config_store(&self) -> PluginConfigStore {
+        PluginConfigStore::new(self.config_plugins_dir.clone())
+            .with_plugin_folders(self.plugins_dir.clone())
+    }
 }
 
 /// The result of an install — the record to persist + whether existing operator
@@ -143,14 +180,24 @@ pub struct InstallOrigin {
     /// The id the package was asked for by. A registry entry's artifact must
     /// install under the id it is listed as, never another plugin's.
     pub expected_id: Option<String>,
+    /// What the index it came from said it asks for, when the index says.
+    /// The package may ask for no more ([`check_asks_listed`]).
+    pub listed_asks: Option<ListedAsks>,
 }
 
 impl InstallOrigin {
+    /// With what the index listed this version as asking for.
+    pub fn with_listed_asks(mut self, asks: Option<ListedAsks>) -> Self {
+        self.listed_asks = asks;
+        self
+    }
+
     pub fn registry(id: &str, key_id: &str) -> Self {
         Self {
             source: "registry".into(),
             publisher: key_id.to_string(),
             expected_id: Some(id.to_string()),
+            listed_asks: None,
         }
     }
 
@@ -159,6 +206,7 @@ impl InstallOrigin {
             source: "local".into(),
             publisher: "local".into(),
             expected_id: None,
+            listed_asks: None,
         }
     }
 
@@ -464,6 +512,9 @@ pub fn install_from_archive(
     }
     crate::topic_access::check_branches(&manifest.topics)?;
     check_asks(&manifest.listen, &manifest.devices)?;
+    if let Some(listed) = &origin.listed_asks {
+        check_asks_listed(listed, &manifest.listen, &manifest.devices)?;
+    }
     if let Some(expected) = origin.expected_id.as_deref() {
         if manifest.id != expected {
             bail!(
@@ -520,7 +571,12 @@ pub fn install_from_archive(
     // 4. Seed operator config — only when none exists, so a reinstall never
     //    clobbers operator edits. Injects the [homecore] bootstrap + a freshly
     //    minted MQTT password ("generate the API key on install").
-    let config_store = PluginConfigStore::new(ctx.config_plugins_dir.clone());
+    //    They go in the plugin's own folder. Settings found in the shared
+    //    folder (kept from an uninstall made before plugins had folders, or
+    //    a plugin once listed by hand) are adopted where they are, as they
+    //    always were; `plugin_layout` moves them, with the plugin's other
+    //    files, once nothing is running on them.
+    let config_store = ctx.config_store();
     let reinstall = config_store.exists(&id);
     if !reinstall {
         let seed = match &manifest.default_config {
@@ -533,7 +589,7 @@ pub fn install_from_archive(
             ctx.broker_host, ctx.broker_port, id, password,
         );
         config_store
-            .write(&id, &format!("{bootstrap}{seed}"))
+            .write_own(&id, &format!("{bootstrap}{seed}"))
             .context("writing seeded operator config")?;
     } else if crate::plugin_config_store::ensure_broker_password(&config_store.path_for(&id))
         .context("giving the kept config a broker password")?
@@ -679,6 +735,53 @@ pub fn remove_old_versions(ctx: &InstallContext, record: &ManagedRecord) -> Vec<
     removed
 }
 
+/// Remove an uninstalled plugin's folder, `plugins/<id>/`: its program and
+/// everything it kept. With `keep_settings`, its settings file alone stays
+/// (`data/config/<id>.toml`), where installing it again finds it. Whether
+/// anything was removed.
+pub fn remove_plugin_folder(plugins_dir: &Path, id: &str, keep_settings: bool) -> Result<bool> {
+    let dir = plugins_dir.join(crate::plugin_config_store::slug(id));
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let settings = crate::plugin_config_store::own_config_path(plugins_dir, id);
+    if !keep_settings || !settings.is_file() {
+        std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+        return Ok(true);
+    }
+    // Everything but the path down to the settings file.
+    let mut keep: &Path = &settings;
+    let mut removed = false;
+    while let Some(parent) = keep.parent() {
+        for entry in
+            std::fs::read_dir(parent).with_context(|| format!("listing {}", parent.display()))?
+        {
+            let path = entry
+                .with_context(|| format!("listing {}", parent.display()))?
+                .path();
+            if path == keep {
+                continue;
+            }
+            // A link is removed, never followed.
+            let is_dir = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("looking at {}", path.display()))?
+                .is_dir();
+            if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+            .with_context(|| format!("removing {}", path.display()))?;
+            removed = true;
+        }
+        if parent == dir {
+            break;
+        }
+        keep = parent;
+    }
+    Ok(removed)
+}
+
 /// One file or folder name: no separator, not `.` or `..`.
 fn plain_name(s: &str) -> bool {
     let mut parts = Path::new(s).components();
@@ -803,7 +906,10 @@ mod tests {
             .expect("refused");
         assert!(err.to_string().contains("not plugin.demo"), "{err:#}");
         assert!(!tmp.path().join("plugins/plugin.demo").exists());
-        assert!(!tmp.path().join("config/plugins/plugin.demo.toml").exists());
+        assert!(!tmp
+            .path()
+            .join("plugins/plugin.demo/data/config/plugin.demo.toml")
+            .exists());
     }
 
     #[test]
@@ -954,6 +1060,57 @@ mod tests {
         );
         let got = install_from_archive(&plain, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
         assert!(got.record.listen.is_empty() && got.record.devices.is_empty());
+    }
+
+    /// A store's index says what a version asks for, and the person
+    /// installing agrees to that. A package asking for a port or a device
+    /// the index did not list is refused, and nothing of it is written.
+    #[test]
+    fn a_package_asking_for_more_than_its_listing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let archive = archive_with(
+            dir.path(),
+            "id = \"plugin.shelly\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\n\
+             listen = [8123]\ndevices = [\"/dev/ttyUSB0\"]\n",
+        );
+        let listed = |listen: &[u16], devices: &[&str]| {
+            InstallOrigin::registry("plugin.shelly", "store-1").with_listed_asks(Some(ListedAsks {
+                listen: listen.to_vec(),
+                devices: devices.iter().map(|d| d.to_string()).collect(),
+            }))
+        };
+        for (origin, named) in [
+            (listed(&[], &[]), "port 8123, /dev/ttyUSB0"),
+            (listed(&[8123], &[]), "/dev/ttyUSB0"),
+            (listed(&[80], &["/dev/ttyUSB0"]), "port 8123"),
+            (listed(&[8123], &["/dev/ttyUSB1"]), "/dev/ttyUSB0"),
+        ] {
+            let err = match install_from_archive(&archive, &ctx, &origin, &admit_any) {
+                Ok(_) => panic!("installed, though it asks for {named} unlisted"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("more than its listing"), "{err}");
+            assert!(err.contains(named), "{named}: {err}");
+            assert!(!dir.path().join("plugins/plugin.shelly").exists());
+        }
+        // Exactly what was listed, or less, installs.
+        let got = install_from_archive(
+            &archive,
+            &ctx,
+            &listed(&[8123, 9000], &["/dev/ttyUSB0"]),
+            &admit_any,
+        )
+        .unwrap();
+        assert_eq!(got.record.listen, vec![8123]);
+        // An index that says nothing about asks (homeCore's own registry
+        // today) limits nothing.
+        let unlisted = InstallOrigin::registry("plugin.shelly", "store-1");
+        assert!(install_from_archive(&archive, &ctx, &unlisted, &admit_any).is_ok());
+        // What an index entry looks like.
+        let asks: ListedAsks =
+            serde_json::from_str(r#"{"devices": ["/dev/ttyUSB0"], "listen": [8123]}"#).unwrap();
+        assert_eq!(asks.listen, vec![8123]);
     }
 
     /// homeCore's own packages run as they always have.
@@ -1137,8 +1294,11 @@ mod tests {
         assert!(bin.is_file(), "binary should be installed");
 
         // Config seeded: bootstrap block + minted password + the default config.
-        let cfg =
-            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo.toml")).unwrap();
+        let cfg = std::fs::read_to_string(
+            tmp.path()
+                .join("plugins/plugin.demo/data/config/plugin.demo.toml"),
+        )
+        .unwrap();
         assert!(cfg.contains("[homecore]"));
         assert!(cfg.contains("plugin_id = \"plugin.demo\""));
         assert!(cfg.contains("password = \""), "a credential is minted");
@@ -1153,8 +1313,11 @@ mod tests {
         let archive = make_fixture(tmp.path());
         let ctx = ctx(tmp.path());
         install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
-        let first =
-            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo.toml")).unwrap();
+        let first = std::fs::read_to_string(
+            tmp.path()
+                .join("plugins/plugin.demo/data/config/plugin.demo.toml"),
+        )
+        .unwrap();
 
         let as_copy = |_: &PluginManifest| -> Result<String> { Ok("plugin.demo-2".into()) };
         let out = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &as_copy).unwrap();
@@ -1166,8 +1329,11 @@ mod tests {
             .path()
             .join("plugins/plugin.demo-2/1.2.3/hc-demo")
             .is_file());
-        let cfg =
-            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo-2.toml")).unwrap();
+        let cfg = std::fs::read_to_string(
+            tmp.path()
+                .join("plugins/plugin.demo-2/data/config/plugin.demo-2.toml"),
+        )
+        .unwrap();
         assert!(cfg.contains("plugin_id = \"plugin.demo-2\""));
         let password = |c: &str| {
             c.lines()
@@ -1176,7 +1342,11 @@ mod tests {
         };
         assert_ne!(password(&cfg), password(&first), "its own login");
         assert_eq!(
-            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo.toml")).unwrap(),
+            std::fs::read_to_string(
+                tmp.path()
+                    .join("plugins/plugin.demo/data/config/plugin.demo.toml")
+            )
+            .unwrap(),
             first
         );
     }
@@ -1406,7 +1576,9 @@ mod tests {
 
         install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
         // Simulate an operator edit, then reinstall.
-        let cfg_path = tmp.path().join("config/plugins/plugin.demo.toml");
+        let cfg_path = tmp
+            .path()
+            .join("plugins/plugin.demo/data/config/plugin.demo.toml");
         std::fs::write(&cfg_path, "edited = true\n").unwrap();
 
         let out =
@@ -1417,5 +1589,88 @@ mod tests {
             "edited = true\n",
             "reinstall must not clobber operator config"
         );
+    }
+
+    /// Everything of an installed plugin is in its one folder: nothing of
+    /// it is written to the folder plugins used to share. Uninstalling
+    /// removes the folder whole; keeping the settings keeps that one file,
+    /// which the next install adopts.
+    #[test]
+    fn a_plugin_is_installed_into_and_removed_from_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = make_fixture(tmp.path());
+        let ctx = ctx(tmp.path());
+        let out =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        let folder = tmp.path().join("plugins/plugin.demo");
+        let settings = folder.join("data/config/plugin.demo.toml");
+        assert_eq!(out.record.config, settings.display().to_string());
+        assert_eq!(ctx.config_store().path_for("plugin.demo"), settings);
+        assert!(
+            !ctx.config_plugins_dir.exists(),
+            "something was written to the shared settings folder"
+        );
+        // What it then keeps: its device list, files, logs.
+        std::fs::write(
+            folder.join("data/config/.published-device-ids.plugin.demo.json"),
+            "[]",
+        )
+        .unwrap();
+        std::fs::create_dir_all(folder.join("data/config/.demo-files")).unwrap();
+        std::fs::write(folder.join("data/config/.demo-files/a.png"), "png").unwrap();
+        std::fs::create_dir_all(folder.join("data/logs")).unwrap();
+        std::fs::write(folder.join("data/logs/hc-demo.log"), "log").unwrap();
+
+        // Keeping the settings: that file, and nothing else.
+        let edited = "edited = true\n";
+        std::fs::write(&settings, edited).unwrap();
+        assert!(remove_plugin_folder(&ctx.plugins_dir, "plugin.demo", true).unwrap());
+        let mut left = Vec::new();
+        for entry in walk(&folder) {
+            left.push(entry.strip_prefix(&folder).unwrap().display().to_string());
+        }
+        assert_eq!(left, vec!["data/config/plugin.demo.toml"]);
+        let again =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert!(again.reinstall);
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), edited);
+
+        // Not keeping them: nothing is left.
+        assert!(remove_plugin_folder(&ctx.plugins_dir, "plugin.demo", false).unwrap());
+        assert!(!folder.exists());
+        assert!(!remove_plugin_folder(&ctx.plugins_dir, "plugin.demo", false).unwrap());
+    }
+
+    /// Every file under `dir`, sorted.
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Settings kept in the shared folder by an older homeCore are adopted
+    /// where they are: the install does not copy them out from under a
+    /// plugin that may be running on them.
+    #[test]
+    fn settings_kept_in_the_shared_folder_are_adopted_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = make_fixture(tmp.path());
+        let ctx = ctx(tmp.path());
+        let shared = ctx.config_plugins_dir.join("plugin.demo.toml");
+        std::fs::create_dir_all(&ctx.config_plugins_dir).unwrap();
+        std::fs::write(&shared, "[homecore]\npassword = \"kept\"\n").unwrap();
+        let out =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert!(out.reinstall);
+        assert_eq!(out.record.config, shared.display().to_string());
+        assert!(!ctx.config_store().in_own_folder("plugin.demo"));
     }
 }

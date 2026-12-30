@@ -43,9 +43,24 @@ broker through an SDK:
 - it may carry **its own screens and cards**, which the web app loads.
 
 homeCore launches a plugin with its config file path as `argv[1]`, supervises
-it (restart with backoff), and owns that config file
-(`config/plugins/<plugin_id>.toml` under homeCore's home). A plugin installed
-from the registry lives at `plugins/<plugin_id>/<version>/` beside homeCore.
+it (restart with backoff), and owns that config file. Everything of an
+installed plugin is in one folder under homeCore's home (since core 0.3.25):
+
+```text
+plugins/<plugin_id>/
+  <version>/                    its program and screens; an update replaces it
+  data/                         everything it reads and writes
+    config/<plugin_id>.toml     its settings (argv[1]); the device list, lock
+                                and files folder the SDK keeps sit beside it
+    logs/                       its log files
+    tmp/                        its temporary files, when it runs contained
+```
+
+The SDKs find all of it from the config path, so a plugin does nothing to be
+laid out this way. A second copy (`plugin.zwave-2`) has its own folder. A
+plugin listed in homecore.toml by hand keeps the program and config paths its
+operator gave it. See "Where a plugin's files are" in §9 for the move from the
+layout before 0.3.25.
 
 **Every Rust plugin lives in this repository** as a workspace member
 (`plugins/hc-*`), built and tested with the server. Non-Rust plugins
@@ -1082,55 +1097,114 @@ point — not the SDKs, which pass slots through.
 - **Screens**: drive the app against the sandbox in a headless browser and
   look at screenshots at desktop and phone widths; check light and dark.
 
+### Where a plugin's files are
+
+Since core 0.3.25 every plugin homeCore installs keeps its settings, device
+list, saved files and logs in `plugins/<plugin_id>/data/` (the tree in §1).
+Before, all plugins shared `config/plugins/` (settings, and whatever each kept
+beside them) and `config/logs/`.
+
+- **The move is made once, when homeCore starts**, before any plugin runs.
+  Per plugin: its files are copied into its folder and compared with the
+  originals, its settings file is put in place last, and only then are the old
+  files removed. A plugin whose move fails keeps running on its old files,
+  says so on its page (`folder_not_moved`, with the reason), and is tried
+  again at the next start. A start interrupted in the middle is finished or
+  undone by the next one.
+- **A backup is made first**: `homecore-backup-before-plugin-folders-<time>.zip`
+  in the backups folder, without the history. It appears in the list of kept
+  backups and counts toward how many are kept.
+- **What is moved**: `<id>.toml`; files named for the plugin
+  (`.published-device-ids.<id>.json`); the files and folders official plugins
+  keep under their own names (`.weather-files`, `reolink-files`, WLED's
+  `backups`, …); and its logs (`hc-<name>.log` and the dated ones).
+- **What is not**: `managed.toml`; the settings of a plugin listed in
+  homecore.toml by hand, or placed on a plugin runtime (homeCore keeps only
+  the settings file of those, still in `config/plugins/`); and any file that
+  cannot be told to be one installed plugin's. Those stay where they are.
+- **Backups** carry each plugin's settings under the same name as before
+  (`config/plugins/<id>.toml`), so a backup from either layout restores onto
+  either: restored settings go where the plugin keeps them, and a start
+  moves what is still in the shared folder. A backup now also carries what a
+  plugin keeps beside its settings (`plugin-data/<id>/…`), not its program,
+  logs or temporary files.
+- **Uninstalling** removes the plugin's folder whole. With "keep settings"
+  only `data/config/<id>.toml` stays, and installing it again adopts it.
+- **Going back to a homeCore before 0.3.25**: restore the backup made before
+  the move, with the older homeCore. Or by hand, with homeCore stopped: for
+  each plugin move `plugins/<id>/data/config/*` back to `config/plugins/` and
+  `plugins/<id>/data/logs/*` to `config/logs/`, then set each `config =` in
+  `config/plugins/managed.toml` back to `config/plugins/<id>.toml` (the older
+  homeCore starts each plugin with the path written there).
+
 ### Running contained
 
 A package that does not come from homeCore's registry (today: one an admin
 uploads) runs **contained** unless an admin turns that off for it
 (`PATCH /plugins/{id}` with `contained`, since core 0.3.25). homeCore's own
-plugins are not contained. Containment is Linux's Landlock, put on the
-plugin's process before its program runs; whatever the plugin starts is under
-the same rules.
+plugins are not contained unless an admin turns it on. Containment is Linux's
+Landlock, put on the plugin's process before its program runs; whatever the
+plugin starts is under the same rules. Turning it on or off moves nothing: a
+plugin's files are in its own folder either way.
 
-- **What it can reach**: its settings file (the path it is started with, to
-  read and write in place), its private folder (`HOMECORE_PLUGIN_DATA`, to
-  read and change), the folder its program was installed into (its `ui/`
-  too, to read and run), shared libraries (`/usr`, `/lib`, `/lib64`,
-  `/nix/store`), the files a program needs to find machines by name, check
-  certificates and tell the time (`/etc/resolv.conf`, `/etc/hosts`,
-  `/etc/nsswitch.conf`, `/etc/ssl`, `/etc/localtime`, …), and `/dev/null`,
-  `/dev/zero`, `/dev/urandom`.
-- **What it cannot**: anything else. Not the folder its settings file is in
-  (so no file beside it), not homeCore's settings or database, not another
-  plugin's files, not the home folder, `/tmp`, `/proc`, `/sys` or
-  `/etc/passwd`. It cannot run a program it wrote itself. On Linux 6.12 and
-  later it also cannot signal a process it did not start.
+- **What it can reach**: its own folder `plugins/<id>/data/` to read and
+  change (settings, the device list and files beside them, logs, `tmp/`), the
+  folder its program was installed into (its `ui/` too, to read and run),
+  shared libraries (`/usr`, `/lib`, `/lib64`, `/nix/store`), the files a
+  program needs to find machines by name, check certificates and tell the time
+  (`/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/ssl`,
+  `/etc/localtime`, …), and `/dev/null`, `/dev/zero`, `/dev/urandom`.
+- **What it cannot**: anything else. Not homeCore's settings or database, not
+  `config/plugins/` (other plugins' passwords, `managed.toml`), not another
+  plugin's folder, not the home folder, `/tmp`, `/proc`, `/sys` or
+  `/etc/passwd`. It cannot change its own program. On Linux 6.12 and later it
+  also cannot signal a process it did not start.
+- **Its environment is short**: `PATH`, `TZ`, `LANG`, `LANGUAGE`, `LC_*`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR` and `NIX_SSL_CERT_FILE` from homeCore's own
+  when set, plus `HOMECORE_SUPERVISED`, `HOMECORE_PLUGIN_DATA` (its folder),
+  `HOME` (the same folder) and `TMPDIR` (`tmp/` in it, emptied at each
+  start). Nothing else of homeCore's environment reaches it: no key, token or
+  proxy setting. A plugin that is not contained starts with homeCore's whole
+  environment, as before.
 - **The network is not limited**: it connects to any machine and port, and
   uses UDP freely (discovery works). It is not a firewall.
 - **Listening needs asking**: a TCP port it listens on must be in its
-  package, `listen = [8090]` in `[package.metadata.homecore]`, which the
-  packaging writes into `plugin.toml`. `0` asks for "a free port the system
-  picks". Any other `bind` is refused with "permission denied". On a kernel
-  before Linux 6.7 listening cannot be limited, and the plugin's record says
-  so (`containment.listening` false).
+  package: `listen = [8090]` in `[package.metadata.homecore]` (Rust),
+  `[tool.homecore]` (Python) or `"homecore"` in `package.json` (Node), which
+  the packaging writes into `plugin.toml`. `0` asks for "a free port the
+  system picks". Any other `bind` is refused with "permission denied". On a
+  kernel before Linux 6.7 listening cannot be limited, and the plugin's record
+  says so (`containment.listening` false).
 - **Devices need asking**: `devices = ["/dev/ttyUSB0"]`, each a file under
-  `/dev` named in full. An admin sees both lists before installing.
-- **Keep files in `HOMECORE_PLUGIN_DATA`** when it is set: the device
-  snapshot, caches, pictures (`with_files_dir`), logs. A path beside the
-  config file, where plugins keep these otherwise, is refused. `TMPDIR`
-  points at `tmp/` inside it, emptied at each start. The folder outlives
-  updates and is removed with the plugin.
-- **Save settings in place**: write the settings file itself. A temporary
-  file renamed over it needs the folder, which a contained plugin does not
-  have.
+  `/dev` named in full. An admin sees both lists before installing. A store's
+  index that lists what a version asks for (`asks`) is binding: a package
+  asking for more than its listing is refused.
+- **Nothing to change in a plugin built on an SDK**: logs, the device list,
+  `with_files_dir` folders and saving settings (a temporary file renamed over
+  them) all land in its folder. Keep anything else you write beside the
+  settings file or in `HOMECORE_PLUGIN_DATA`.
 - **If it cannot be contained** (a kernel before Linux 5.13, Landlock off,
-  macOS or Windows) the plugin is not started and says why on its page
-  (`cannot_contain`); an admin may then run it without containment.
-- **Testing**: install the package into a sandbox homeCore with
-  `POST /plugins/install {"path": "...tar.zst"}`. `GET /plugins/{id}` shows
+  macOS or Windows, or its files not yet moved into its folder) the plugin is
+  not started and says why on its page (`cannot_contain`); an admin may then
+  run it without containment.
+- **On a plugin runtime** the runtime contains it, when an admin turns that
+  on (the same `PATCH`; a placement is not contained by default). There its
+  folder is `plugins/<id>/` on the runtime: its installs, `logs/` and `data/`
+  (`HOMECORE_PLUGIN_DATA`). It may change all of that, its own unpacked
+  package included, and read and run its interpreter and engines. The
+  runtime reads `listen` and `devices` from the package. A plugin that cannot
+  be contained there is not started; the runtime's page in homeCore says why
+  (`cannot_contain.<plugin_id>`) and it is tried again every minute.
+- **Testing**: `plugins/hc-plugin-template/tests/contained.rs` runs the
+  template contained with no homeCore and no broker; copy it. Run it for the
+  release target too:
+  `cargo nextest run -p hc-<name> --target x86_64-unknown-linux-musl`. Or
+  install the package into a sandbox homeCore with
+  `POST /plugins/install {"path": "...tar.zst"}`: `GET /plugins/{id}` shows
   `contained`, what is enforced (`containment`) and what it asked for
-  (`asks`). To see what a program can reach before packaging it, run it the
-  same way by hand:
-  `cargo run -p hc-sandbox --example contained -- --data ./data --config ./config.toml --program-dir ./dist --listen 8090 -- ./dist/hc-<name> ./config.toml`
+  (`asks`). To see what a program can reach before packaging it, run it by
+  hand:
+  `cargo run -p hc-sandbox --example contained -- --data ./data --config ./data/config/plugin.<name>.toml --program-dir ./dist --listen 8090 -- ./dist/hc-<name> ./data/config/plugin.<name>.toml`
   (`--runtime-dir` for an interpreter's folder). A "permission denied" on a
   path or a `bind` is the containment speaking.
 
@@ -1173,7 +1247,9 @@ the same rules.
   entry carries the branches, and the release workflow sends them.
 - **Ports and devices** (packages run contained, see "Running contained" in
   §9): `listen = [8090]` and `devices = ["/dev/ttyUSB0"]` in
-  `[package.metadata.homecore]`, carried into `plugin.toml`.
+  `[package.metadata.homecore]` (Rust), `[tool.homecore]` (Python) or
+  `"homecore"` in `package.json` (Node), carried into `plugin.toml` by the
+  release workflows and `build-*-artifact.sh`.
 - **An engine beside it** (plugins on a runtime): a program the plugin starts
   itself that is too large, or too tied to one CPU, to ship inside it, such
   as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in

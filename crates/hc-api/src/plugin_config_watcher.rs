@@ -33,18 +33,68 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 /// Live filesystem watcher for plugin config files. Keep the returned value
 /// alive for as long as reloads should happen — dropping it stops watching.
 pub struct PluginConfigWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: std::sync::Arc<std::sync::Mutex<RecommendedWatcher>>,
+}
+
+/// How often the folders of plugins installed since are looked for.
+#[cfg(not(test))]
+const NEW_FOLDERS_EVERY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const NEW_FOLDERS_EVERY: Duration = Duration::from_millis(200);
+
+/// Watch the settings folder of every plugin in `ids` that keeps its
+/// settings in its own folder (`plugins/<id>/data/config`). Watching one
+/// again is harmless, and is how a folder made anew by a reinstall is
+/// picked up. `failed` keeps a folder's failure from being logged each time.
+fn watch_own_folders(
+    watcher: &std::sync::Mutex<RecommendedWatcher>,
+    store: &PluginConfigStore,
+    ids: impl IntoIterator<Item = String>,
+    failed: &mut HashSet<PathBuf>,
+) {
+    for id in ids {
+        if !store.in_own_folder(&id) {
+            continue;
+        }
+        let Some(dir) = store.path_for(&id).parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let watched = match watcher.lock() {
+            Ok(mut w) => w.watch(&dir, RecursiveMode::NonRecursive),
+            Err(_) => return,
+        };
+        match watched {
+            Ok(()) => {
+                failed.remove(&dir);
+            }
+            Err(e) => {
+                if failed.insert(dir.clone()) {
+                    warn!(
+                        id = %id,
+                        dir = %dir.display(),
+                        error = %e,
+                        "Can't watch {} for edits to {id}'s settings ({e}); a change made to \
+                         the file by hand is not applied until {id} is restarted. Changes made \
+                         in the app still are. Trying again every {} seconds",
+                        dir.display(),
+                        NEW_FOLDERS_EVERY.as_secs()
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl PluginConfigWatcher {
-    /// Start watching `store.dir()`. On a genuine content change, send
+    /// Start watching `store.dir()` and each installed plugin's own settings
+    /// folder, those of plugins installed later included. On a genuine content change, send
     /// `PluginCommand::Restart` on that plugin's channel in `commands`.
     ///
     /// `plugin_ids` seeds the baseline fingerprints and the filename lookup;
@@ -101,18 +151,33 @@ impl PluginConfigWatcher {
         })?;
 
         watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+        let watcher = std::sync::Arc::new(std::sync::Mutex::new(watcher));
+        let mut unwatchable: HashSet<PathBuf> = HashSet::new();
+        watch_own_folders(&watcher, &store, plugin_ids.clone(), &mut unwatchable);
         info!(
             dir = %dir.display(),
-            "Watching {} for plugin config edits; a plugin whose settings change is reloaded",
+            "Watching {} and each installed plugin's own folder for config edits; a plugin \
+             whose settings change is reloaded",
             dir.display()
         );
 
+        let task_watcher = watcher.clone();
         tokio::spawn(async move {
             let mut fingerprints = fingerprints;
+            let mut look = tokio::time::interval(NEW_FOLDERS_EVERY);
+            look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                let first = match rx.recv().await {
-                    Some(p) => p,
-                    None => break,
+                let first = tokio::select! {
+                    got = rx.recv() => match got {
+                        Some(p) => p,
+                        None => break,
+                    },
+                    _ = look.tick() => {
+                        // Plugins installed since: watch their folders.
+                        let ids: Vec<String> = commands.read().await.keys().cloned().collect();
+                        watch_own_folders(&task_watcher, &store, ids, &mut unwatchable);
+                        continue;
+                    }
                 };
                 let mut changed: HashSet<PathBuf> = HashSet::new();
                 changed.insert(first);
@@ -333,6 +398,51 @@ mod tests {
             matches!(got, Ok(Some(PluginCommand::Reload))),
             "a config save must restart a plugin installed mid-run, got {got:?}"
         );
+    }
+
+    /// An installed plugin's settings are in its own folder: an edit there
+    /// reloads it, whether it was installed before homeCore started or
+    /// since, and what the plugin itself writes beside them reloads nothing.
+    #[tokio::test]
+    async fn settings_in_a_plugin_s_own_folder_are_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginConfigStore::for_home(dir.path());
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let commands: PluginCommandChannels = Arc::new(RwLock::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::channel::<PluginCommand>(8);
+        commands.write().await.insert("plugin.a".to_string(), tx);
+        let own = store.write_own("plugin.a", "host = \"\"\n").unwrap();
+
+        let _watcher =
+            PluginConfigWatcher::start(store.clone(), commands.clone(), vec!["plugin.a".into()])
+                .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The plugin saves its device list beside its settings.
+        std::fs::write(
+            own.with_file_name(".published-device-ids.plugin.a.json"),
+            "[]",
+        )
+        .unwrap();
+        let none = tokio::time::timeout(Duration::from_millis(700), rx.recv()).await;
+        assert!(none.is_err(), "its own files reloaded it: {none:?}");
+
+        store.write("plugin.a", "host = \"10.0.0.2\"\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&own).unwrap(),
+            "host = \"10.0.0.2\"\n"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(matches!(got, Ok(Some(PluginCommand::Reload))), "{got:?}");
+
+        // Installed since: its folder did not exist when watching began.
+        let (tx, mut rx) = mpsc::channel::<PluginCommand>(8);
+        store.write_own("plugin.b", "host = \"\"\n").unwrap();
+        commands.write().await.insert("plugin.b".to_string(), tx);
+        tokio::time::sleep(NEW_FOLDERS_EVERY * 4).await;
+        store.write("plugin.b", "host = \"10.0.0.3\"\n").unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(matches!(got, Ok(Some(PluginCommand::Reload))), "{got:?}");
     }
 
     #[tokio::test]

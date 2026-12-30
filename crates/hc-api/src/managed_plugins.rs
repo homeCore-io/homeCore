@@ -242,6 +242,19 @@ impl ManagedPluginStore {
         self.persist().map(|()| true)
     }
 
+    /// Record where an installed plugin's settings file is. `false` when the
+    /// id isn't a managed record.
+    pub fn set_config(&self, id: &str, config: &str) -> std::io::Result<bool> {
+        {
+            let mut doc = self.doc.write().unwrap();
+            let Some(rec) = doc.records.iter_mut().find(|r| r.id == id) else {
+                return Ok(false);
+            };
+            rec.config = config.to_string();
+        }
+        self.persist().map(|()| true)
+    }
+
     /// Give a plugin the name people see ("Z-Wave upstairs"), whether core
     /// installed it, a runtime runs it or homecore.toml declares it. An empty
     /// name goes back to the plugin's own.

@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-use hc_sandbox::{plugin_policy, tmp_dir, PluginPlaces, DATA_DIR_ENV};
+use hc_sandbox::{plugin_policy, tmp_dir, PluginPlaces};
 
 fn main() -> ExitCode {
     let mut places = PluginPlaces::default();
@@ -64,10 +64,9 @@ fn main() -> ExitCode {
         eprintln!("  {note}");
     }
     let mut command = Command::new(exe);
-    command
-        .args(rest)
-        .env("TMPDIR", &tmp)
-        .env(DATA_DIR_ENV, &places.data_dir);
+    // The environment a contained plugin gets, and no more of this one.
+    hc_sandbox::scrub_env(&mut command, &places.data_dir);
+    command.args(rest);
     sandbox.confine(&mut command);
     match command.status() {
         Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),

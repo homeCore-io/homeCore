@@ -85,6 +85,61 @@ pub fn as_seen(
     rec
 }
 
+/// The hosted plugins set to run contained on their runtime.
+pub fn contained_hosted(state: &AppState) -> std::collections::HashSet<String> {
+    store(state)
+        .all_placements()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.contained)
+        .map(|p| p.plugin_id)
+        .collect()
+}
+
+/// [`as_seen`], and whether its runtime is to contain it: the placement
+/// says, not the record made when the plugin registered.
+pub fn as_seen_placed(
+    rec: &crate::PluginRecord,
+    hosted: &std::collections::HashSet<String>,
+    contained: &std::collections::HashSet<String>,
+) -> crate::PluginRecord {
+    let mut rec = as_seen(rec, hosted);
+    if contained.contains(&rec.plugin_id) {
+        rec.contained = true;
+    }
+    rec
+}
+
+/// Set whether a plugin placed on a runtime runs contained there, and tell
+/// its runtime. `None` when the plugin is on no runtime; otherwise what it
+/// was before.
+pub fn set_placement_contained(
+    state: &AppState,
+    plugin_id: &str,
+    contained: bool,
+) -> anyhow::Result<Option<bool>> {
+    let Some(mut placed) = store(state).placement_of(plugin_id)? else {
+        return Ok(None);
+    };
+    let before = placed.contained;
+    if before != contained {
+        placed.contained = contained;
+        store(state).place(&placed)?;
+        nudge_runtime(state, &placed.runtime_id);
+    }
+    Ok(Some(before))
+}
+
+/// Whether a plugin placed on a runtime is set to run contained there.
+/// `None` when it is on no runtime.
+pub fn placement_contained(state: &AppState, plugin_id: &str) -> Option<bool> {
+    store(state)
+        .placement_of(plugin_id)
+        .ok()
+        .flatten()
+        .map(|p| p.contained)
+}
+
 fn summary(rec: &RuntimeRecord) -> RuntimeSummary {
     RuntimeSummary {
         runtime_id: rec.runtime_id.clone(),
@@ -723,8 +778,7 @@ pub fn place_on_runtime(
         anyhow::bail!("no runtime {runtime_id}");
     }
 
-    let config_store =
-        crate::plugin_config_store::PluginConfigStore::new(ctx.config_plugins_dir.clone());
+    let config_store = ctx.config_store();
     if !config_store.exists(plugin_id) {
         let bootstrap = format!(
             "[homecore]\nbroker_host = \"{}\"\nbroker_port = {}\nplugin_id = \"{}\"\npassword = \"{}\"\n\n",
@@ -735,6 +789,15 @@ pub fn place_on_runtime(
         );
         config_store.write(plugin_id, &bootstrap)?;
     }
+
+    // An update, or a move to another runtime, runs as it did before: an
+    // admin's choice to contain it is not undone by either.
+    let contained = match store(state).placement_of(plugin_id) {
+        Ok(before) => before.is_some_and(|p| p.contained),
+        Err(e) => anyhow::bail!(
+            "could not read whether {plugin_id} runs contained, so it was not placed: {e}"
+        ),
+    };
 
     // A plugin lives on one runtime. Installed onto another, it used to stay
     // on the first too: both ran it under one broker login and client id,
@@ -762,6 +825,7 @@ pub fn place_on_runtime(
         interpreter,
         engines,
         topics,
+        contained,
     })?;
     nudge_runtime(state, runtime_id);
     Ok(())
@@ -781,8 +845,7 @@ pub fn placed_config(state: &AppState, plugin_id: &str) -> Option<(String, Strin
         .ok()?
         .into_iter()
         .find(|p| p.plugin_id == plugin_id)?;
-    let path = crate::plugin_config_store::PluginConfigStore::new(ctx.config_plugins_dir.clone())
-        .path_for(plugin_id);
+    let path = ctx.config_store().path_for(plugin_id);
     Some((path.display().to_string(), placement.runtime_id))
 }
 
@@ -914,9 +977,7 @@ pub async fn list_placements(
     // UI exactly as they do a binary plugin's; serving it here is what carries
     // the edit to the runtime, which restarts the plugin because the text
     // changed. No second mechanism, and nothing to keep in sync.
-    let config_store = state.plugin_install.as_ref().map(|ctx| {
-        crate::plugin_config_store::PluginConfigStore::new(ctx.config_plugins_dir.clone())
-    });
+    let config_store = state.plugin_install.as_ref().map(|ctx| ctx.config_store());
 
     let body: Vec<Value> = placements
         .iter()
@@ -932,6 +993,9 @@ pub async fn list_placements(
                 "sha256": p.sha256,
                 "config": config,
                 "placed_at": p.placed_at,
+                // Whether the runtime keeps it to its own folder. A runtime
+                // older than containment ignores the key and runs it as before.
+                "contained": p.contained,
                 // What the runtime makes the plugin's environment from. The
                 // runtime fetches it from core, as it does the artifact.
                 "interpreter": p.interpreter.as_ref().map(|i| json!({
@@ -1867,6 +1931,7 @@ mod interpreter_tests {
             }),
             engines: Vec::new(),
             topics: Vec::new(),
+            contained: false,
         }
     }
 

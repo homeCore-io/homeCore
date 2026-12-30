@@ -3794,8 +3794,10 @@ paths:
         Stops the plugin, deletes every device it reported (rules naming them
         are turned off), forgets its state, withdraws any runtime placement,
         and tombstones it so a static `[[plugins]]` entry doesn't respawn it.
-        Its binaries are always removed; its config too unless
-        `keep_config=true`.
+        Its folder (`plugins/<id>/`: program, saved files, logs) is always
+        removed; its settings file too unless `keep_config=true`, which
+        leaves `plugins/<id>/data/config/<id>.toml` for the next install to
+        adopt.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3863,15 +3865,20 @@ paths:
         Both changes are written to the audit log.
 
         `contained` (since core 0.3.25) turns containment on or off for a
-        plugin installed as a package, and is an admin's alone (403 for
-        anyone else, whatever their scopes). A contained plugin is kept to
-        its own folder and the ports and devices its package asks for;
-        turning that off lets it reach everything homeCore's own user can.
-        The change is saved, logged with who made it, written to the audit
-        log (`plugin.contained`, `plugin.uncontained`), and the plugin is
-        restarted if it is running. A plugin waiting with a `cannot_contain`
-        notice starts. 409 for a plugin set up in `homecore.toml` by hand or
-        running on a plugin runtime. Sent alone, the answer is
+        plugin homeCore installed or placed on a plugin runtime, and is an
+        admin's alone (403 for anyone else, whatever their scopes). A
+        contained plugin is kept to its own folder
+        (`plugins/<id>/data/`) and the ports and devices its package asks
+        for, and starts with a short environment; turning that off lets it
+        reach everything homeCore's own user can. Nothing is moved either
+        way. The change is saved, logged with who made it, written to the
+        audit log (`plugin.contained`, `plugin.uncontained`), and the plugin
+        is restarted if it is running. A plugin waiting with a
+        `cannot_contain` notice starts. For a plugin on a plugin runtime the
+        change is kept on its placement and its runtime restarts it; one
+        that cannot be contained there is not started, and the runtime's own
+        record carries a `cannot_contain.<plugin_id>` notice. 409 for a
+        plugin set up in `homecore.toml` by hand. Sent alone, the answer is
         `{plugin_id, contained, containment}`.
 
         Requires the `plugins:write` scope.
@@ -3920,7 +3927,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: "`contained` for a plugin that is not an installed package, or `enabled` for one a plugin runtime runs"
+          description: "`contained` for a plugin set up in homecore.toml by hand, or `enabled` for one a plugin runtime runs"
         "422":
           description: "`contained` is not true or false, or the name is too long"
 
@@ -10843,8 +10850,16 @@ paths:
           `config/mode_definitions.json`, `config/glue.toml` (virtual
           devices; each optional)
         - `rules/*.ron` (and legacy `*.toml`)
-        - `plugins/<plugin_id>/config.toml` for each registered plugin
-          (optional per plugin)
+        - `config/plugins/*.toml` — each plugin's settings and
+          `managed.toml`. An installed plugin's settings are in its own
+          folder (`plugins/<id>/data/config/<id>.toml`, since core 0.3.25)
+          and are carried under this same name, so an archive restores onto
+          a house of either layout
+        - `plugin-data/<plugin_id>/…` — what an installed plugin keeps
+          beside its settings (its device list, saved files). Since core
+          0.3.25; an older homeCore skips these on restore
+        - `plugins/<plugin_id>/config.toml` for a plugin listed in
+          homecore.toml that keeps its config elsewhere (optional per plugin)
         - `calendars/*` — the calendars rules check
 
         Not included: the audit log (`audit.db`). The archive is written to a
@@ -12963,13 +12978,16 @@ components:
         contained:
           type: boolean
           description: |
-            Whether homeCore keeps it to its own folder when it runs: its
-            settings file, its private folder, its program, and the ports
-            and devices in `asks`. On by default for a package that is not
-            from homeCore's registry; an admin turns it off or on with
-            `PATCH /plugins/{id}`. A contained plugin that cannot be
-            contained on this machine is not started and carries a
-            `cannot_contain` notice. Since core 0.3.25.
+            Whether it is kept to its own folder when it runs
+            (`plugins/<id>/data/`: settings, what it saves, logs), its
+            program, and the ports and devices in `asks`. On by default for
+            a package that is not from homeCore's registry; an admin turns
+            it off or on with `PATCH /plugins/{id}`. A contained plugin that
+            cannot be contained on this machine is not started and carries a
+            `cannot_contain` notice. For a plugin on a plugin runtime this is
+            its placement's setting, off by default, and the runtime
+            enforces it; `containment` and `asks` are then not known here.
+            Since core 0.3.25.
         containment:
           description: |
             What is enforced for the run that last started, on this
@@ -13009,7 +13027,13 @@ components:
           type: string
         notices:
           type: array
-          description: Empty for plugins built against an SDK predating notices.
+          description: |
+            Empty for plugins built against an SDK predating notices.
+            homeCore adds its own: `cannot_contain` (not started, it could
+            not be contained), and `folder_not_moved` (since core 0.3.25:
+            its settings and files could not be moved into its own folder
+            at this start; it runs on its old files and the move is tried
+            again at the next start).
           items:
             $ref: "#/components/schemas/PluginNotice"
         health:

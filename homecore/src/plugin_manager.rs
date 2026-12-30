@@ -430,6 +430,14 @@ async fn supervise(
         // `code Some(1)` and nothing else, and the operator was left staring at
         // a plugin that was "offline" for no stated reason.
         let mut command = Command::new(&binary);
+        if sandbox.is_some() {
+            // A contained plugin starts with a short list of homeCore's
+            // environment, not all of it (which can hold homeCore's
+            // secrets), a temporary folder of its own, and where its
+            // private folder is. One that is not contained starts with
+            // homeCore's environment, as it always has.
+            hc_sandbox::scrub_env(command.as_std_mut(), &entry.data_dir);
+        }
         let command = command
             .arg(&config)
             // Core's own id: a plugin started this way stops if core is gone
@@ -444,11 +452,6 @@ async fn supervise(
         #[cfg(unix)]
         let command = command.process_group(0);
         if let Some(sandbox) = &sandbox {
-            // `/tmp` is everyone's, so it gets a temporary folder of its
-            // own, and is told where the folder it may write in is.
-            command
-                .env("TMPDIR", hc_sandbox::tmp_dir(&entry.data_dir))
-                .env(hc_sandbox::DATA_DIR_ENV, &entry.data_dir);
             sandbox.confine(command.as_std_mut());
         }
         let mut child = match command.spawn() {
@@ -1287,6 +1290,18 @@ fn contain(
     }
     if entry.data_dir.as_os_str().is_empty() {
         return Err("homeCore has no private folder for it".to_string());
+    }
+    // Contained, a plugin has its own folder and nothing else: its settings
+    // must be in there, with the device list and logs it writes beside them.
+    // One still on the shared settings folder (its move at start failed)
+    // would need that folder, which holds every other plugin's passwords.
+    if !config.starts_with(&entry.data_dir) {
+        return Err(format!(
+            "its settings file {} is not in its own folder {}; homeCore moves it there when \
+             it starts, and says on this plugin why when it cannot",
+            config.display(),
+            entry.data_dir.display()
+        ));
     }
     let tmp = hc_sandbox::tmp_dir(&entry.data_dir);
     // What the last run left in its temporary folder is of no use to this one.
@@ -2174,19 +2189,23 @@ mod contain_tests {
         std::fs::write(
             &bin,
             "#!/bin/sh\n\
-             touch \"$1.escaped\" 2>/dev/null\n\
+             touch \"$0.escaped\" 2>/dev/null\n\
              touch \"$TMPDIR/scratch\" && touch \"$HOMECORE_PLUGIN_DATA/ran\"\n\
+             env > \"$1.env\" 2>/dev/null\n\
              touch \"$1.ran\" 2>/dev/null\n\
              exec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = dir.join("plugin.toml");
+        // Its settings are in its own folder, as an installed plugin's are.
+        let plugins_dir = dir.join("plugins");
+        let config = hc_api::plugin_config_store::own_config_path(&plugins_dir, "plugin.test");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, "").unwrap();
         (
             bin,
             config,
-            dir.join("plugins").join("plugin.test").join("data"),
+            hc_api::plugin_install::plugin_data_dir(&plugins_dir, "plugin.test"),
         )
     }
 
@@ -2215,6 +2234,7 @@ mod contain_tests {
     /// an admin turns containment off it starts and the notice goes.
     #[tokio::test]
     async fn a_plugin_that_cannot_be_contained_is_not_started() {
+        std::env::set_var("HC_TEST_API_TOKEN", "not-for-plugins");
         let dir = tempfile::tempdir().unwrap();
         let (binary, config, data_dir) = fake_plugin(dir.path());
         let ran = PathBuf::from(format!("{}.ran", config.display()));
@@ -2228,7 +2248,7 @@ mod contain_tests {
             PluginProcess {
                 id: "plugin.test".into(),
                 binary,
-                config,
+                config: config.clone(),
                 enabled: true,
                 data_dir: data_dir.clone(),
                 probe: no_landlock,
@@ -2298,6 +2318,17 @@ mod contain_tests {
             .contained = false;
         cmd_tx.send(PluginCommand::RestartIfRunning).await.unwrap();
         wait_until("it did not start once uncontained", || ran.exists()).await;
+        // Not contained, it has homeCore's whole environment, as before.
+        let env = std::fs::read_to_string(format!("{}.env", config.display())).unwrap();
+        assert!(env.contains("HC_TEST_API_TOKEN=not-for-plugins"), "{env}");
+        assert!(env.contains("HOMECORE_SUPERVISED="), "{env}");
+        assert!(!env.contains("HOMECORE_PLUGIN_DATA="), "{env}");
+        assert_eq!(
+            env.lines()
+                .find(|l| l.starts_with("HOME="))
+                .map(str::to_string),
+            std::env::var("HOME").ok().map(|h| format!("HOME={h}")),
+        );
         let t = Instant::now();
         while plugins.read().await["plugin.test"]
             .notices
@@ -2317,6 +2348,7 @@ mod contain_tests {
     /// its record says what is enforced.
     #[tokio::test]
     async fn a_contained_plugin_runs_kept_to_its_own_folder() {
+        std::env::set_var("HC_TEST_API_TOKEN", "not-for-plugins");
         if let hc_sandbox::Support::Unsupported(why) = hc_sandbox::probe() {
             eprintln!("SKIPPED: this machine cannot contain a process: {why}");
             return;
@@ -2351,12 +2383,48 @@ mod contain_tests {
         assert!(data_dir.join("tmp").join("scratch").exists());
         // Give the lines after the mark time to have run.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        for outside in ["escaped", "ran"] {
-            assert!(
-                !PathBuf::from(format!("{}.{outside}", config.display())).exists(),
-                "it wrote beside its settings file"
-            );
+        // It was given a short list of homeCore's environment, and none of
+        // what else is in it.
+        let env = std::fs::read_to_string(format!("{}.env", config.display())).unwrap();
+        assert!(!env.contains("HC_TEST_API_TOKEN"), "{env}");
+        assert!(!env.contains("not-for-plugins"), "{env}");
+        let mut names: Vec<&str> = env
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(n, _)| n))
+            // What the shell itself sets.
+            .filter(|n| !matches!(*n, "PWD" | "SHLVL" | "_" | "OLDPWD"))
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            "HOME",
+            "HOMECORE_PLUGIN_DATA",
+            "HOMECORE_SUPERVISED",
+            "TMPDIR",
+        ];
+        expected.extend(
+            hc_sandbox::PASSED_ENV
+                .iter()
+                .filter(|n| std::env::var_os(n).is_some()),
+        );
+        for (name, _) in std::env::vars().filter(|(n, _)| n.starts_with("LC_")) {
+            expected.push(Box::leak(name.into_boxed_str()));
         }
+        expected.sort();
+        assert_eq!(names, expected, "{env}");
+        assert!(
+            env.contains(&format!("HOME={}", data_dir.display())),
+            "{env}"
+        );
+        // Beside its settings is its own folder: the device list and the
+        // settings' own atomic save go there.
+        assert!(
+            PathBuf::from(format!("{}.ran", config.display())).exists(),
+            "it could not write beside its settings file"
+        );
+        assert!(
+            !dir.path().join("plugin.sh.escaped").exists(),
+            "it wrote outside its own folder"
+        );
         let containment = plugins.read().await["plugin.test"].containment;
         assert!(containment.is_some_and(|c| c.files), "{containment:?}");
 
@@ -2377,7 +2445,7 @@ mod contain_tests {
         let data = hc_api::plugin_install::plugin_data_dir(&home.join("plugins"), "plugin.a");
         let installed = plugin_places(
             &home.join("plugins/plugin.a/0.1.0/hc-a"),
-            &home.join("config/plugins/plugin.a.toml"),
+            &home.join("plugins/plugin.a/data/config/plugin.a.toml"),
             &data,
             &asks,
         );
@@ -2399,7 +2467,11 @@ mod contain_tests {
                 .chain(&policy.devices)
                 .any(|g| p.starts_with(g))
         };
-        assert!(reachable(&home.join("config/plugins/plugin.a.toml")));
+        assert!(reachable(
+            &home.join("plugins/plugin.a/data/config/plugin.a.toml")
+        ));
+        assert!(reachable(&home.join("plugins/plugin.a/data/logs/hc-a.log")));
+        assert!(!reachable(&home.join("config/plugins/plugin.a.toml")));
         assert!(reachable(&home.join("plugins/plugin.a/data/kept.json")));
         assert!(reachable(&home.join("plugins/plugin.a/0.1.0/ui/index.js")));
         for out in [

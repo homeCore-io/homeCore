@@ -233,6 +233,9 @@ pub struct BrokerLogins {
     /// `config/plugins`, where core keeps the config of plugins it installs or
     /// places.
     pub config_plugins_dir: PathBuf,
+    /// The install root (`plugins`), where each installed plugin keeps its
+    /// own folder and, in it, its config. `None`: only `config/plugins`.
+    pub plugins_dir: Option<PathBuf>,
     /// Plugins listed in `homecore.toml` with their own config path.
     pub listed: Vec<(String, PathBuf)>,
     /// Topic branches outside `homecore/` that plugins listed in
@@ -371,22 +374,24 @@ impl BrokerLogins {
             .iter()
             .filter_map(|(id, path)| password_in(path).map(|p| (id.clone(), p)))
             .collect();
-        let in_dir = std::fs::read_dir(&self.config_plugins_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let id = path
-                    .file_name()?
-                    .to_str()?
-                    .strip_suffix(".toml")?
-                    .to_string();
-                // The same file `accepts` would read for that name, and no other.
-                (self.config_for(&id).as_deref() == Some(path.as_path()))
-                    .then(|| password_in(&path).map(|p| (id, p)))
-                    .flatten()
-            });
+        // Each installed plugin's own folder, and `config/plugins`.
+        let files = self.config_store().all().unwrap_or_else(|e| {
+            tracing::warn!(
+                dir = %self.config_plugins_dir.display(),
+                error = %e,
+                "Could not list the plugins' config files in {} and the plugins' own folders \
+                 ({e}); plugins not listed in homecore.toml get no broker login from this \
+                 pass, and the next one tries again",
+                self.config_plugins_dir.display()
+            );
+            Vec::new()
+        });
+        let in_dir = files.into_iter().filter_map(|(id, path)| {
+            // The same file `accepts` would read for that name, and no other.
+            (self.config_for(&id).as_deref() == Some(path.as_path()))
+                .then(|| password_in(&path).map(|p| (id, p)))
+                .flatten()
+        });
         for (id, p) in in_dir {
             if !found.iter().any(|(f, _)| f == &id) {
                 found.push((id, p));
@@ -407,7 +412,17 @@ impl BrokerLogins {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             && !plugin_id.starts_with('.');
-        safe.then(|| self.config_plugins_dir.join(format!("{plugin_id}.toml")))
+        // Its own folder when it has one, `config/plugins` otherwise.
+        safe.then(|| self.config_store().path_for(plugin_id))
+    }
+
+    /// Where plugin config files are found, as of now.
+    pub fn config_store(&self) -> crate::PluginConfigStore {
+        let store = crate::PluginConfigStore::new(self.config_plugins_dir.clone());
+        match &self.plugins_dir {
+            Some(dir) => store.with_plugin_folders(dir.clone()),
+            None => store,
+        }
     }
 }
 
@@ -509,6 +524,7 @@ mod tests {
             listed_topics: Vec::new(),
             runtimes: Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
             config_plugins_dir: dir.join("plugins"),
+            plugins_dir: None,
             listed: vec![("plugin.listed".into(), dir.join("listed.toml"))],
             devices: None,
         }

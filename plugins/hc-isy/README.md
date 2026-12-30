@@ -90,7 +90,7 @@ Devices are read from the controller; you do not list them by hand.
 Requires ISY firmware 4.2.3+ for WebSocket event streaming.
 
 homeCore records the install itself, so there is no `[[plugins]]` block to
-write. It owns the config file too — `config/plugins/plugin.isy.toml` under
+write. It owns the config file too — `plugins/plugin.isy/data/config/plugin.isy.toml` under
 homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Notices

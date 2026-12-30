@@ -44,7 +44,57 @@ pub struct Supervised {
     pub argv: Vec<String>,
     /// Extra environment: where its UI folder is (`HC_PLUGIN_UI_DIR`).
     pub env: Vec<(String, String)>,
+    /// How to keep it to its own folder, when homeCore says it runs
+    /// contained. `None`: it runs with everything this runtime can reach.
+    pub contain: Option<Contain>,
 }
+
+/// What a contained plugin may reach, and who to tell when it cannot be
+/// contained here.
+pub struct Contain {
+    /// Its own folder to read and write, its package and what it runs on to
+    /// read and run, and the least of the system a program needs.
+    pub policy: hc_sandbox::Policy,
+    /// Its private folder: `HOMECORE_PLUGIN_DATA`, its `HOME`, and with
+    /// `tmp/` in it its `TMPDIR`.
+    pub data_dir: std::path::PathBuf,
+    /// Whether this machine can contain a process.
+    pub probe: fn() -> hc_sandbox::Support,
+    /// Told why when it cannot be contained (it is then not started), and
+    /// `None` once it can.
+    pub on_refused: std::sync::Arc<dyn Fn(&str, Option<&str>) + Send + Sync>,
+}
+
+impl Contain {
+    /// The rules for the next start, with its temporary folder emptied. The
+    /// reason, when it cannot be contained.
+    fn prepare(&self, plugin_id: &str) -> Result<hc_sandbox::Sandbox, String> {
+        let support = (self.probe)();
+        if let hc_sandbox::Support::Unsupported(why) = &support {
+            return Err(why.to_string());
+        }
+        let tmp = hc_sandbox::tmp_dir(&self.data_dir);
+        match std::fs::remove_dir_all(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                plugin_id, path = %tmp.display(), error = %e,
+                "Could not empty {plugin_id}'s temporary folder {} before starting it ({e}); \
+                 it starts with what the last run left there", tmp.display()
+            ),
+        }
+        std::fs::create_dir_all(&tmp).map_err(|e| {
+            format!(
+                "its private folder {} could not be made ({e})",
+                tmp.display()
+            )
+        })?;
+        self.policy.prepare_on(&support).map_err(|e| e.to_string())
+    }
+}
+
+/// How long before a plugin that could not be contained is tried again.
+const CONTAIN_RETRY_SECS: u64 = MAX_BACKOFF;
 
 /// Run one plugin until shutdown, restarting it with backoff.
 ///
@@ -71,6 +121,8 @@ async fn supervise_with<F>(
     let mut backoff = MIN_BACKOFF;
     let mut consecutive_failures: u32 = 0;
     let mut reported = false;
+    // Whether it is waiting because it could not be contained.
+    let mut refused = false;
 
     loop {
         if *shutdown.borrow() {
@@ -79,12 +131,63 @@ async fn supervise_with<F>(
         }
 
         let (program, args) = entry.argv.split_first().expect("argv is never empty");
-        tracing::info!(plugin_id = %entry.plugin_id, %program, "launching hosted plugin");
+
+        // A plugin that is to run contained and cannot be is not started
+        // uncontained in its place: that would hand it what an admin chose
+        // to keep from it. It waits, says why, and is tried again.
+        let sandbox = match &entry.contain {
+            None => None,
+            Some(contain) => match contain.prepare(&entry.plugin_id) {
+                Ok(sandbox) => {
+                    if refused {
+                        tracing::info!(
+                            plugin_id = %entry.plugin_id,
+                            "{} can be contained now and is being started", entry.plugin_id
+                        );
+                        (contain.on_refused)(&entry.plugin_id, None);
+                        refused = false;
+                    }
+                    Some(sandbox)
+                }
+                Err(why) => {
+                    if !refused {
+                        tracing::error!(
+                            plugin_id = %entry.plugin_id,
+                            "{} was not started: homeCore says it runs contained (kept to its \
+                             own folder), and that cannot be done on this runtime ({why}). It \
+                             stays stopped and is tried again every {CONTAIN_RETRY_SECS} s; an \
+                             admin can turn its containment off in homeCore",
+                            entry.plugin_id
+                        );
+                        (contain.on_refused)(&entry.plugin_id, Some(&why));
+                        refused = true;
+                    }
+                    if sleep_or_shutdown(CONTAIN_RETRY_SECS, &mut shutdown).await {
+                        break;
+                    }
+                    continue;
+                }
+            },
+        };
+        tracing::info!(
+            plugin_id = %entry.plugin_id, %program, contained = sandbox.is_some(),
+            "launching hosted plugin"
+        );
 
         let started = std::time::Instant::now();
-        let mut child = match Command::new(program)
+        let mut command = Command::new(program);
+        if let Some(contain) = &entry.contain {
+            // A short list of this runtime's environment, not all of it: it
+            // holds the runtime's key to homeCore.
+            hc_sandbox::scrub_env(command.as_std_mut(), &contain.data_dir);
+        }
+        command
             .args(args)
-            .envs(entry.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(entry.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Some(sandbox) = &sandbox {
+            sandbox.confine(command.as_std_mut());
+        }
+        let mut child = match command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -312,6 +415,7 @@ mod tests {
                     // Exits immediately, every time.
                     argv: vec!["false".to_string(), "/tmp/ignored.toml".to_string()],
                     env: Vec::new(),
+                    contain: None,
                 },
                 rx,
                 move |id, looping| sink.lock().unwrap().push((id.to_string(), looping)),
@@ -371,6 +475,7 @@ mod tests {
                     plugin_id: "plugin.fixed".into(),
                     argv: vec!["sh".into(), "-c".into(), script],
                     env: Vec::new(),
+                    contain: None,
                 },
                 rx,
                 move |_, looping| sink.lock().unwrap().push(looping),
@@ -411,6 +516,7 @@ mod tests {
                     plugin_id: "plugin.flaky".into(),
                     argv: vec!["false".to_string()],
                     env: Vec::new(),
+                    contain: None,
                 },
                 rx,
                 move |_, looping| sink.lock().unwrap().push(looping),
@@ -439,6 +545,7 @@ mod tests {
                     plugin_id: "plugin.sleeper".into(),
                     argv: vec!["sleep".to_string(), "30".to_string()],
                     env: Vec::new(),
+                    contain: None,
                 },
                 rx,
                 |_, _| {},

@@ -18,7 +18,7 @@ use crate::supervisor::{self, Supervised};
 use anyhow::{Context, Result};
 use hc_api_types::plugin_runtimes::{InstallStep, InterpreterRef};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -33,6 +33,8 @@ struct Running {
     /// The config it was launched with. A plugin reads its config once, at
     /// startup, so a change here is a restart rather than a no-op.
     config: String,
+    /// Whether it was started contained. A change is a restart.
+    contained: bool,
     /// When this version was started, for the runtime's page.
     since: chrono::DateTime<chrono::Utc>,
     shutdown: watch::Sender<bool>,
@@ -89,7 +91,14 @@ pub struct Reconciler {
     broker: Option<BrokerHost>,
     /// Restarts asked for since the last pass.
     restarts: RestartRequests,
+    /// Told when a plugin that is to run contained cannot be (with why), and
+    /// when it can again (`None`).
+    on_cannot_contain: ContainReporter,
+    /// Whether this machine can contain a process. Its own in tests.
+    probe: fn() -> hc_sandbox::Support,
 }
+
+type ContainReporter = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 impl Reconciler {
     pub fn new(
@@ -106,7 +115,76 @@ impl Reconciler {
             on_crash_loop: Arc::new(on_crash_loop),
             broker: None,
             restarts: RestartRequests::default(),
+            on_cannot_contain: Arc::new(|_, _| {}),
+            probe: hc_sandbox::probe,
         }
+    }
+
+    /// Who to tell when a plugin homeCore says runs contained cannot be on
+    /// this runtime (it is then not started), and when it can again.
+    pub fn with_contain_reporter(
+        mut self,
+        report: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_cannot_contain = Arc::new(report);
+        self
+    }
+
+    /// What a contained plugin may reach on this runtime. Everything of its
+    /// own is in `plugins/<id>/`: its installs (each with the settings file
+    /// homeCore sends and what the plugin keeps beside it), `logs/` and
+    /// `data/`. It may change that folder and nothing else; it may read and
+    /// run its package, its interpreter and its engines.
+    ///
+    /// Its whole folder is writable, its unpacked package included: the SDKs
+    /// keep the device list beside the settings file, which is inside the
+    /// install. Nothing shared with another plugin is.
+    fn contain(&self, d: &Desired, installed: &Installed) -> Result<supervisor::Contain> {
+        let plugin_dir = install::plugin_dir(&self.root, &d.plugin_id)?;
+        let data_dir = plugin_dir.join("data");
+        let devices: Vec<PathBuf> = installed
+            .devices
+            .iter()
+            .filter(|dev| {
+                let ok = hc_sandbox::valid_device_path(dev);
+                if !ok {
+                    tracing::error!(
+                        plugin_id = %d.plugin_id, device = %dev,
+                        "{}'s package asks for {dev:?}, which is not a device file under \
+                         /dev; it is not given it. Its publisher has to correct the package",
+                        d.plugin_id
+                    );
+                }
+                ok
+            })
+            .map(PathBuf::from)
+            .collect();
+        let mut policy = hc_sandbox::plugin_policy(&hc_sandbox::PluginPlaces {
+            config: installed.config.clone(),
+            program: None,
+            program_dirs: installed
+                .config
+                .parent()
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect(),
+            runtime_dirs: installed
+                .interpreter
+                .iter()
+                .cloned()
+                .chain(installed.engines.iter().map(|(_, dir)| dir.clone()))
+                .collect(),
+            data_dir: data_dir.clone(),
+            listen: installed.listen.clone(),
+            devices,
+        });
+        policy.read_write.push(plugin_dir);
+        Ok(supervisor::Contain {
+            policy,
+            data_dir,
+            probe: self.probe,
+            on_refused: self.on_cannot_contain.clone(),
+        })
     }
 
     pub fn with_broker(mut self, broker: BrokerHost) -> Self {
@@ -258,7 +336,10 @@ impl Reconciler {
 
     async fn converge_one(&mut self, d: &Desired) -> Result<Outcome> {
         if let Some(running) = self.running.get(&d.plugin_id) {
-            if running.key == d.install_key() && running.config == d.config {
+            if running.key == d.install_key()
+                && running.config == d.config
+                && running.contained == d.contained
+            {
                 return Ok(Outcome::Unchanged);
             }
         }
@@ -271,11 +352,21 @@ impl Reconciler {
         let argv = adapter::render(&self.adapter.launch, &installed.launch_vars())
             .with_context(|| format!("rendering the launch command for {}", d.plugin_id))?;
 
+        let contain = if d.contained {
+            Some(self.contain(d, &installed)?)
+        } else {
+            None
+        };
+
         if replacing {
             self.stop(&d.plugin_id).await;
         }
+        // Not contained (any more): what was said about that no longer holds.
+        if contain.is_none() {
+            (self.on_cannot_contain)(&d.plugin_id, None);
+        }
         self.said(d, InstallStep::Starting, None).await;
-        self.start(d, argv, installed.launch_env());
+        self.start(d, argv, installed.launch_env(), contain);
         self.said(d, InstallStep::Running, None).await;
 
         Ok(if replacing {
@@ -398,7 +489,13 @@ impl Reconciler {
         Some(bytes)
     }
 
-    fn start(&mut self, d: &Desired, argv: Vec<String>, env: Vec<(String, String)>) {
+    fn start(
+        &mut self,
+        d: &Desired,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        contain: Option<supervisor::Contain>,
+    ) {
         let (tx, rx) = watch::channel(false);
         let plugin_id = d.plugin_id.clone();
         let notify = self.on_crash_loop.clone();
@@ -408,6 +505,7 @@ impl Reconciler {
                     plugin_id: plugin_id.clone(),
                     argv,
                     env,
+                    contain,
                 },
                 rx,
                 move |id, looping| notify(id, looping),
@@ -424,6 +522,7 @@ impl Reconciler {
                     .as_ref()
                     .map(|i| format!("{} {}", i.kind, i.version)),
                 config: d.config.clone(),
+                contained: d.contained,
                 since: chrono::Utc::now(),
                 shutdown: tx,
                 task,
@@ -561,7 +660,173 @@ mod tests {
             config: config.into(),
             interpreter: None,
             engines: Vec::new(),
+            contained: false,
         }
+    }
+
+    fn contained(d: Desired) -> Desired {
+        Desired {
+            contained: true,
+            ..d
+        }
+    }
+
+    /// Launches a script that leaves marks: `<config>.ran` beside its
+    /// settings, its environment in its private folder, and a try at each
+    /// of `outside`.
+    fn marking_adapter(outside: &[PathBuf]) -> Adapter {
+        let tries: String = outside
+            .iter()
+            .map(|p| format!("touch '{}' 2>/dev/null; ", p.display()))
+            .collect();
+        Adapter {
+            launch: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "touch \"$0.ran\"; {tries}\
+                     [ -n \"$HOMECORE_PLUGIN_DATA\" ] && env > \"$HOMECORE_PLUGIN_DATA/env\" \
+                     && touch \"$TMPDIR/scratch\"; touch \"$0.done\"; exec sleep 30"
+                ),
+                "{config}".into(),
+            ],
+            ..adapter()
+        }
+    }
+
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    fn no_landlock() -> hc_sandbox::Support {
+        hc_sandbox::Support::Unsupported(hc_sandbox::Unsupported::NoLandlock)
+    }
+
+    /// Turning containment on or off in homeCore restarts the plugin under
+    /// the new rule; nothing else about the placement changed.
+    #[tokio::test]
+    async fn a_change_of_containment_restarts_the_plugin() {
+        let root = tempfile::tempdir().unwrap();
+        preinstall(root.path(), "plugin.t", "0.1.0").await;
+        let mut r = reconciler(root.path());
+        let plain = desired("plugin.t", "0.1.0", "a = 1");
+        assert_eq!(r.converge(vec![plain.clone()]).await.started, ["plugin.t"]);
+        let pass = r.converge(vec![contained(plain.clone())]).await;
+        assert_eq!(pass.restarted, ["plugin.t"], "{pass:?}");
+        let pass = r.converge(vec![contained(plain.clone())]).await;
+        assert_eq!(pass.unchanged, ["plugin.t"], "{pass:?}");
+        let pass = r.converge(vec![plain]).await;
+        assert_eq!(pass.restarted, ["plugin.t"], "{pass:?}");
+        r.stop_all().await;
+    }
+
+    /// On a runtime that cannot contain it, a plugin homeCore says runs
+    /// contained is not started and the runtime says why. Once an admin
+    /// turns containment off it starts, and the notice goes.
+    #[tokio::test]
+    async fn a_plugin_that_cannot_be_contained_here_is_not_started() {
+        let root = tempfile::tempdir().unwrap();
+        preinstall(root.path(), "plugin.t", "0.1.0").await;
+        let said: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+        let sink = said.clone();
+        let mut r = Reconciler::new(
+            root.path().to_path_buf(),
+            marking_adapter(&[]),
+            CoreClient::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:1",
+                "rt-test",
+                "hc_sk_unused",
+            ),
+            |_, _| {},
+        )
+        .with_contain_reporter(move |id, why| {
+            sink.lock()
+                .unwrap()
+                .push((id.to_string(), why.map(str::to_string)))
+        });
+        r.probe = no_landlock;
+        let ran = install::version_dir(root.path(), "plugin.t", "0.1.0")
+            .unwrap()
+            .join("config.toml.ran");
+
+        let d = desired("plugin.t", "0.1.0", "a = 1");
+        r.converge(vec![contained(d.clone())]).await;
+        wait_for("nothing was said", || !said.lock().unwrap().is_empty()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!ran.exists(), "it was started uncontained");
+        let first = said.lock().unwrap()[0].clone();
+        assert_eq!(first.0, "plugin.t");
+        assert!(
+            first.1.as_deref().is_some_and(|w| w.contains("Landlock")),
+            "{first:?}"
+        );
+
+        r.converge(vec![d]).await;
+        wait_for("it did not start once uncontained", || ran.exists()).await;
+        assert_eq!(
+            said.lock().unwrap().last().cloned(),
+            Some(("plugin.t".to_string(), None))
+        );
+        r.stop_all().await;
+    }
+
+    /// Contained for real: the plugin writes in its own folder (beside its
+    /// settings, its private folder, its temporary folder), gets a short
+    /// environment, and cannot write to the runtime's own files or another
+    /// plugin's.
+    #[tokio::test]
+    async fn a_contained_plugin_is_kept_to_its_own_folder() {
+        if let hc_sandbox::Support::Unsupported(why) = hc_sandbox::probe() {
+            eprintln!("SKIPPED: this machine cannot contain a process: {why}");
+            return;
+        }
+        std::env::set_var("HC_RUNTIME_KEY", "not-for-plugins");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        preinstall(&root, "plugin.t", "0.1.0").await;
+        preinstall(&root, "plugin.other", "0.1.0").await;
+        let outside = [
+            root.join("runtime-key"),
+            root.join("plugins/plugin.other/taken"),
+            root.join("plugins/plugin.other/0.1.0/config.toml.taken"),
+        ];
+        let mut r = Reconciler::new(
+            root.clone(),
+            marking_adapter(&outside),
+            CoreClient::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:1",
+                "rt-test",
+                "hc_sk_unused",
+            ),
+            |_, _| {},
+        );
+        let key = install::version_dir(&root, "plugin.t", "0.1.0").unwrap();
+        r.converge(vec![contained(desired("plugin.t", "0.1.0", "a = 1"))])
+            .await;
+        wait_for("the contained plugin did not run", || {
+            key.join("config.toml.done").exists()
+        })
+        .await;
+        assert!(key.join("config.toml.ran").exists());
+        let data = root.join("plugins/plugin.t/data");
+        assert!(data.join("tmp/scratch").exists());
+        for out in &outside {
+            assert!(!out.exists(), "it wrote {}", out.display());
+        }
+        let env = std::fs::read_to_string(data.join("env")).unwrap();
+        assert!(!env.contains("not-for-plugins"), "{env}");
+        assert!(
+            env.contains(&format!("HOMECORE_PLUGIN_DATA={}", data.display())),
+            "{env}"
+        );
+        assert!(env.contains(&format!("HOME={}", data.display())), "{env}");
+        r.stop_all().await;
     }
 
     /// Unreachable on purpose: a test that reaches provisioning over HTTP has

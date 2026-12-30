@@ -22,7 +22,7 @@ Install it from the app (**Settings › Plugins › Add a plugin**), then **Add 
 bridge** on its page and press the bridge's button. The app key is kept in
 homeCore's learned state, not the config file.
 
-homeCore owns the config file — `config/plugins/plugin.hue.toml` under its
+homeCore owns the config file — `plugins/plugin.hue/data/config/plugin.hue.toml` under its
 home directory — and watches it, restarting this plugin, and only this plugin,
 when it changes.
 

@@ -11,6 +11,29 @@
 //! supervisor passes that path as `argv[1]`, so plugins keep reading a file
 //! exactly as before — only the *location* moved out of the plugin's tree.
 //!
+//! Since core 0.3.25 a plugin homeCore installs keeps everything of its own
+//! in one folder, its settings included:
+//!
+//! ```text
+//! plugins/<id>/
+//!   <version>/            its program and screens (replaced by an update)
+//!   data/                 everything it reads and writes
+//!     config/<id>.toml    its settings; its lock, device list and files
+//!                         folder sit beside it, where plugins put them
+//!     logs/               its log files (the SDK writes them two levels up
+//!                         from the settings file, in `logs/`)
+//!     tmp/                its temporary files
+//! ```
+//!
+//! [`PluginConfigStore::path_for`] answers with that file when it is there
+//! and with the shared folder's otherwise, so everything that asks finds a
+//! plugin's settings wherever they are: an installed plugin's in its folder,
+//! and in `config/plugins/` those of a plugin listed in homecore.toml by
+//! hand, of one placed on a plugin runtime (core only keeps its settings),
+//! and of an installed plugin not yet moved ([`crate::plugin_layout`]).
+//! `managed.toml`, the list of installed plugins, stays in `config/plugins/`
+//! and is in no plugin's folder.
+//!
 //! Like [`crate::rule_file_store::RuleFileStore`], operations are synchronous
 //! blocking I/O — config files are tiny, so this is safe to call directly from
 //! async contexts.  Writes go through [`crate::config_writer::write_atomic`]
@@ -25,6 +48,29 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct PluginConfigStore {
     dir: PathBuf,
+    /// The install root (`{base}/plugins`), under which an installed plugin
+    /// keeps its own folder. `None` for a store of the shared folder alone.
+    plugins_dir: Option<PathBuf>,
+}
+
+/// The folder inside `plugins/<id>/` that holds everything the plugin reads
+/// and writes. Beside its version folders, so an update leaves it alone.
+pub const DATA_DIR_NAME: &str = "data";
+/// The folder inside that which holds its settings file. Named so that the
+/// SDKs' `logs/` (two levels up from the settings file) lands in `data/`.
+pub const CONFIG_DIR_NAME: &str = "config";
+
+/// A plugin's own folder for what it reads and writes: `<plugins_dir>/<id>/data`.
+pub fn plugin_data_dir(plugins_dir: &Path, id: &str) -> PathBuf {
+    plugins_dir.join(slug(id)).join(DATA_DIR_NAME)
+}
+
+/// Where an installed plugin's settings file is:
+/// `<plugins_dir>/<id>/data/config/<id>.toml`.
+pub fn own_config_path(plugins_dir: &Path, id: &str) -> PathBuf {
+    plugin_data_dir(plugins_dir, id)
+        .join(CONFIG_DIR_NAME)
+        .join(format!("{}.toml", slug(id)))
 }
 
 impl PluginConfigStore {
@@ -32,7 +78,106 @@ impl PluginConfigStore {
     /// Does not touch the filesystem; the directory is created lazily on first
     /// write/import.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            plugins_dir: None,
+        }
+    }
+
+    /// Also look in each installed plugin's own folder under `plugins_dir`
+    /// (`{base}/plugins`), which is where an installed plugin's settings are.
+    pub fn with_plugin_folders(mut self, plugins_dir: impl Into<PathBuf>) -> Self {
+        self.plugins_dir = Some(plugins_dir.into());
+        self
+    }
+
+    /// For a home folder: `{base}/config/plugins` and `{base}/plugins`.
+    pub fn for_home(base: &Path) -> Self {
+        Self::new(base.join("config").join("plugins")).with_plugin_folders(base.join("plugins"))
+    }
+
+    /// The install root this store looks for plugin folders under.
+    pub fn plugins_dir(&self) -> Option<&Path> {
+        self.plugins_dir.as_deref()
+    }
+
+    /// The settings file in a plugin's own folder, whether or not it is
+    /// there. `None` for a store of the shared folder alone.
+    pub fn own_path_for(&self, plugin_id: &str) -> Option<PathBuf> {
+        // An id is a folder name here: never one that leads elsewhere.
+        if plugin_id.is_empty() || plugin_id.starts_with('.') {
+            return None;
+        }
+        self.plugins_dir
+            .as_deref()
+            .map(|d| own_config_path(d, plugin_id))
+    }
+
+    /// The settings file in the shared folder, whether or not it is there.
+    pub fn shared_path_for(&self, plugin_id: &str) -> PathBuf {
+        self.dir.join(format!("{}.toml", slug(plugin_id)))
+    }
+
+    /// Whether the plugin's settings are in its own folder.
+    pub fn in_own_folder(&self, plugin_id: &str) -> bool {
+        self.own_path_for(plugin_id).is_some_and(|p| p.is_file())
+    }
+
+    /// Write a plugin's settings into its own folder, making the folder.
+    /// Where a new install's first settings go.
+    pub fn write_own(&self, plugin_id: &str, raw: &str) -> Result<PathBuf> {
+        let path = self
+            .own_path_for(plugin_id)
+            .context("this store has no plugin folders to write into")?;
+        write_atomic(&path, raw.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Every plugin settings file there is, as (plugin id, path): each
+    /// installed plugin's own, then those of the shared folder that no
+    /// plugin folder answers for. `managed.toml` is not one.
+    pub fn all(&self) -> std::io::Result<Vec<(String, PathBuf)>> {
+        let mut found: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(plugins_dir) = &self.plugins_dir {
+            match std::fs::read_dir(plugins_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let Ok(id) = entry.file_name().into_string() else {
+                            continue;
+                        };
+                        let path = own_config_path(plugins_dir, &id);
+                        if slug(&id) == id && path.is_file() {
+                            found.push((id, path));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match std::fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(id) = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_suffix(".toml"))
+                        .filter(|id| !id.starts_with('.') && *id != "managed")
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    if path.is_file() && !found.iter().any(|(f, _)| *f == id) {
+                        found.push((id, path));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        found.sort();
+        Ok(found)
     }
 
     /// The directory holding the config files.
@@ -45,8 +190,15 @@ impl PluginConfigStore {
     /// The id is slugged defensively so it can never escape `dir` (path
     /// separators and other unusual characters collapse to `_`).  Ordinary
     /// dotted ids like `plugin.yolink` map to `plugin.yolink.toml` unchanged.
+    ///
+    /// A plugin with settings in its own folder
+    /// (`plugins/<id>/data/config/<id>.toml`) is answered with those: that
+    /// file being there is what says the plugin lives in its own folder.
     pub fn path_for(&self, plugin_id: &str) -> PathBuf {
-        self.dir.join(format!("{}.toml", slug(plugin_id)))
+        match self.own_path_for(plugin_id) {
+            Some(own) if own.is_file() => own,
+            _ => self.shared_path_for(plugin_id),
+        }
     }
 
     /// Whether a central config file already exists for this plugin.
@@ -77,13 +229,23 @@ impl PluginConfigStore {
     /// Goes through [`Self::path_for`] rather than joining a name directly, so
     /// the same slugging that stops `../../etc/passwd` becoming a read also
     /// stops it becoming a *delete*.
+    ///
+    /// Both places are cleared: the plugin's own folder and the shared one,
+    /// where a copy from before it had a folder may still be.
     pub fn remove(&self, plugin_id: &str) -> Result<bool> {
-        let path = self.path_for(plugin_id);
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+        let mut gone = false;
+        for path in self
+            .own_path_for(plugin_id)
+            .into_iter()
+            .chain([self.shared_path_for(plugin_id)])
+        {
+            match std::fs::remove_file(&path) {
+                Ok(()) => gone = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+            }
         }
+        Ok(gone)
     }
 
     /// One-time import: byte-copy `legacy` into the canonical location **iff**
@@ -99,7 +261,7 @@ impl PluginConfigStore {
         }
         let bytes = std::fs::read(legacy)
             .with_context(|| format!("read legacy config {}", legacy.display()))?;
-        let dest = self.path_for(plugin_id);
+        let dest = self.shared_path_for(plugin_id);
         write_atomic(&dest, &bytes).with_context(|| format!("write {}", dest.display()))?;
         Ok(true)
     }

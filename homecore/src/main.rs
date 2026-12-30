@@ -282,10 +282,18 @@ fn build_effective_plugins(
             continue;
         }
         out.retain(|p| p.id != rec.id);
+        // Its settings are in its own folder once they are there, whatever
+        // the record still says: the file's place is what homeCore goes by.
+        let configs = hc_api::PluginConfigStore::for_home(base);
+        let config = if configs.in_own_folder(&rec.id) {
+            configs.path_for(&rec.id).to_string_lossy().into_owned()
+        } else {
+            rec.config
+        };
         let mut entry = PluginEntry {
             id: rec.id,
             binary: rec.binary,
-            config: rec.config,
+            config,
             enabled: rec.enabled,
             topics: rec.topics,
         };
@@ -480,7 +488,7 @@ async fn main() -> Result<()> {
     // anything below opens the databases or reads the rules. If it brought a
     // homecore.toml, that is the config this start runs with.
     let staged_restore = {
-        let central = hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
+        let central = hc_api::PluginConfigStore::for_home(&base_dir);
         let paths_by = |config: &AppConfig| hc_api::backup::BackupPaths {
             state_db_path: PathBuf::from(&config.storage.state_db_path),
             // Nothing has it open yet.
@@ -1220,6 +1228,70 @@ async fn main() -> Result<()> {
             );
         }
     }
+    // TRANSITION(third-party-plugins): see `hc_api::plugin_layout` for what
+    // to remove with this block.
+    // Each installed plugin keeps its settings, files and logs in its own
+    // folder (`plugins/<id>/data`). A house from before that has them in the
+    // shared `config/plugins` and `config/logs`: move them now, before any
+    // plugin starts and before anything watches those folders. One that
+    // cannot be moved keeps running on its old files and says so.
+    let plugin_home = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
+    let plugin_layout = hc_api::plugin_layout::Layout::of_home(&plugin_home);
+    let plugins_not_moved: Vec<(String, String)> = if hc_api::plugin_layout::needed(
+        &plugin_layout,
+        &managed_plugins,
+    ) {
+        // A backup first, so the house as it was can be put back (and an
+        // older homeCore run on it). Without the history: this leaves it
+        // alone, and copying it takes minutes on a large house.
+        let kept_dir = {
+            let d = PathBuf::from(&config.backup.dir);
+            if d.is_absolute() {
+                d
+            } else {
+                base_dir.join(d)
+            }
+        };
+        let before = kept_dir.join(format!(
+            "homecore-backup-before-plugin-folders-{}.zip",
+            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+        ));
+        let backup_paths = hc_api::backup::BackupPaths {
+            state_db_path: PathBuf::from(&config.storage.state_db_path),
+            state_db: Some(store.state_db()),
+            history_db_path: PathBuf::from(&config.storage.history_db_path),
+            with_history: false,
+            config_path: config_path.clone(),
+            config_dir: base_dir.join("config"),
+            rules_dir: PathBuf::from(&config.rules.dir),
+            plugin_configs: Vec::new(),
+            plugins_store: Some(hc_api::PluginConfigStore::for_home(&base_dir)),
+            profiles_dir: Some(PathBuf::from(&config.profiles.dir)),
+            calendars_dir: Some(PathBuf::from(&config.calendars.dir)),
+            kept: None,
+        };
+        match std::fs::create_dir_all(&kept_dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| hc_api::backup::write_backup_file(&backup_paths, &before))
+        {
+            Ok(bytes) => info!(
+                file = %before.display(),
+                bytes,
+                "Made a backup of the house's settings ({}, without the history) before                      moving each installed plugin's files into its own folder",
+                before.display()
+            ),
+            Err(e) => warn!(
+                file = %before.display(),
+                error = %format!("{e:#}"),
+                "Could not make a backup at {} before moving each installed plugin's files                      into its own folder ({e:#}). The move goes ahead: it copies and checks                      every file before removing the old one",
+                before.display()
+            ),
+        }
+        hc_api::plugin_layout::migrate_all(&plugin_layout, &managed_plugins).failed
+    } else {
+        Vec::new()
+    };
+
     // Every installed plugin can log in to the broker: one whose config has
     // no password (written before installs minted one) is given its own now,
     // before it starts. Unnoticed while the broker was anonymous; refused the
@@ -1230,6 +1302,13 @@ async fn main() -> Result<()> {
             path.to_path_buf()
         } else {
             base_dir.join(path)
+        };
+        // In its own folder when it is there, whatever the record says.
+        let configs = hc_api::PluginConfigStore::for_home(&plugin_home);
+        let path = if configs.in_own_folder(&rec.id) {
+            configs.path_for(&rec.id)
+        } else {
+            path
         };
         match hc_api::plugin_config_store::ensure_broker_password(&path) {
             Ok(true) => {
@@ -1277,9 +1356,13 @@ async fn main() -> Result<()> {
         runtimes: store.plugin_runtimes(),
         devices: Some(Arc::clone(&device_logins)),
         config_plugins_dir: install_base.join("config").join("plugins"),
+        plugins_dir: Some(install_base.join("plugins")),
+        // An installed plugin's config is looked up as it is needed, in its
+        // own folder: only those listed in homecore.toml are fixed here.
         listed: config
             .plugins
             .iter()
+            .filter(|p| managed_plugins.record(&p.id).is_none())
             .map(|p| {
                 let path = std::path::PathBuf::from(&p.config);
                 let path = if path.is_absolute() {
@@ -1449,8 +1532,7 @@ async fn main() -> Result<()> {
         // secrets); homecore.toml is NOT rewritten — its `config` field stays as
         // the import source. A plugin with nothing to import falls back to its
         // legacy path verbatim, so this is a no-op for anything unexpected.
-        let plugin_config_store =
-            hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
+        let plugin_config_store = hc_api::PluginConfigStore::for_home(&base_dir);
         let plugin_config_paths = centralize_plugin_configs(
             &plugin_config_store,
             config
@@ -1518,6 +1600,11 @@ async fn main() -> Result<()> {
                     // listed in homecore.toml by hand runs as it always has.
                     if let Some(rec) = managed_plugins.record(&p.id) {
                         pr.contain_as(&rec);
+                    }
+                    // One whose files could not be moved into its own folder
+                    // at this start says so on its page.
+                    if let Some((_, why)) = plugins_not_moved.iter().find(|(id, _)| *id == p.id) {
+                        pr.notices.push(hc_api::plugin_layout::Summary::notice(why));
                     }
                 }
             }
@@ -1618,7 +1705,7 @@ async fn main() -> Result<()> {
     // an API PUT) restarts that plugin so it re-reads its config. Bound at
     // function scope so the watcher lives for the whole run.
     let _plugin_config_watcher = hc_api::PluginConfigWatcher::start(
-        hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins")),
+        hc_api::PluginConfigStore::for_home(&base_dir),
         plugin_commands.clone(),
         config.plugins.iter().map(|p| p.id.clone()).collect(),
     )?;
@@ -1774,8 +1861,7 @@ async fn main() -> Result<()> {
     // Back up the authoritative (central) config file for each plugin, falling
     // back to the legacy path for anything not migrated. Migration ran during
     // plugin startup above, so central files already exist by now.
-    let backup_config_store =
-        hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
+    let backup_config_store = hc_api::PluginConfigStore::for_home(&base_dir);
     let plugin_configs: Vec<hc_api::backup::PluginConfigEntry> = config
         .plugins
         .iter()

@@ -72,6 +72,11 @@ pub struct PluginVersion {
     pub min_core: String,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
+    /// What this version asks for beyond its own folder, when the index says
+    /// (a store of other people's plugins does, so the person installing is
+    /// told first). Its package may ask for no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<crate::plugin_install::ListedAsks>,
 }
 
 impl PluginVersion {
@@ -960,6 +965,7 @@ mod tests {
                     version: (*v).into(),
                     min_core: String::new(),
                     artifacts: vec![],
+                    asks: None,
                 })
                 .collect(),
         }

@@ -35,3 +35,13 @@ toml               = "1"
 anyhow             = "1"
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+
+[dev-dependencies]
+# For `tests/contained.rs`: this plugin run the way homeCore runs one that is
+# not from its own registry, kept to its own folder. A plugin outside this
+# workspace takes `hc-sandbox` from homeCore's repository the way it takes
+# the SDK.
+hc-sandbox          = { path = "../../crates/hc-sandbox" }
+rustls-native-certs = "0.8"
+tempfile            = "3"
+

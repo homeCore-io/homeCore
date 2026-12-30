@@ -114,6 +114,11 @@ pub struct PlacementRecord {
     /// listed them when it was placed (`zigbee2mqtt`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// Whether the runtime runs it contained: kept to its own folder there,
+    /// with a short environment. Off for every placement made before there
+    /// was containment, and until an admin turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contained: bool,
 }
 
 impl PlacementRecord {
@@ -381,6 +386,7 @@ mod tests {
             interpreter: None,
             engines: Vec::new(),
             topics: Vec::new(),
+            contained: false,
         }
     }
 

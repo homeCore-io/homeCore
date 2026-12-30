@@ -54,6 +54,7 @@ pub mod plugin_access;
 pub mod plugin_config_store;
 pub mod plugin_config_watcher;
 pub mod plugin_install;
+pub mod plugin_layout;
 pub mod plugin_runtime_handlers;
 pub mod plugin_runtimes;
 pub mod profile_handlers;
@@ -716,7 +717,17 @@ pub fn spawn_plugin_registry_listener(
                     // Replace wholesale rather than merge: the heartbeat is the
                     // plugin's current belief, so a condition it stops
                     // reporting has cleared and must disappear.
+                    // Except what core itself says about the plugin for the
+                    // whole run, which no heartbeat knows of.
+                    let cores: Vec<_> = rec
+                        .notices
+                        .iter()
+                        .filter(|n| n.code == plugin_layout::NOT_MOVED)
+                        .cloned()
+                        .collect();
                     rec.notices = notices;
+                    rec.notices.retain(|n| n.code != plugin_layout::NOT_MOVED);
+                    rec.notices.extend(cores);
                     if let Some(v) = version {
                         rec.version = Some(v);
                     }

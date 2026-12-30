@@ -55,7 +55,7 @@ per-plugin workflow to copy. Releasing is one tag, `hc-mything-v0.1.0`.
 ## The things every plugin does, in the order they have to happen
 
 1. **Read `argv[1]`** for the config path. homeCore owns that file — it lives
-   at `config/plugins/<plugin_id>.toml`, the operator edits it in the UI or
+   at `plugins/<plugin_id>/data/config/<plugin_id>.toml`, the operator edits it in the UI or
    over the API, and core restarts this one plugin so a fresh process sees the
    new values. You never manage the file yourself.
 2. **Connect** with the credentials in `[homecore]`.

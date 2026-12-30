@@ -16,6 +16,8 @@ hc-api-types = { path = "../crates/hc-api-types" }
 # The runtime registers as an ordinary plugin once connected, so it uses the same
 # SDK every Rust plugin does rather than a private protocol.
 plugin-sdk-rs = { path = "../sdk/rust" }
+# Keeping a hosted plugin to its own folder, with the rules core uses.
+hc-sandbox = { path = "../crates/hc-sandbox" }
 tokio        = { workspace = true }
 reqwest      = { workspace = true }
 serde        = { workspace = true }

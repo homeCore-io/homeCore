@@ -833,7 +833,24 @@ impl MosquittoLogins {
                 &logins.config_plugins_dir,
                 notify::RecursiveMode::NonRecursive,
             ) {
-                Ok(()) => Some(w),
+                Ok(()) => {
+                    // An installed plugin's config is in its own folder; a
+                    // new folder here is a new plugin. A change inside one is
+                    // caught by the check every minute.
+                    if let Some(dir) = logins.plugins_dir.as_ref().filter(|d| d.is_dir()) {
+                        if let Err(e) = w.watch(dir, notify::RecursiveMode::NonRecursive) {
+                            warn!(
+                                error = %e,
+                                dir = %dir.display(),
+                                "Mosquitto logins: can't watch {} for newly installed plugins \
+                                 ({e}); a new plugin's login is made at the next check, within \
+                                 a minute",
+                                dir.display()
+                            );
+                        }
+                    }
+                    Some(w)
+                }
                 Err(e) => {
                     warn!(
                         error = %e,
@@ -1628,6 +1645,7 @@ mod tests {
             listed_topics: Vec::new(),
             runtimes: Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
             config_plugins_dir: dir.path().join("plugins"),
+            plugins_dir: None,
             listed: vec![],
             devices: None,
         };

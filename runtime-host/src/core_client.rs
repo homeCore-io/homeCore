@@ -38,6 +38,10 @@ pub struct Desired {
     /// plugin), in an interpreter's shape. Absent from cores before engines.
     #[serde(default)]
     pub engines: Vec<InterpreterRef>,
+    /// Whether to run it contained: kept to its own folder here, with a
+    /// short environment. Absent from cores before containment: then not.
+    #[serde(default)]
+    pub contained: bool,
 }
 
 impl Desired {

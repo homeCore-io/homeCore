@@ -62,6 +62,12 @@ pub struct Manifest {
     /// serves itself. Its path is handed to the plugin as `HC_PLUGIN_UI_DIR`.
     #[serde(default)]
     pub ui: Option<String>,
+    /// TCP ports it asks to listen on, for when it runs contained.
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    /// Device files it asks for (`/dev/ttyUSB0`), for when it runs contained.
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 /// A plugin installed and ready to launch.
@@ -80,6 +86,10 @@ pub struct Installed {
     pub config: PathBuf,
     /// The unpacked UI folder, when the package carries one.
     pub ui_dir: Option<PathBuf>,
+    /// What its package asks for beyond its own folder, when it runs
+    /// contained: ports to listen on and device files.
+    pub listen: Vec<u16>,
+    pub devices: Vec<String>,
 }
 
 impl Installed {
@@ -519,6 +529,8 @@ async fn install_into(
         interpreter: target.interpreter.map(Path::to_path_buf),
         engines: target.engines.to_vec(),
         pkg,
+        listen: manifest.listen,
+        devices: manifest.devices,
         entrypoint: manifest.entrypoint,
         config: config_path,
     })
@@ -541,6 +553,8 @@ pub fn existing(root: &Path, plugin_id: &str, key: &str) -> Result<Installed> {
         interpreter: recorded_interpreter(root, &dir),
         engines: recorded_engines(root, &dir),
         pkg,
+        listen: manifest.listen,
+        devices: manifest.devices,
         entrypoint: manifest.entrypoint,
         config: dir.join("config.toml"),
     })
@@ -977,6 +991,8 @@ package    = "hc-foo"
             entrypoint: "hc_foo.main".into(),
             package: None,
             ui: ui.map(str::to_string),
+            listen: Vec::new(),
+            devices: Vec::new(),
         };
         assert_eq!(ui_dir(pkg, &m(Some("ui"))), Some(pkg.join("ui")));
         assert_eq!(ui_dir(pkg, &m(None)), None);
@@ -992,6 +1008,8 @@ package    = "hc-foo"
             entrypoint: "hc_foo.main".into(),
             config: pkg.join("config.toml"),
             ui_dir: Some(pkg.join("ui")),
+            listen: Vec::new(),
+            devices: Vec::new(),
         };
         assert_eq!(
             installed.launch_env(),

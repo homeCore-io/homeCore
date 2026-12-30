@@ -57,6 +57,36 @@ fn report_crash_loop(notices: &plugin_sdk_rs::PluginNotices, plugin_id: &str, lo
     }
 }
 
+/// Say on the runtime's record in homeCore that a plugin was not started
+/// because it is to run contained and cannot be here (`why`), or take that
+/// away (`None`).
+fn report_cannot_contain(
+    notices: &plugin_sdk_rs::PluginNotices,
+    plugin_id: &str,
+    why: Option<&str>,
+) {
+    use plugin_sdk_rs::types::PluginNotice;
+    let code = format!("cannot_contain.{plugin_id}");
+    match why {
+        Some(why) => notices.raise(
+            PluginNotice::error(
+                code,
+                format!(
+                    "{plugin_id} was not started. It is set to run contained (kept to its \
+                     own folder), and that could not be done on this runtime: {why}."
+                ),
+            )
+            .with_remedy(
+                "An admin can run it without containment from the plugin's page in homeCore. \
+                 It could then read everything this runtime can, including the runtime's key. \
+                 Or run this runtime on Linux 5.13 or later, with a container setup that \
+                 allows Landlock.",
+            ),
+        ),
+        None => notices.clear(&code),
+    }
+}
+
 /// "keeps exiting", with what it last printed: usually the reason.
 fn crash_message(plugin_id: &str) -> String {
     let last: Vec<String> = logs::book()
@@ -340,7 +370,11 @@ async fn run(
     // Core writes each hosted plugin's broker address from its own point of
     // view; make it the one this container can dial.
     .with_broker(broker::BrokerHost::new(&key.url, shared.broker_pin.clone()))
-    .with_restarts(restarts.clone());
+    .with_restarts(restarts.clone())
+    .with_contain_reporter({
+        let notices = notices.clone();
+        move |plugin_id, why| report_cannot_contain(&notices, plugin_id, why)
+    });
     let checkin =
         core_client::CoreClient::new(shared.http.clone(), &key.url, &key.runtime_id, &key.secret);
 

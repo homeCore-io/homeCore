@@ -24,7 +24,7 @@ another VLAN is added by address. The plugin's page lists them, with the
 address it reaches each at, which can be changed there.
 
 homeCore records the install itself, so there is no `[[plugins]]` block to
-write. It owns the config file too — `config/plugins/plugin.wled.toml` under
+write. It owns the config file too — `plugins/plugin.wled/data/config/plugin.wled.toml` under
 homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Published state

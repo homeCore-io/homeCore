@@ -290,6 +290,7 @@ mod tests {
             interpreter: None,
             engines: Vec::new(),
             topics: Vec::new(),
+            contained: false,
         }
     }
 

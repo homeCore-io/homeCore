@@ -1822,10 +1822,13 @@ name = "hc-plugin-template"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "hc-sandbox",
  "plugin-sdk-rs",
+ "rustls-native-certs",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml 1.1.4+spec-1.1.0",
  "tracing",
@@ -1883,6 +1886,7 @@ dependencies = [
  "axum 0.8.9",
  "chrono",
  "hc-api-types",
+ "hc-sandbox",
  "hex",
  "nix 0.29.0",
  "plugin-sdk-rs",
