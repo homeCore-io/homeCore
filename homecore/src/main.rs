@@ -544,6 +544,11 @@ async fn main() -> Result<()> {
             }
             Some(Err(e)) => {
                 eprintln!("Warning: the staged restore could not be applied: {e:#}");
+                // Undoing a restore that an earlier start left unfinished may
+                // have put the old homecore.toml back: this start read the
+                // restored one above, and would go on with paths the file on
+                // disk no longer names.
+                config = load_config();
                 Some(Err(format!("{e:#}")))
             }
         }
@@ -785,8 +790,9 @@ async fn main() -> Result<()> {
                 tracing::error!(
                     error = %err,
                     "The restore staged before this start was not applied: {err}. homeCore starts \
-                     with the data it has; the archive was set aside as {} so it is not tried \
-                     again at every start. Fix the cause and restore the backup again",
+                     with the data it has; a staged archive, if one was still waiting, was set \
+                     aside as {} so it is not tried again at every start. Fix the cause and \
+                     restore the backup again",
                     hc_api::backup::FAILED
                 );
                 e.result = hc_state::AuditResult::Error;

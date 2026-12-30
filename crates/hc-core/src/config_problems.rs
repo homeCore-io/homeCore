@@ -32,6 +32,19 @@ pub struct ConfigProblem {
     pub fix: String,
 }
 
+impl ConfigProblem {
+    /// The problem in a sentence, for one about the file as a whole:
+    /// "zigbee2mqtt.toml: its instance … . Give the profile another … ."
+    pub fn sentence(&self) -> String {
+        format!(
+            "{}: {}. {}.",
+            self.file,
+            self.problem,
+            capitalised(&self.fix)
+        )
+    }
+}
+
 /// What a file's entry of a kind should be: `core.mode_night` for
 /// `mode_night` or `night`, when one can be made; `None` otherwise.
 pub fn suggested_id(id: &str, kind_prefix: &str) -> Option<String> {
@@ -93,35 +106,95 @@ pub fn unreadable(file: String, e: &anyhow::Error) -> ConfigProblem {
     }
 }
 
-/// The profiles whose instance is also a plugin's: one problem per file.
+/// A profile in a plugin's instance.
 ///
 /// A profile's devices are `<instance>.<local id>` and it relays every
 /// command on `homecore/devices/<instance>/…`. In a plugin's instance (the
 /// Zigbee2MQTT profile used `zigbee`, which is the Zigbee plugin's) each
 /// command to the plugin's devices was sent a second time by the profile,
-/// and the profile's devices were filed among the plugin's. Nothing said so.
+/// and the profile's devices were filed among the plugin's.
+///
+/// It is the error a profile is refused with when someone saves it or turns
+/// it on from the app ([`crate::profiles::ProfileSet`]), and the alert for
+/// one already in the folder ([`profile_instance_problems`]): one check
+/// ([`profile_instance_clash`]) and one wording for both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileInstanceClash {
+    /// The instance the profile's devices would be in: `zigbee`.
+    pub instance: String,
+    /// The plugin that has it: `plugin.zigbee`.
+    pub plugin: String,
+}
+
+impl ProfileInstanceClash {
+    /// What is wrong, about "it" (the profile).
+    pub fn problem(&self) -> String {
+        format!(
+            "its instance `{}` is also the plugin {}'s, so commands to that plugin's devices are sent twice and the profile's devices are mixed with the plugin's",
+            self.instance, self.plugin
+        )
+    }
+
+    /// What to do to a profile that is on.
+    pub fn fix(&self) -> String {
+        format!("{}, or turn the profile off", self.pick_another())
+    }
+
+    /// What to do, for a profile being refused.
+    pub fn pick_another(&self) -> String {
+        format!(
+            "give the profile another `instance` (not `{}`)",
+            self.instance
+        )
+    }
+}
+
+impl std::fmt::Display for ProfileInstanceClash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. {}",
+            self.problem(),
+            capitalised(&self.pick_another())
+        )
+    }
+}
+
+impl std::error::Error for ProfileInstanceClash {}
+
+/// Whether a profile in `instance` would be in a plugin's: the clash with
+/// the first of `plugin_ids` whose instance it is (`plugin.zigbee` for
+/// `zigbee`), `None` when the instance is the profile's own.
+pub fn profile_instance_clash<'a>(
+    instance: &str,
+    plugin_ids: impl IntoIterator<Item = &'a str>,
+) -> Option<ProfileInstanceClash> {
+    plugin_ids
+        .into_iter()
+        .find(|id| hc_types::device_id::instance_of(id) == instance)
+        .map(|plugin| ProfileInstanceClash {
+            instance: instance.to_string(),
+            plugin: plugin.to_string(),
+        })
+}
+
+/// The profiles whose instance is also a plugin's: one problem per file.
+/// See [`ProfileInstanceClash`]. Nothing said so before.
 pub fn profile_instance_problems<'a>(
     files: &[crate::profiles::ProfileFileStatus],
     plugin_ids: impl Iterator<Item = &'a str>,
 ) -> Vec<ConfigProblem> {
-    let plugins: BTreeMap<&str, &str> = plugin_ids
-        .map(|id| (hc_types::device_id::instance_of(id), id))
-        .collect();
+    let plugins: Vec<&str> = plugin_ids.collect();
     files
         .iter()
         .filter_map(|f| {
-            let instance = f.instance.as_deref()?;
-            let plugin = plugins.get(instance)?;
+            let clash = profile_instance_clash(f.instance.as_deref()?, plugins.iter().copied())?;
             Some(ConfigProblem {
                 file: f.file.clone(),
                 entry: String::new(),
                 what: "profile".into(),
-                problem: format!(
-                    "its instance `{instance}` is also the plugin {plugin}'s, so commands to that plugin's devices are sent twice and the profile's devices are mixed with the plugin's"
-                ),
-                fix: format!(
-                    "give the profile another `instance` (not `{instance}`), or turn the profile off"
-                ),
+                problem: clash.problem(),
+                fix: clash.fix(),
             })
         })
         .collect()
@@ -147,10 +220,7 @@ pub fn alerts(
         let id = format!("config:{}:{}", p.file, p.entry);
         let fix = capitalised(&p.fix);
         let (message, reason) = if p.entry.is_empty() {
-            (
-                format!("{}: {}. {fix}.", p.file, p.problem),
-                format!("{}. {fix}.", capitalised(&p.problem)),
-            )
+            (p.sentence(), format!("{}. {fix}.", capitalised(&p.problem)))
         } else {
             (
                 format!(
@@ -233,6 +303,23 @@ mod tests {
             .message
             .starts_with("zigbee2mqtt.toml: its instance `zigbee`"));
         assert!(!a.message.contains("left out"));
+        // The same check and wording refuse one from the app.
+        let clash = profile_instance_clash("zigbee", plugins.iter().copied()).unwrap();
+        assert_eq!(clash.plugin, "plugin.zigbee");
+        assert!(a.message.contains(&clash.problem()), "{}", a.message);
+        assert_eq!(
+            clash.to_string(),
+            "its instance `zigbee` is also the plugin plugin.zigbee's, so commands to that \
+             plugin's devices are sent twice and the profile's devices are mixed with the \
+             plugin's. Give the profile another `instance` (not `zigbee`)"
+        );
+        assert!(a.message.ends_with(
+            "Give the profile another `instance` (not `zigbee`), or turn the profile off."
+        ));
+        assert_eq!(
+            profile_instance_clash("zigbee2mqtt", plugins.iter().copied()),
+            None
+        );
         // Without the plugin, or in an instance of its own: nothing.
         assert!(profile_instance_problems(&files, ["plugin.hue"].into_iter()).is_empty());
         // The profile homeCore ships is in an instance of its own.

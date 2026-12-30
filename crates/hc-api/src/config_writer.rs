@@ -49,126 +49,425 @@ pub fn plugin_install_lock() -> &'static tokio::sync::Mutex<()> {
     &LOCK
 }
 
-/// How long [`lock_plugin_config_file`] waits for the plugin. An edit holds
-/// the lock for one read and one write; longer means a holder that is stuck,
-/// and a save must not hang on it.
-const CONFIG_FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The lock on a plugin's config file that homeCore and the plugin share.
+mod file_lock {
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant, SystemTime};
+    use tracing::warn;
 
-/// The lock file for the plugin config at `config`: `.<file name>.lock`
-/// beside it. The plugin SDKs use the same name (`config_file.rs` in the Rust
-/// SDK); change them together.
-pub fn plugin_config_lock_path(config: &Path) -> std::path::PathBuf {
-    let name = config
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".to_string());
-    config.with_file_name(format!(".{name}.lock"))
-}
+    /// How long [`lock_plugin_config_file`] waits for the plugin. An edit holds
+    /// the lock for one read and one write; longer means a holder that is stuck,
+    /// and a save must not hang on it.
+    pub(super) const WAIT: Duration = Duration::from_secs(2);
 
-/// Held with [`plugin_config_lock`] from reading a plugin's config file to
-/// writing it back; dropping it lets the plugin in.
-#[must_use = "the lock is let go when this is dropped: keep it until the file is written"]
-pub struct PluginConfigFileLock {
-    /// The open lock file, when the lock was taken; closing it releases it.
-    file: Option<std::fs::File>,
-}
+    /// How long a waiter pauses between tries: from this up to
+    /// [`RETRY_SPREAD_MS`] more, picked anew each time. Waiters that all paused
+    /// the same 10 ms fell in step with the holders, and one of them could
+    /// find the lock taken at every try for the whole wait.
+    const RETRY_MS: u64 = 5;
 
-impl PluginConfigFileLock {
-    /// Whether the lock was taken; `false` after the logged fallback.
-    pub fn held(&self) -> bool {
-        self.file.is_some()
+    /// See [`RETRY_MS`]: tries are 5 to 15 ms apart, 10 ms on average.
+    const RETRY_SPREAD_MS: u64 = 10;
+
+    /// A lock file not changed for this long was left by a holder that died:
+    /// far above the milliseconds an edit takes, even on a slow disk.
+    const STALE: Duration = Duration::from_secs(10);
+
+    /// The lock file for the plugin config at `config`: `.<file name>.lock`
+    /// beside it. The plugin SDKs use the same name (`config_file.rs` in the Rust
+    /// SDK); change them together.
+    pub fn plugin_config_lock_path(config: &Path) -> PathBuf {
+        let name = config
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".to_string());
+        config.with_file_name(format!(".{name}.lock"))
     }
-}
 
-impl Drop for PluginConfigFileLock {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            if let Err(e) = file.unlock() {
-                // Closing the file, next, releases it in any case.
-                tracing::warn!(
-                    error = %e,
-                    "Could not release the lock on a plugin's config file ({e}); it is released as the lock file is closed, so nothing waits on it"
-                );
+    /// Held with [`plugin_config_lock`](super::plugin_config_lock) from reading a
+    /// plugin's config file to writing it back; dropping it lets the plugin in.
+    #[must_use = "the lock is let go when this is dropped: keep it until the file is written"]
+    #[derive(Debug)]
+    pub struct PluginConfigFileLock {
+        /// The lock file and the line this holder wrote in it, when the lock was
+        /// taken.
+        held: Option<(PathBuf, String)>,
+    }
+
+    impl PluginConfigFileLock {
+        /// Whether the lock was taken. `false` after the logged fallback: the
+        /// edit goes ahead unguarded.
+        pub fn held(&self) -> bool {
+            self.held.is_some()
+        }
+
+        /// Say the holder is still at work, by setting the lock file's time to
+        /// now. An edit needs none of this; call it at least every 5 s from work
+        /// that could hold the lock for seconds, or a waiter takes the lock for
+        /// one left by a dead process. `false` (logged) when the lock is not
+        /// held any more.
+        pub fn refresh(&self) -> bool {
+            let Some((at, line)) = &self.held else {
+                return false;
+            };
+            if !still_own(at, line, "refreshed") {
+                return false;
+            }
+            let touched = std::fs::OpenOptions::new()
+                .write(true)
+                .open(at)
+                .and_then(|f| f.set_modified(SystemTime::now()));
+            match touched {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(
+                        lock = %at.display(),
+                        error = %e,
+                        "Could not refresh the config lock file {} ({e}). If this edit runs for more than {} s in all, another writer takes the lock as left behind and one of the two changes can be lost",
+                        at.display(),
+                        STALE.as_secs()
+                    );
+                    false
+                }
             }
         }
     }
-}
 
-/// Take the lock a plugin takes when it rewrites its own config file.
-///
-/// [`plugin_config_lock`] keeps homeCore's own edits apart, but it is in this
-/// process only. A plugin that saves to its own file (hc-thermostat keeps each
-/// setpoint there) read it and wrote it whole in another process: at the same
-/// moment as a save here, whichever wrote last put back the other's old
-/// values. Both sides now hold an advisory lock on a file beside the config
-/// from the read to the write. Take it after [`plugin_config_lock`], never
-/// before, and never hold it across a wait.
-///
-/// Never fails: when the lock file can't be made or locked, or the plugin
-/// holds it for more than two seconds, that is logged and the edit goes ahead
-/// without it, as it did before there was a lock.
-pub fn lock_plugin_config_file(config: &Path) -> PluginConfigFileLock {
-    let at = plugin_config_lock_path(config);
-    let opened = (|| {
-        if let Some(parent) = at.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+    impl Drop for PluginConfigFileLock {
+        fn drop(&mut self) {
+            let Some((at, line)) = self.held.take() else {
+                return;
+            };
+            if !still_own(&at, &line, "released") {
+                return;
+            }
+            // On Windows a file someone has open (a waiter looking at it) can't
+            // be deleted for that moment.
+            let mut tries = 0;
+            loop {
+                match std::fs::remove_file(&at) {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == ErrorKind::NotFound => return,
+                    Err(e)
+                        if cfg!(windows)
+                            && e.kind() == ErrorKind::PermissionDenied
+                            && tries < 5 =>
+                    {
+                        tries += 1;
+                        pause();
+                    }
+                    Err(e) => {
+                        warn!(
+                            lock = %at.display(),
+                            error = %e,
+                            "Could not delete the config lock file {} ({e}). Other writers wait {} s and go ahead without the lock until it is {} s old, then take it over; it can be deleted by hand",
+                            at.display(),
+                            WAIT.as_secs(),
+                            STALE.as_secs()
+                        );
+                        return;
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether the lock file at `at` still holds `line`, this holder's own. It
+    /// does not after a waiter took the lock over as stale: the file is then
+    /// someone else's (or gone) and must be left alone. Logged when not.
+    fn still_own(at: &Path, line: &str, doing: &str) -> bool {
+        match std::fs::read(at) {
+            Ok(found) if found == line.as_bytes() => true,
+            Ok(_) => {
+                warn!(
+                    lock = %at.display(),
+                    "The config lock file {} is another writer's now: this one held it for over {} s and it was taken over as left behind. It is not {doing}; if both wrote the config, one of the two changes was lost",
+                    at.display(),
+                    STALE.as_secs()
+                );
+                false
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                warn!(
+                    lock = %at.display(),
+                    "The config lock file {} is gone before it was {doing}: it was taken over as left behind (this holder had it for over {} s) or deleted by hand. If another writer changed the config meanwhile, one of the two changes was lost",
+                    at.display(),
+                    STALE.as_secs()
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    lock = %at.display(),
+                    error = %e,
+                    "Could not read the config lock file {} to check it is still this writer's ({e}), so it is not {doing}. Other writers take it over once it is {} s old",
+                    at.display(),
+                    STALE.as_secs()
+                );
+                false
+            }
+        }
+    }
+
+    /// A number picked at random.
+    fn random() -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        // Keyed at random per call; the standard library's only source of it.
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    }
+
+    /// Sixteen hex digits no other holder has: what tells one lock from the
+    /// next.
+    fn unique() -> String {
+        format!("{:016x}", random())
+    }
+
+    /// Pause before the next try at the lock.
+    fn pause() {
+        let ms = RETRY_MS + random() % (RETRY_SPREAD_MS + 1);
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    /// The line a holder writes in its lock file.
+    fn owner_line() -> String {
+        let at_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!("pid={} at_ms={at_ms} id={}\n", std::process::id(), unique())
+    }
+
+    /// Create the lock file, failing when it exists, and write `line` in it.
+    fn create(at: &Path, line: &str) -> std::io::Result<()> {
+        use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
-        // Never truncated: the file is only a thing to lock.
-        opts.read(true).write(true).create(true).truncate(false);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        opts.open(&at)
-    })();
-    let file = match opened {
-        Ok(file) => file,
-        Err(e) => {
-            tracing::warn!(
-                path = %config.display(),
-                lock = %at.display(),
-                error = %e,
-                "Could not open the lock file {} for the plugin config {} ({e}). The config is saved without it; if the plugin saves to the same file at this moment, one of the two changes can be lost. Check that the folder can be written",
-                at.display(),
-                config.display()
-            );
-            return PluginConfigFileLock { file: None };
-        }
-    };
-    let started = std::time::Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return PluginConfigFileLock { file: Some(file) },
-            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < CONFIG_FILE_LOCK_WAIT => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut file: File = opts.open(at)?;
+        if let Err(e) = file.write_all(line.as_bytes()) {
+            // Ours, and no use half-written: don't leave it in everyone's way.
+            drop(file);
+            if let Err(gone) = std::fs::remove_file(at) {
+                warn!(
+                    lock = %at.display(),
+                    error = %gone,
+                    "Could not delete the config lock file {} after failing to write it ({gone}); writers take it over once it is {} s old",
+                    at.display(),
+                    STALE.as_secs()
+                );
             }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tracing::warn!(
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Whether a lock file last changed at `changed` was left behind. A time
+    /// far ahead counts too: after the clock is set back, a dead holder's lock
+    /// would otherwise stand until the clock caught up.
+    fn is_stale(changed: SystemTime) -> bool {
+        let apart = match SystemTime::now().duration_since(changed) {
+            Ok(age) => age,
+            Err(ahead) => ahead.duration(),
+        };
+        apart > STALE
+    }
+
+    /// Take the lock file at `at` out of the way if a dead holder left it.
+    /// `true` when the lock may be free now and is worth trying at once.
+    ///
+    /// Deleting a lock that looks stale is not enough: of two waiters that both
+    /// saw it stale, the second would delete the lock the first had made in its
+    /// place a moment before. So the look and the delete are done by one waiter
+    /// at a time, the one that could create the takeover file beside the lock,
+    /// and it looks again once it has that.
+    fn clear_if_stale(at: &Path) -> bool {
+        match std::fs::metadata(at).and_then(|m| m.modified()) {
+            Ok(changed) if is_stale(changed) => {}
+            Ok(_) => return false,
+            // Released since the try that found it.
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            // Can't tell its age: wait it out.
+            Err(_) => return false,
+        }
+        let name = at
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let takeover = at.with_file_name(format!("{name}.takeover"));
+        match create(&takeover, &owner_line()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // Another waiter is at it. Unless it died there: its takeover
+                // file is then as old as a dead lock, and goes.
+                let dead = std::fs::metadata(&takeover)
+                    .and_then(|m| m.modified())
+                    .map(is_stale)
+                    .unwrap_or(false);
+                if dead {
+                    match std::fs::remove_file(&takeover) {
+                        Ok(()) => warn!(
+                            path = %takeover.display(),
+                            "The file {} was over {} s old: a writer stopped in the middle of taking over a dead config lock. It is deleted",
+                            takeover.display(),
+                            STALE.as_secs()
+                        ),
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => warn!(
+                            path = %takeover.display(),
+                            error = %e,
+                            "Could not delete {}, left by a writer that stopped in the middle of taking over a dead config lock ({e}). Until it is deleted the dead lock stands, and writers go ahead without the lock after waiting {} s",
+                            takeover.display(),
+                            WAIT.as_secs()
+                        ),
+                    }
+                }
+                return false;
+            }
+            // The lock's own folder, where creating the lock just found a file:
+            // not expected, and the wait running out says what follows.
+            Err(e) => {
+                tracing::debug!(
+                    path = %takeover.display(),
+                    error = %e,
+                    "Could not create {} to take over a dead config lock ({e}); trying again",
+                    takeover.display()
+                );
+                return false;
+            }
+        }
+        // The second look, now that no other waiter can be between its own look
+        // and its delete.
+        let cleared = match std::fs::metadata(at).and_then(|m| m.modified()) {
+            Ok(changed) if is_stale(changed) => {
+                let owner: String = std::fs::read(at)
+                    .map(|b| {
+                        String::from_utf8_lossy(&b)
+                            .trim()
+                            .chars()
+                            .take(80)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match std::fs::remove_file(at) {
+                    Ok(()) => {
+                        warn!(
+                            lock = %at.display(),
+                            owner = %owner,
+                            "The config lock file {} was over {} s old: its holder ({owner}) stopped without releasing it. It is taken over",
+                            at.display(),
+                            STALE.as_secs()
+                        );
+                        true
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => true,
+                    // Windows refuses while someone has it open; the next try
+                    // sees.
+                    Err(e) => {
+                        tracing::debug!(
+                            lock = %at.display(),
+                            error = %e,
+                            "Could not delete the dead config lock file {} ({e}); trying again",
+                            at.display()
+                        );
+                        false
+                    }
+                }
+            }
+            // Another waiter took it over and holds it now.
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if let Err(e) = std::fs::remove_file(&takeover) {
+            if e.kind() != ErrorKind::NotFound {
+                warn!(
+                    path = %takeover.display(),
+                    error = %e,
+                    "Could not delete {} after taking over a dead config lock ({e}). Other writers delete it once it is {} s old; until then a dead lock is not taken over",
+                    takeover.display(),
+                    STALE.as_secs()
+                );
+            }
+        }
+        cleared
+    }
+
+    /// Take the lock a plugin takes when it rewrites its own config file.
+    ///
+    /// [`plugin_config_lock`](super::plugin_config_lock) keeps homeCore's own
+    /// edits apart, but it is in this process only. A plugin that saves to its
+    /// own file (hc-thermostat keeps each setpoint there) read it and wrote it
+    /// whole in another process: at the same moment as a save here, whichever
+    /// wrote last put back the other's old values. Both sides now hold a lock
+    /// file beside the config from the read to the write. Take it after
+    /// [`plugin_config_lock`](super::plugin_config_lock), never before, and never
+    /// hold it across a wait.
+    ///
+    /// The lock is a file created exclusively, so that a plugin in any language
+    /// can take it with its standard library (it was an advisory `flock` first,
+    /// which Node.js does not have). The rules are in
+    /// `docs/plugin-development.md` §6 and are the same in every SDK: one line
+    /// in the file (`pid=<pid> at_ms=<unix ms> id=<16 hex digits>`), deleted to
+    /// release, tried every 5 to 15 ms for 2 s, and a file not changed for 10 s is a
+    /// dead holder's, deleted by one waiter at a time (the one that could
+    /// create `.<name>.lock.takeover`) after a second look.
+    ///
+    /// Never fails: when the lock file can't be made, or the plugin holds it for
+    /// more than two seconds, that is logged and the edit goes ahead without it,
+    /// as it did before there was a lock.
+    pub fn lock_plugin_config_file(config: &Path) -> PluginConfigFileLock {
+        let at = plugin_config_lock_path(config);
+        let line = owner_line();
+        let started = Instant::now();
+        loop {
+            match create(&at, &line) {
+                Ok(()) => {
+                    return PluginConfigFileLock {
+                        held: Some((at, line)),
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                // Windows says this of a file that is being deleted.
+                Err(e) if cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => {}
+                Err(e) => {
+                    warn!(
+                        path = %config.display(),
+                        lock = %at.display(),
+                        error = %e,
+                        "Could not create the lock file {} for the plugin config {} ({e}). The config is saved without it; if the plugin saves to the same file at this moment, one of the two changes can be lost. Check that the folder exists and can be written",
+                        at.display(),
+                        config.display()
+                    );
+                    return PluginConfigFileLock { held: None };
+                }
+            }
+            if started.elapsed() >= WAIT {
+                warn!(
                     path = %config.display(),
                     lock = %at.display(),
                     waited_ms = started.elapsed().as_millis() as u64,
-                    "The plugin config {} has been locked by its plugin for over {} s, far longer than an edit takes. It is saved without the lock; if the plugin is still writing it, one of the two changes can be lost",
+                    "The plugin config {} has been locked by its plugin for over {} s, far longer than an edit takes. It is saved without the lock; if the plugin is still writing it, one of the two changes can be lost. A lock left by a plugin that died is taken over once it is {} s old",
                     config.display(),
-                    CONFIG_FILE_LOCK_WAIT.as_secs()
+                    WAIT.as_secs(),
+                    STALE.as_secs()
                 );
-                return PluginConfigFileLock { file: None };
+                return PluginConfigFileLock { held: None };
             }
-            Err(std::fs::TryLockError::Error(e)) => {
-                tracing::warn!(
-                    path = %config.display(),
-                    lock = %at.display(),
-                    error = %e,
-                    "Could not lock {} for the plugin config {} ({e}); this file system may not support file locks. The config is saved without it; if the plugin saves to the same file at this moment, one of the two changes can be lost",
-                    at.display(),
-                    config.display()
-                );
-                return PluginConfigFileLock { file: None };
+            if !clear_if_stale(&at) {
+                pause();
             }
         }
     }
 }
+pub use file_lock::{lock_plugin_config_file, plugin_config_lock_path, PluginConfigFileLock};
 
 /// Read a plugin's config at `path`, lay `patch` over it by section, and
 /// write it back, as one step no other edit of a plugin's config can land
@@ -622,10 +921,42 @@ mod plugin_config_lock_tests {
         );
     }
 
+    /// Take the lock as a plugin's SDK does: by the steps every
+    /// implementation shares, with none of this module's code.
+    fn take_by_hand(config: &Path, line: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(plugin_config_lock_path(config))
+            .unwrap()
+            .write_all(line.as_bytes())
+            .unwrap();
+    }
+
+    /// Make the lock file look last changed `secs` ago.
+    fn age_lock(config: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(plugin_config_lock_path(config))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// A plugin rewriting its own config (a thermostat's setpoint) while a
     /// save here was under way: each read the file and wrote it whole, and
     /// the lock here was in this process only, so one change was lost. Here
-    /// the "plugin" holds the file lock as the SDK does across its read and
+    /// the "plugin" holds the lock file as an SDK does across its read and
     /// write; the save waits for it and is laid over what the plugin wrote.
     #[test]
     fn a_save_waits_for_the_plugin_rewriting_its_own_config() {
@@ -637,14 +968,7 @@ mod plugin_config_lock_tests {
         )
         .unwrap();
 
-        let plugin = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(plugin_config_lock_path(&path))
-            .unwrap();
-        plugin.lock().unwrap();
+        take_by_hand(&path, "pid=1 at_ms=1 id=00000000000000aa\n");
         let plugin_read = std::fs::read_to_string(&path).unwrap();
 
         let save = {
@@ -657,13 +981,251 @@ mod plugin_config_lock_tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!save.is_finished(), "the save did not wait for the plugin");
         std::fs::write(&path, plugin_read.replace("setpoint = 18", "setpoint = 21")).unwrap();
-        plugin.unlock().unwrap();
+        std::fs::remove_file(plugin_config_lock_path(&path)).unwrap();
         save.join().unwrap();
 
         let doc: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["logging"]["level"].as_str(), Some("debug"));
         assert_eq!(doc["heat"]["setpoint"].as_integer(), Some(21));
+        assert_eq!(names(dir.path()), vec!["plugin.toml".to_string()]);
     }
+
+    /// The lock was an advisory `flock`, which a Node.js plugin has no way
+    /// to take. It is a file made exclusively now, holding one line; this
+    /// pins that line, which the SDKs pin in tests of their own, and that
+    /// letting go deletes the file.
+    #[test]
+    fn the_lock_is_a_file_with_the_holders_line_deleted_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        let held = lock_plugin_config_file(&path);
+        assert!(held.held());
+        let line = std::fs::read_to_string(plugin_config_lock_path(&path)).unwrap();
+        let rest = line
+            .strip_prefix(&format!("pid={} at_ms=", std::process::id()))
+            .unwrap_or_else(|| panic!("the line: {line:?}"));
+        let (at_ms, id) = rest.split_once(" id=").expect("an id");
+        assert!(at_ms.parse::<u64>().unwrap() > 1_700_000_000_000);
+        let id = id.strip_suffix('\n').expect("one line");
+        assert_eq!(id.len(), 16);
+        assert!(id
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(plugin_config_lock_path(&path))
+                .unwrap()
+                .permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
+        drop(held);
+        assert_eq!(names(dir.path()), Vec::<String>::new());
+    }
+
+    /// A plugin that holds its lock too long does not hang a save: after the
+    /// wait the save goes ahead without the lock (and says so in the log),
+    /// and the plugin's lock is left as it was.
+    #[test]
+    fn a_save_gives_up_on_a_lock_held_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        std::fs::write(&path, "[logging]\nlevel = \"info\"\n").unwrap();
+        take_by_hand(&path, "pid=1 at_ms=1 id=00000000000000bb\n");
+        let started = std::time::Instant::now();
+        let patch = serde_json::json!({ "logging": { "level": "debug" } });
+        patch_plugin_config_file(&path, &patch).unwrap();
+        assert!(started.elapsed() >= file_lock::WAIT);
+        assert!(started.elapsed() < file_lock::WAIT + std::time::Duration::from_secs(2));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("debug"));
+        assert_eq!(
+            std::fs::read_to_string(plugin_config_lock_path(&path)).unwrap(),
+            "pid=1 at_ms=1 id=00000000000000bb\n"
+        );
+    }
+
+    /// A plugin that died holding the lock left its lock file for good. One
+    /// not changed for ten seconds is taken over at once, by one waiter at a
+    /// time, so every save made then lands; nothing is left beside the
+    /// config afterwards.
+    #[test]
+    fn a_lock_left_by_a_dead_plugin_is_taken_over_by_one_save_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        std::fs::write(&path, "").unwrap();
+        take_by_hand(&path, "pid=999999 at_ms=1 id=00000000000000cc\n");
+        age_lock(&path, 11);
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for n in 0..6 {
+                let path = &path;
+                s.spawn(move || {
+                    // The file lock alone: `patch_plugin_config_file` would
+                    // keep these apart with the lock inside this process.
+                    let held = lock_plugin_config_file(path);
+                    assert!(held.held());
+                    let text = std::fs::read_to_string(path).unwrap();
+                    write_atomic(path, format!("{text}k{n} = true\n").as_bytes()).unwrap();
+                });
+            }
+        });
+        assert!(started.elapsed() < file_lock::WAIT);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for n in 0..6 {
+            assert!(
+                text.contains(&format!("k{n} = true\n")),
+                "edit {n} was lost"
+            );
+        }
+        assert_eq!(names(dir.path()), vec!["plugin.toml".to_string()]);
+    }
+
+    /// Of several waiters that all saw a dead lock, the second used to
+    /// take away the lock the first had just made in its place. Only the
+    /// waiter that could create the takeover file may delete a dead lock:
+    /// while another's is there the dead lock stands, and one left by a
+    /// waiter that died itself is cleared away with it.
+    #[test]
+    fn a_dead_lock_is_taken_over_by_whoever_has_the_takeover_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let takeover = dir.path().join(".config.toml.lock.takeover");
+        take_by_hand(&path, "pid=999999 at_ms=1 id=00000000000000ff\n");
+        age_lock(&path, 11);
+        std::fs::write(&takeover, "pid=999998 at_ms=1 id=00000000000000fe\n").unwrap();
+        assert!(!lock_plugin_config_file(&path).held());
+        assert_eq!(
+            std::fs::read_to_string(plugin_config_lock_path(&path)).unwrap(),
+            "pid=999999 at_ms=1 id=00000000000000ff\n"
+        );
+
+        age_lock(&path, 11);
+        std::fs::File::options()
+            .write(true)
+            .open(&takeover)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(11))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let held = lock_plugin_config_file(&path);
+        assert!(held.held());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!takeover.exists());
+        drop(held);
+        assert!(!plugin_config_lock_path(&path).exists());
+    }
+
+    /// A save that held on past ten seconds and had its lock taken over
+    /// must not delete the lock of the plugin that has it now; one that
+    /// says it is still at work keeps its lock.
+    #[test]
+    fn a_lock_taken_over_is_left_alone_and_a_refreshed_one_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        let slow = lock_plugin_config_file(&path);
+        age_lock(&path, 11);
+        assert!(slow.refresh());
+        let line = std::fs::read_to_string(plugin_config_lock_path(&path)).unwrap();
+        age_lock(&path, 11);
+        let next = lock_plugin_config_file(&path);
+        assert!(next.held());
+        let theirs = std::fs::read_to_string(plugin_config_lock_path(&path)).unwrap();
+        assert_ne!(theirs, line);
+        assert!(!slow.refresh());
+        drop(slow);
+        assert_eq!(
+            std::fs::read_to_string(plugin_config_lock_path(&path)).unwrap(),
+            theirs
+        );
+        drop(next);
+        assert!(!plugin_config_lock_path(&path).exists());
+    }
+
+    /// The lock has to hold against a plugin in another process and another
+    /// language: a Python process takes it by the shared steps with nothing
+    /// but its standard library. homeCore waits while it holds, and then
+    /// both count up in one file, each under the lock; no count is lost.
+    #[test]
+    fn a_plugin_in_another_language_shares_the_lock() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("count.toml");
+        std::fs::write(&path, "0").unwrap();
+        let spawned = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(PEER)
+            .arg(&path)
+            .arg("40")
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let mut peer = match spawned {
+            Ok(peer) => peer,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("SKIPPED: no python3 on this machine to take the lock from");
+                return;
+            }
+            Err(e) => panic!("python3: {e}"),
+        };
+        let mut said = String::new();
+        std::io::BufReader::new(peer.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said.trim(), "held");
+        let started = std::time::Instant::now();
+        let first = lock_plugin_config_file(&path);
+        assert!(first.held());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "did not wait for the other process: {:?}",
+            started.elapsed()
+        );
+        drop(first);
+        for _ in 0..40 {
+            let held = lock_plugin_config_file(&path);
+            assert!(held.held());
+            let n: u32 = std::fs::read_to_string(&path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            write_atomic(&path, (n + 1).to_string().as_bytes()).unwrap();
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(peer.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "80");
+    }
+
+    /// The plugin of the test above: the lock taken by the shared steps
+    /// alone, waiting while the file exists.
+    const PEER: &str = r#"
+import os, sys, time
+cfg, n = sys.argv[1], int(sys.argv[2])
+d, b = os.path.split(cfg)
+lock = os.path.join(d, "." + b + ".lock")
+def take():
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            time.sleep(0.01)
+    os.write(fd, b"pid=%d at_ms=%d id=%016x\n" % (os.getpid(), int(time.time() * 1000), 7))
+    os.close(fd)
+take()
+print("held", flush=True)
+time.sleep(0.4)
+os.unlink(lock)
+for _ in range(n):
+    take()
+    with open(cfg) as f:
+        v = int(f.read().strip() or 0)
+    with open(cfg + ".peer", "w") as f:
+        f.write(str(v + 1))
+    os.replace(cfg + ".peer", cfg)
+    os.unlink(lock)
+    time.sleep(0.003)
+"#;
 
     /// An uninstall waits for the install or update that is running.
     #[tokio::test]

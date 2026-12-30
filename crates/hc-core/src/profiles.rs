@@ -15,6 +15,7 @@
 //! - which profile each device came through;
 //! - what Zigbee2MQTT says each of its devices is, as a suggested type.
 
+use crate::config_problems::profile_instance_clash;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use hc_topic_map::loader::{load_profile_str, load_transforms_from_dir, read_profiles_from_dir};
@@ -766,6 +767,14 @@ impl ProfileSet {
     /// is copied in, with the transforms it uses and the device type catalog
     /// when the folder lacks them. Applies at once.
     pub fn turn_on(&self, file: &str) -> Result<()> {
+        self.turn_on_beside(file, &[])
+    }
+
+    /// [`Self::turn_on`], beside these plugins (their ids): refused, and the
+    /// folder left as it was, when the profile's instance is one of theirs
+    /// ([`crate::config_problems::ProfileInstanceClash`]). Turning the `esphome` profile on beside
+    /// the ESPHome plugin went through, and was only an alert afterwards.
+    pub fn turn_on_beside(&self, file: &str, plugins: &[String]) -> Result<()> {
         let dir = self.require_dir()?;
         check_file_name(file)?;
         let _w = self.writing.lock().unwrap();
@@ -779,10 +788,13 @@ impl ProfileSet {
             // Two profiles of one name would leave which one a device change
             // goes to up to the order of the folder.
             let text = std::fs::read_to_string(&off)?;
-            if let Some(name) = load_profile_str(&text).ok().map(|p| p.name) {
-                if let Some(other) = self.file_of(&name) {
+            if let Ok(p) = load_profile_str(&text) {
+                let name = p.name.as_str();
+                if let Some(other) = self.file_of(name) {
                     bail!("{other} is already on with the name {name}; turn it off first");
                 }
+                not_a_plugin_s(p.instance(), plugins)
+                    .with_context(|| format!("{file} is left off"))?;
             }
             std::fs::rename(&off, &path)?;
         } else {
@@ -791,10 +803,13 @@ impl ProfileSet {
                 .find(|(f, _)| *f == file)
                 .map(|(_, s)| *s)
                 .ok_or_else(|| anyhow!("homeCore ships no {file}"))?;
-            let name = load_profile_str(src)?.name;
-            if self.file_of(&name).is_some() {
+            let shipped = load_profile_str(src)?;
+            let name = shipped.name.as_str();
+            if self.file_of(name).is_some() {
                 bail!("a profile named {name} is already on");
             }
+            not_a_plugin_s(shipped.instance(), plugins)
+                .with_context(|| format!("{file} is left off"))?;
             write_atomic(&path, src.as_bytes())?;
             for (t, body) in shipped::TRANSFORMS {
                 let tp = dir.join(t);
@@ -848,6 +863,16 @@ impl ProfileSet {
     /// Save a profile file, new or changed, and apply it. Refused, and the file
     /// left as it was, when it doesn't load or its name is another profile's.
     pub fn save(&self, file: &str, text: &str) -> Result<()> {
+        self.save_beside(file, text, &[])
+    }
+
+    /// [`Self::save`], beside these plugins (their ids): refused too when the
+    /// profile would be on in an instance that is one of theirs
+    /// ([`crate::config_problems::ProfileInstanceClash`]). A new profile, or one given a plugin's
+    /// instance (or a plugin's name and no instance), was saved and went to
+    /// work in the plugin's branch; an alert said so afterwards. One that is
+    /// off is saved as it is: turning it on is what is refused.
+    pub fn save_beside(&self, file: &str, text: &str, plugins: &[String]) -> Result<()> {
         let dir = self.require_dir()?;
         check_file_name(file)?;
         let _w = self.writing.lock().unwrap();
@@ -855,15 +880,16 @@ impl ProfileSet {
         if let Some(other) = self.file_of(&profile.name).filter(|f| f != file) {
             bail!("{other} already has a profile named {}", profile.name);
         }
-        std::fs::create_dir_all(dir)?;
         let path = dir.join(file);
         let off = dir.join(format!("{file}.off"));
         // Saving a profile that is off saves it off.
-        let target = if !path.exists() && off.exists() {
-            off
-        } else {
-            path
-        };
+        let stays_off = !path.exists() && off.exists();
+        if !stays_off {
+            not_a_plugin_s(profile.instance(), plugins)
+                .with_context(|| format!("{file} is not saved"))?;
+        }
+        std::fs::create_dir_all(dir)?;
+        let target = if stays_off { off } else { path };
         let before = std::fs::read_to_string(&target).unwrap_or_default();
         write_atomic(&target, text.as_bytes())?;
         self.clear_types_gone(&before, text);
@@ -886,6 +912,15 @@ impl ProfileSet {
     /// Replace a copy of a shipped profile with the one this homeCore ships,
     /// keeping the devices it names (their types and names). Applies at once.
     pub fn take_shipped(&self, file: &str) -> Result<()> {
+        self.take_shipped_beside(file, &[])
+    }
+
+    /// [`Self::take_shipped`], beside these plugins (their ids): refused when
+    /// homeCore's profile would move a copy that is on into an instance that
+    /// is one of theirs ([`crate::config_problems::ProfileInstanceClash`]). A copy already in that
+    /// instance is replaced all the same: nothing gets worse, and its alert
+    /// stays.
+    pub fn take_shipped_beside(&self, file: &str, plugins: &[String]) -> Result<()> {
         let dir = self.require_dir()?;
         check_file_name(file)?;
         let _w = self.writing.lock().unwrap();
@@ -908,14 +943,17 @@ impl ProfileSet {
         } else {
             with_device_entries(src, &kept)?
         };
-        load_profile_str(&next)?;
+        let taken = load_profile_str(&next)?;
         let path = dir.join(file);
         let off = dir.join(format!("{file}.off"));
-        let target = if !path.exists() && off.exists() {
-            off
-        } else {
-            path
-        };
+        let stays_off = !path.exists() && off.exists();
+        let same_instance =
+            load_profile_str(&current).is_ok_and(|was| was.instance() == taken.instance());
+        if !stays_off && !same_instance {
+            not_a_plugin_s(taken.instance(), plugins)
+                .with_context(|| format!("{file} is left as it was"))?;
+        }
+        let target = if stays_off { off } else { path };
         write_atomic(&target, next.as_bytes())?;
         self.clear_types_gone(&current, &next);
         info!(
@@ -1031,6 +1069,16 @@ pub enum TryResult {
 
 /// A profile file's name: `<word>.toml`, nothing that leaves the folder, and
 /// not the catalog.
+/// Refuses a profile in `instance` when that is one of `plugins`' (their
+/// ids): see [`crate::config_problems::ProfileInstanceClash`]. The error is that clash, for whoever
+/// answers to tell it from a file that doesn't load.
+fn not_a_plugin_s(instance: &str, plugins: &[String]) -> Result<()> {
+    match profile_instance_clash(instance, plugins.iter().map(String::as_str)) {
+        Some(clash) => Err(clash.into()),
+        None => Ok(()),
+    }
+}
+
 fn check_file_name(file: &str) -> Result<()> {
     let ok = file.ends_with(".toml")
         && file.len() > 5
@@ -1613,5 +1661,112 @@ attribute = "on"
         );
         assert_eq!(set.suggestion("z2m.mystery"), None);
         assert_eq!(set.suggestion("z2m.Coordinator"), None);
+    }
+    /// A profile in a plugin's instance went through from the app (saved
+    /// new, saved with a plugin's instance or name, turned on from off or
+    /// from the ones homeCore ships) and went to work in the plugin's
+    /// branch: every command to the plugin's devices sent twice, its devices
+    /// among the plugin's. Only an alert said so, afterwards. Each is refused
+    /// now, naming the plugin, with the folder as it was.
+    #[test]
+    fn a_profile_in_a_plugin_s_instance_is_refused_when_saved_or_turned_on() {
+        use crate::config_problems::ProfileInstanceClash;
+        let (d, set) = folder();
+        let plugins = vec!["plugin.hue".to_string(), "plugin.esphome".to_string()];
+        let refused = |r: Result<()>| {
+            let e = r.unwrap_err();
+            let clash = e
+                .downcast_ref::<ProfileInstanceClash>()
+                .unwrap_or_else(|| panic!("not a clash: {e:#}"));
+            assert_eq!(clash.plugin, "plugin.esphome");
+            let said = format!("{e:#}");
+            assert!(said.contains("plugin.esphome"), "{said}");
+            assert!(said.contains("another `instance`"), "{said}");
+            said
+        };
+
+        // A new profile named as the plugin's instance (its instance is its
+        // name), and one that says the instance outright.
+        let by_name = PLUG.replace("\"plugs\"", "\"esphome\"");
+        let said = refused(set.save_beside("esp.toml", &by_name, &plugins));
+        assert!(said.starts_with("esp.toml is not saved: "), "{said}");
+        assert!(!d.path().join("esp.toml").exists());
+        let by_instance = PLUG.replace(
+            "name   = \"plugs\"",
+            "name   = \"boards\"\ninstance = \"esphome\"",
+        );
+        refused(set.save_beside("boards.toml", &by_instance, &plugins));
+        assert!(!d.path().join("boards.toml").exists());
+        assert!(set.file_of("boards").is_none());
+
+        // One that is on, moved into the plugin's instance: left as it was.
+        let moved = PLUG.replace(
+            "name   = \"plugs\"",
+            "name   = \"plugs\"\ninstance = \"esphome\"",
+        );
+        refused(set.save_beside("plugs.toml", &moved, &plugins));
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("plugs.toml")).unwrap(),
+            PLUG
+        );
+
+        // In an instance of its own, beside the same plugins: saved.
+        let own = by_instance.replace("\"esphome\"", "\"esp-boards\"");
+        set.save_beside("boards.toml", &own, &plugins).unwrap();
+        assert!(set.file_of("boards").is_some());
+
+        // One that is off is saved as written, and refused when turned on.
+        set.turn_off("boards.toml").unwrap();
+        set.save_beside("boards.toml", &by_instance, &plugins)
+            .unwrap();
+        let said = refused(set.turn_on_beside("boards.toml", &plugins));
+        assert!(said.starts_with("boards.toml is left off: "), "{said}");
+        assert!(d.path().join("boards.toml.off").exists());
+        assert!(!d.path().join("boards.toml").exists());
+        assert!(set.file_of("boards").is_none());
+
+        // A shipped one whose instance a plugin has: nothing is copied in.
+        let tasmota = vec!["plugin.tasmota".to_string()];
+        let e = set.turn_on_beside("tasmota.toml", &tasmota).unwrap_err();
+        assert!(e.downcast_ref::<ProfileInstanceClash>().is_some(), "{e:#}");
+        assert!(!d.path().join("tasmota.toml").exists());
+        assert!(!d.path().join("device-types.toml").exists());
+        // Beside other plugins it turns on.
+        set.turn_on_beside("tasmota.toml", &plugins).unwrap();
+        assert!(set.file_of("tasmota").is_some());
+    }
+
+    /// Taking homeCore's profile over a copy that had been given an instance
+    /// of its own put it back in the shipped instance, a plugin's or not.
+    /// Refused when a plugin has it; a copy already there is replaced as
+    /// before (nothing gets worse, and its alert stays).
+    #[test]
+    fn taking_the_shipped_profile_does_not_move_a_copy_into_a_plugin_s_instance() {
+        use crate::config_problems::ProfileInstanceClash;
+        let (d, set) = folder();
+        set.turn_on("tasmota.toml").unwrap();
+        let path = d.path().join("tasmota.toml");
+        let shipped = std::fs::read_to_string(&path).unwrap();
+        let plugins = vec!["plugin.tasmota".to_string()];
+
+        // Already in the plugin's instance (the plugin came later).
+        set.take_shipped_beside("tasmota.toml", &plugins).unwrap();
+
+        // Given an instance of its own: homeCore's would move it back.
+        let own = shipped
+            .replacen("[ecosystem]", "[ecosystem]\ninstance = \"mqtt-tasmota\"", 1)
+            .replace(
+                "homecore/devices/tasmota/",
+                "homecore/devices/mqtt-tasmota/",
+            );
+        set.save_beside("tasmota.toml", &own, &plugins).unwrap();
+        let e = set
+            .take_shipped_beside("tasmota.toml", &plugins)
+            .unwrap_err();
+        assert!(e.downcast_ref::<ProfileInstanceClash>().is_some(), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        // Without the plugin it is taken.
+        set.take_shipped_beside("tasmota.toml", &[]).unwrap();
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), own);
     }
 }

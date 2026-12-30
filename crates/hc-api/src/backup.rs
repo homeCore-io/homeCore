@@ -49,8 +49,9 @@
 //!   file it replaces kept beside it until the last is in, so a restore that
 //!   fails is undone and leaves the house as it was; the archive is then set
 //!   aside as `restore-failed.zip`. The moves are listed in
-//!   `restore-journal.json` while they are made: a start that finds the list
-//!   (homeCore stopped in the middle) puts every file back first.
+//!   `restore-journal.json`, beside `homecore.toml`, while they are made: a
+//!   start that finds the list (homeCore stopped in the middle) puts every
+//!   file back first.
 //!
 //! ```sh
 //! curl -X POST --data-binary @backup.zip \
@@ -456,9 +457,22 @@ pub const APPLIED: &str = "restore-applied.zip";
 /// What a staged restore becomes when it could not be applied — kept, one
 /// deep, under a name that says so. It is not tried again by itself.
 pub const FAILED: &str = "restore-failed.zip";
-/// The list of files a restore is moving, kept beside the staged archive
-/// from before the first move until after the last ([`recover`]).
+/// The list of files a restore is moving, kept beside `homecore.toml`
+/// ([`journal_place`]) from before the first move until after the last
+/// ([`recover`]).
 pub const JOURNAL: &str = "restore-journal.json";
+
+/// Where a restore keeps its journal: beside `homecore.toml`, the one place a
+/// start knows before it has read any config.
+///
+/// It was kept beside the staged archive, which is beside the state database,
+/// which is wherever the config says. A restore whose `homecore.toml` names
+/// another folder for the state database, stopped just after that config went
+/// in, left its journal where the next start (reading the new config) never
+/// looked: the files it had set aside and the journal stayed for good.
+fn journal_place(paths: &BackupPaths) -> PathBuf {
+    paths.config_path.with_file_name(JOURNAL)
+}
 
 /// A single plugin's config file location, threaded into `BackupPaths`.
 #[derive(Clone)]
@@ -1534,29 +1548,46 @@ pub fn apply_pending_at(
     pending: &Path,
 ) -> Option<anyhow::Result<serde_json::Value>> {
     let pending = pending.to_path_buf();
-    let journal = pending.with_file_name(JOURNAL);
+    let journal = journal_place(paths);
     // A restore that an earlier start left unfinished comes first: its files
     // are put back (or its leftovers removed) before anything else is read.
-    match recover(&journal) {
-        Recovered::Nothing => {}
-        Recovered::Finished(done) => {
-            // The archive is still staged only when homeCore stopped between
-            // putting the last file in place and setting the archive aside.
-            match pending.try_exists() {
-                Ok(false) => {}
-                _ => {
-                    set_staged_aside(&pending, true);
-                    return Some(Ok(done));
+    // Its journal is beside homecore.toml; one beside the staged archive was
+    // written by a homeCore from before the journal moved, and is honored too.
+    let mut places = vec![journal.clone()];
+    let old_place = pending.with_file_name(JOURNAL);
+    if old_place != journal {
+        places.push(old_place);
+    }
+    for place in &places {
+        let mut staged_at = None;
+        let found = recover(place, &mut staged_at);
+        // The archive that restore came from: where its journal says. The
+        // config now in use may be the restored one, or the one just put
+        // back, and either may name another folder than the one it was
+        // staged in. A journal from before it said so was beside the archive.
+        let archive = staged_at.unwrap_or_else(|| pending.clone());
+        match found {
+            Recovered::Nothing => {}
+            Recovered::Finished(done) => {
+                // The archive is still staged only when homeCore stopped
+                // between putting the last file in place and setting the
+                // archive aside.
+                match archive.try_exists() {
+                    Ok(false) => {}
+                    _ => {
+                        set_staged_aside(&archive, true);
+                        return Some(Ok(done));
+                    }
                 }
             }
-        }
-        Recovered::Undone(why) => {
-            // Not tried again by itself: whatever stopped homeCore in the
-            // middle of it may do so at every start.
-            if !matches!(pending.try_exists(), Ok(false)) {
-                set_staged_aside(&pending, false);
+            Recovered::Undone(why) => {
+                // Not tried again by itself: whatever stopped homeCore in the
+                // middle of it may do so at every start.
+                if !matches!(archive.try_exists(), Ok(false)) {
+                    set_staged_aside(&archive, false);
+                }
+                return Some(Err(why));
             }
-            return Some(Err(why));
         }
     }
     let file = match std::fs::File::open(&pending) {
@@ -1568,7 +1599,7 @@ pub fn apply_pending_at(
     let mut reader = std::io::BufReader::new(file);
     let result = plan_restore_from(paths, &mut reader).and_then(|_| {
         reader.seek(std::io::SeekFrom::Start(0))?;
-        extract_restore_from(paths, &mut reader, &journal)
+        extract_restore_from(paths, &mut reader, &journal, Some(&pending))
     });
     drop(reader);
     // Applied or not, it mustn't be tried again on every start.
@@ -1606,8 +1637,7 @@ fn set_staged_aside(pending: &Path, applied: bool) {
 
 #[cfg(test)]
 fn extract_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
-    let journal = paths.pending().with_file_name(JOURNAL);
-    extract_restore_from(paths, Cursor::new(zip_bytes), &journal)
+    extract_restore_from(paths, Cursor::new(zip_bytes), &journal_place(paths), None)
 }
 
 /// One archive entry written out beside its place, waiting to be moved in.
@@ -1683,11 +1713,16 @@ struct MoveStep {
     had_live: bool,
 }
 
-/// What a restore is about to move, written beside the staged archive before
+/// What a restore is about to move, written beside `homecore.toml` before
 /// the first file is moved and removed after the last: a start that finds it
 /// knows an earlier one stopped in between, and what to put back.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RestoreJournal {
+    /// The staged archive this restore reads, so the start that finishes or
+    /// undoes it can set that archive aside whatever folder the config then
+    /// in use names. Absent in a journal from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<PathBuf>,
     /// Set once every file is in place: from then on what is left to do is
     /// remove the files set aside, never put them back.
     committed: bool,
@@ -1715,6 +1750,10 @@ fn remove_if_there(path: &Path) -> std::io::Result<()> {
 fn write_journal(path: &Path, journal: &RestoreJournal) -> anyhow::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let written = (|| -> anyhow::Result<()> {
+        // The config folder may not be there yet on a house with no config.
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
         let mut out = std::fs::File::create(&tmp)?;
         out.write_all(&serde_json::to_vec_pretty(journal)?)?;
         out.sync_all()?;
@@ -1895,7 +1934,11 @@ enum Recovered {
 /// the house part old and part restored with nothing to say so: the next
 /// start opened whatever it found. Now the journal written before the first
 /// move says which files were being replaced, and this puts every one back.
-fn recover(journal_path: &Path) -> Recovered {
+///
+/// Every path it works on is the one the journal recorded, never one worked
+/// out from the config in use: that config may be the one being undone.
+/// `staged_at` is set to the staged archive the journal names, if it names one.
+fn recover(journal_path: &Path, staged_at: &mut Option<PathBuf>) -> Recovered {
     let text = match std::fs::read_to_string(journal_path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Recovered::Nothing,
@@ -1930,6 +1973,7 @@ fn recover(journal_path: &Path) -> Recovered {
             ));
         }
     };
+    staged_at.clone_from(&journal.staged);
     if journal.committed {
         clean_up(journal_path, &journal);
         info!(
@@ -1978,12 +2022,14 @@ fn recover(journal_path: &Path) -> Recovered {
 /// move that failed midway was only reported, the files already moved in
 /// staying: now every one of them is put back, and what cannot be is named.
 ///
-/// `journal` is where the list of moves is kept while they are made, for a
-/// start after a stop in the middle ([`recover`]).
+/// `journal_path` is where the list of moves is kept while they are made, for
+/// a start after a stop in the middle ([`recover`]); `staged_at` is the staged
+/// archive being read, written in that list so that start can set it aside.
 fn extract_restore_from<R: Read + Seek>(
     paths: &BackupPaths,
     reader: R,
     journal_path: &Path,
+    staged_at: Option<&Path>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| anyhow::anyhow!("invalid ZIP archive: {e}"))?;
@@ -2074,8 +2120,10 @@ fn extract_restore_from<R: Read + Seek>(
             });
         }
         // homecore.toml goes last. It says where the databases are, and so
-        // where a start looks for this journal: with it still the old one, a
-        // start after a stop in the middle finds the journal where it is.
+        // where a start looks for the staged archive: with it still the old
+        // one, a start after a stop in the middle finds the archive where it
+        // was staged. (The journal no longer depends on it: it is beside
+        // homecore.toml and names the archive itself.)
         steps.sort_by_key(|s| s.name == "config/homecore.toml");
         for step in &steps {
             // Left by a restore long ago; in the way of this one's own.
@@ -2090,6 +2138,7 @@ fn extract_restore_from<R: Read + Seek>(
     })();
     let mut journal = match listed {
         Ok(steps) => RestoreJournal {
+            staged: staged_at.map(Path::to_path_buf),
             committed: false,
             steps,
             restored: staged.iter().map(|s| s.name.clone()).collect(),
@@ -2382,7 +2431,7 @@ mod tests {
         assert!(stopped.is_err(), "the restore was cut short");
         // Part restored, with the record of it and the archive still staged.
         assert_eq!(state_mark(&paths.state_db_path), "redb-bytes");
-        assert!(dst.path().join(JOURNAL).exists());
+        assert!(journal_place(&paths).exists());
         assert!(paths.pending().exists());
 
         let err = apply_pending(&paths).expect("found").unwrap_err();
@@ -2428,7 +2477,7 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("history.db"), "only what failed: {err}");
-        assert!(dst.path().join(JOURNAL).exists(), "kept for the next start");
+        assert!(journal_place(&paths).exists(), "kept for the next start");
         // The rest is back.
         assert_eq!(fs::read(&paths.history_db_path).unwrap(), b"live-history");
         assert_eq!(
@@ -2451,6 +2500,10 @@ mod tests {
     /// A stop after the last file went in, before the files set aside were
     /// removed, is a restore that worked: the next start removes them and
     /// says it was applied, and puts nothing back.
+    ///
+    /// The journal here is where a homeCore from before it moved beside
+    /// homecore.toml wrote it, beside the staged archive, and does not name
+    /// the archive: a restore that version left unfinished is still finished.
     #[test]
     fn a_restore_stopped_after_its_last_move_is_finished_not_undone() {
         let dst = tempdir().unwrap();
@@ -2459,6 +2512,7 @@ mod tests {
         let aside = dst.path().join(".history.db.restore-1.old");
         fs::write(&aside, b"the history from before").unwrap();
         let journal = RestoreJournal {
+            staged: None,
             committed: true,
             steps: vec![MoveStep {
                 name: "history.db".into(),
@@ -2479,6 +2533,108 @@ mod tests {
         assert!(!dst.path().join(JOURNAL).exists());
         assert!(dst.path().join(APPLIED).exists());
         assert!(apply_pending(&paths).is_none(), "applied only once");
+    }
+
+    /// A house whose restore is stopped once its own `homecore.toml` is in
+    /// place: that config keeps the databases in `elsewhere/`. Returns the
+    /// archive, the paths by the config in use before, the paths by the
+    /// restored one, and the house's files as they were.
+    fn a_restore_stopped_with_its_config_just_in(
+        dst: &Path,
+    ) -> (Vec<u8>, BackupPaths, BackupPaths, Files) {
+        let (bytes, host, before) = a_house_to_restore_over(dst);
+        fs::write(host.pending(), &bytes).unwrap();
+        let mut by_backup = host.clone();
+        by_backup.state_db_path = dst.join("elsewhere/state.redb");
+        by_backup.history_db_path = dst.join("elsewhere/history.db");
+        by_backup.rules_dir = dst.join("elsewhere/rules");
+
+        // homeCore stops as it reaches the config, the last file to go in...
+        before_step(Some(Box::new(|step| {
+            if step.name == "config/homecore.toml" {
+                panic!("homeCore stops here");
+            }
+            Ok(())
+        })));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply_pending_at(&by_backup, &host.pending())
+        }));
+        before_step(None);
+        assert!(stopped.is_err(), "the restore was cut short");
+        // ...or rather just after it: the config goes in, and nothing more.
+        let journal: RestoreJournal =
+            serde_json::from_slice(&fs::read(journal_place(&host)).unwrap()).unwrap();
+        let config = journal.steps.last().unwrap();
+        assert_eq!(config.name, "config/homecore.toml");
+        take_step(config).unwrap();
+        assert_ne!(fs::read(&host.config_path).unwrap(), b"# live config\n");
+        assert!(!journal.committed);
+        (bytes, host, by_backup, before)
+    }
+
+    /// A restore whose `homecore.toml` keeps the state database in another
+    /// folder, stopped just after that config went in, was never finished or
+    /// undone: its journal was beside the staged archive, in the old folder,
+    /// and the next start (reading the restored config) looked for it in the
+    /// new one. The files set aside, the journal and the staged archive
+    /// stayed for good. Now the journal is beside `homecore.toml` and names
+    /// the archive, so the next start undoes the restore whatever it reads.
+    #[test]
+    fn a_restore_stopped_after_its_config_moved_the_state_folder_is_still_undone() {
+        let dst = tempdir().unwrap();
+        let (bytes, host, by_backup, before) =
+            a_restore_stopped_with_its_config_just_in(dst.path());
+
+        // The next start reads the restored config: everything by its paths,
+        // the staged archive included, and none is staged there.
+        assert!(!by_backup.pending().exists());
+        let err = apply_pending_at(&by_backup, &by_backup.pending())
+            .expect("the unfinished restore is found")
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("every file is as it was"), "{err}");
+        assert_eq!(state_mark(&host.state_db_path), "live");
+        assert_eq!(
+            contents_under(dst.path()),
+            with_archive(&before, FAILED, &bytes),
+            "every file as it was, the config too; the archive set aside where it was staged"
+        );
+        // The config is the old one again, and a start by it finds nothing.
+        assert!(apply_pending(&host).is_none(), "not applied again");
+    }
+
+    /// The same stop, a moment later: the journal says every file is in. The
+    /// next start, by the restored config, removes what was set aside in the
+    /// old folders and the journal, and sets the archive aside as applied.
+    #[test]
+    fn a_finished_restore_that_moved_the_state_folder_is_cleaned_up_at_the_next_start() {
+        let dst = tempdir().unwrap();
+        let (_, host, by_backup, _) = a_restore_stopped_with_its_config_just_in(dst.path());
+        let place = journal_place(&host);
+        let mut journal: RestoreJournal =
+            serde_json::from_slice(&fs::read(&place).unwrap()).unwrap();
+        journal.committed = true;
+        write_journal(&place, &journal).unwrap();
+
+        let done = apply_pending_at(&by_backup, &by_backup.pending())
+            .expect("the finished restore is found")
+            .unwrap();
+        assert!(done["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "config/homecore.toml"));
+        assert_eq!(state_mark(&by_backup.state_db_path), "redb-bytes");
+        let left = files_under(dst.path());
+        assert!(
+            !left
+                .iter()
+                .any(|f| f.contains(".restore-") || f.ends_with(JOURNAL)),
+            "nothing of the restore left behind: {left:?}"
+        );
+        assert!(!host.pending().exists());
+        assert!(dst.path().join(APPLIED).exists());
+        assert!(apply_pending_at(&by_backup, &by_backup.pending()).is_none());
     }
 
     /// A restore that goes through leaves none of its own files: no journal,

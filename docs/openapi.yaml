@@ -3628,7 +3628,9 @@ paths:
             a runtime kind that is not connected. The message names the next
             action.
         "202":
-          description: Placed on a plugin runtime — `{placed_on, plugin_id, version, note}`
+          description: |
+            Placed on a plugin runtime — `{placed_on, plugin_id, version, note,
+            warning}`. `warning` is as for 200.
         "200":
           description: Plugin installed and starting
           content:
@@ -3653,6 +3655,14 @@ paths:
                     description: Started (or restarted) now; false for a plugin that is turned off
                   note:
                     type: string
+                  warning:
+                    type: [string, "null"]
+                    description: |
+                      Set when an ecosystem profile that is on (Devices over
+                      MQTT) uses this plugin's instance: the install went
+                      through, and the profile is now in the plugin's way
+                      (commands sent twice, devices mixed). Names the profile's
+                      file and what to do; an alert says the same.
         "400":
           description: Registry lookup, download, signature or unpack failed
         "503":
@@ -5799,6 +5809,14 @@ paths:
           description: On
         "400":
           description: Already on, or no such profile
+        "409":
+          description: |
+            The profile's instance is an installed plugin's (`esphome` beside
+            `plugin.esphome`): its devices would be mixed with the plugin's
+            and every command to the plugin's devices sent twice. `{error}`
+            names the plugin; give the profile another `instance`. Nothing is
+            changed. A file put in the folder by hand still loads, with an
+            alert.
   /mqtt/off:
     post:
       operationId: turnOffMqttProfile
@@ -5922,6 +5940,15 @@ paths:
           description: Saved and applied
         "400":
           description: Refused, said why
+        "409":
+          description: |
+            The profile's instance is an installed plugin's (`esphome` beside
+            `plugin.esphome`): its devices would be mixed with the plugin's
+            and every command to the plugin's devices sent twice. `{error}`
+            names the plugin; give the profile another `instance`. Nothing is
+            changed. A profile that is off is saved as it is (turning it
+            on is refused). A file put in the folder by hand still loads, with an
+            alert.
     delete:
       operationId: deleteMqttProfileFile
       summary: Delete a profile
@@ -6295,6 +6322,12 @@ paths:
           description: Replaced and applied
         "400":
           description: homeCore ships no profile of its name
+        "409":
+          description: |
+            homeCore's profile would move this copy, which is on, into an
+            installed plugin's instance. `{error}` names the plugin. Nothing
+            is changed; turn the profile off, or keep the copy with its own
+            `instance`.
   /devices/removed:
     get:
       operationId: listRemovedDevices

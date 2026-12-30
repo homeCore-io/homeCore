@@ -1264,14 +1264,13 @@ setpoint = 20.0
         )
         .unwrap();
 
-        let core = std::fs::OpenOptions::new()
-            .read(true)
+        // homeCore holds the lock: the lock file exists, made by it alone.
+        let lock = plugin_sdk_rs::config_file::lock_path(&file);
+        std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(false)
-            .open(plugin_sdk_rs::config_file::lock_path(&file))
+            .create_new(true)
+            .open(&lock)
             .unwrap();
-        core.lock().unwrap();
         let core_read = std::fs::read_to_string(&path).unwrap();
         let plugin = {
             let path = path.clone();
@@ -1280,7 +1279,7 @@ setpoint = 20.0
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!plugin.is_finished(), "the setpoint did not wait");
         std::fs::write(&path, core_read.replace("info", "debug")).unwrap();
-        core.unlock().unwrap();
+        std::fs::remove_file(&lock).unwrap();
         plugin.join().unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();

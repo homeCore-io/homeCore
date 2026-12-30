@@ -337,7 +337,7 @@ includes the coverage test that stops a new setting from being uneditable.
 homeCore saves that file too, when someone changes a setting. Two writers
 that each read the file, change it and write it whole lose one of the
 changes. So take the lock both sides use, from your read to your write, and
-write the file whole:
+write the file whole. Every SDK has the same two helpers:
 
 ```rust
 let _held = plugin_sdk_rs::config_file::lock(path);
@@ -346,9 +346,112 @@ let mut doc = read(path)?;
 plugin_sdk_rs::config_file::write(path, doc.to_string().as_bytes())?;
 ```
 
-The lock is an advisory one on `.<file name>.lock` beside the config. A
-plugin in another language takes the same lock (`flock`, exclusive) on that
-file; the SDK's `set_config` already does.
+```python
+from homecore_plugin_sdk import config_file
+with config_file.lock(path):
+    text = path.read_text()
+    config_file.write(path, change(text))
+```
+
+```js
+const { configFile } = require('homecore-plugin-sdk');
+await configFile.withLock(path, () => {
+  const text = fs.readFileSync(path, 'utf8');
+  configFile.write(path, change(text));
+});
+```
+
+```csharp
+using (ConfigFile.Lock(path, logger))
+{
+    var text = File.ReadAllText(path);
+    ConfigFile.Write(path, Change(text));
+}
+```
+
+The Rust SDK's `set_config` already does. `write` puts the text in a file
+beside the config and moves it into place, so nobody reads half a file; an
+existing file keeps its permissions and a new one is the owner's only
+(`0600`).
+
+#### The lock, for anyone writing it again
+
+The lock is a file, made with nothing but a standard library, so every
+language takes it alike. homeCore (`config_writer.rs` in hc-api) and the four
+SDKs follow these rules to the letter; each pins the name and the line in its
+tests, and tests it against another language's process.
+
+- **Name.** `.<config file name>.lock` in the config's folder:
+  `config/.config.toml.lock` for `config/config.toml`.
+- **Take.** Create it so that creating fails when it exists (`O_CREAT|O_EXCL`:
+  Rust `create_new`, Python `open(…, 'x')`, Node `'wx'`, .NET
+  `FileMode.CreateNew`), mode `0600`, write one line and close it:
+  `pid=<pid> at_ms=<unix time, ms> id=<16 lowercase hex digits, random>\n`.
+  Whoever created the file holds the lock. Nothing reads the line but people
+  and the holder, who knows its own lock by it.
+- **Release.** Read the file; if it holds your line, delete it. If it does
+  not (see *stale*), it is someone else's now: leave it and log a warning.
+- **Wait.** When creating fails because the file exists, try again after a
+  pause of 5 to 15 ms, picked at random each time: waiters that all pause the
+  same 10 ms fall in step with the holders, and one of them can find the lock
+  taken at every try. After 2 s, log a warning and go ahead **without** the
+  lock: a stuck writer must not stop a setpoint from being saved. Any other
+  failure to create (no such folder, a folder you can't write) is the same
+  warning at once, with no wait.
+- **Stale.** A lock file whose modification time is more than 10 s from now,
+  behind or ahead, was left by a holder that died. A waiter that finds one:
+  1. creates `.<config file name>.lock.takeover` beside it, exclusively, with
+     the same kind of line. If that file exists, another waiter is at this
+     step: go on waiting (and if the takeover file is itself more than 10 s
+     from now, delete it first: its maker died here);
+  2. looks at the lock file's time **again**;
+  3. deletes the lock file if it is still stale;
+  4. deletes the takeover file, and goes back to *take* at once.
+
+  Never delete a stale lock file without the takeover file in hand.
+- **Holding long.** An edit holds the lock for milliseconds. Work that could
+  hold it for seconds sets the file's modification time to now at least every
+  5 s (`refresh` on what `lock` returned), after checking the line is still
+  its own.
+
+Why it is so:
+
+- **A holder that crashes** leaves its file. For up to 10 s other writers
+  wait their 2 s and go ahead unlocked, with a warning; then the first one
+  takes the lock over and all is as before. The pid in the line is not used
+  to decide this: a pid means nothing across containers and is used again.
+- **Two waiters at one stale lock.** Both saw it stale. Had each simply
+  deleted it, the first would delete it and create its own, and the second
+  would then delete the first one's new lock and create another: two
+  holders. With the takeover file only one of them is between its look and
+  its delete at a time, and the second's second look finds a fresh lock (or
+  none) and leaves it. Creating the lock afterwards succeeds for one writer,
+  as always. What remains needs two rare things at once: a holder that is
+  alive after 10 s without a refresh and releases in the instant between
+  another's second look and delete; or a waiter that died with the takeover
+  file in hand, and two others clearing that file in the same instant. The
+  first is logged by the holder at release; both cost what having no lock
+  costs, one lost change.
+- **The clock.** How long to wait is measured on a clock that only goes
+  forward. Staleness has to compare the file's time with the wall clock: set
+  forward by more than 10 s while a lock is held, the lock is taken over
+  early (the holder sees that at release and says so); set back, a dead
+  holder's lock would stand until the clock caught up, which is why a time
+  far ahead counts as stale too. A config folder on a network share whose
+  server's clock is more than a few seconds off gets no protection.
+- **A folder that can't be written.** The lock can't be made, so the edit
+  goes ahead unlocked with a warning, and the write that follows fails with
+  its own error.
+- **Windows.** A file can't be deleted while someone has it open, so nobody
+  keeps the lock file open: it is written and closed, and held by existing.
+  A delete refused because another process is looking at the file is tried
+  again (five times, a pause apart, for the release; at the next try for a
+  takeover). Creating a file that is just being deleted is refused with
+  "access denied", not "exists": on Windows that is a reason to wait too.
+- **What is left behind.** A writer killed in the middle of a write leaves
+  `.<name>.tmp.<pid>.<id>`; nothing reads it again, delete it by hand. A
+  `.lock` or `.lock.takeover` file left behind clears itself after 10 s, at
+  the next save.
 
 ### More than one copy of a plugin
 

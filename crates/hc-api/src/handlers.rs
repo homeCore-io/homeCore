@@ -6528,6 +6528,8 @@ pub async fn install_plugin(
                         .into_response();
                 }
                 bring_back_uninstalled(&s, &instance).await;
+                // Not refused (the instance is the plugin's), but said.
+                let profile_warning = crate::profile_handlers::profile_in_the_way(&s, &instance);
 
                 if instance != id && mp.name_of(&instance).is_none() {
                     let package_name = index
@@ -6566,6 +6568,7 @@ pub async fn install_plugin(
                             .map(|e| format!("{} {}", e.kind, e.version))
                             .collect::<Vec<_>>(),
                         "note": "The runtime installs and starts it on its next reconcile.",
+                        "warning": profile_warning,
                     })),
                 )
                     .into_response();
@@ -6726,6 +6729,9 @@ pub async fn install_plugin(
             .into_response();
     }
     bring_back_uninstalled(&s, &record.id).await;
+    // An ecosystem profile that is on in this plugin's instance is now in its
+    // way. Not refused (the instance is the plugin's), but said.
+    let profile_warning = crate::profile_handlers::profile_in_the_way(&s, &record.id);
     // A copy is shown as "Z-Wave 2" until someone names it.
     if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
         if let Err(e) = mp.set_name(&record.id, &record.name) {
@@ -6839,6 +6845,7 @@ pub async fn install_plugin(
             } else {
                 "installed; activate on next core start"
             },
+            "warning": profile_warning,
         })),
     )
         .into_response()

@@ -687,29 +687,59 @@ const STANDING_GRACE: Duration = Duration::from_secs(300);
 /// by a homeCore that kept only the ids, until it is seen again).
 type Standing = BTreeMap<String, Option<DateTime<Utc>>>;
 
-/// The note as written: now each alert's id with when it was raised, and
-/// before that the ids alone.
+/// The counts in progress: an offline device not yet offline long enough,
+/// or an alert rule's "for N minutes" not yet run out, each under the id its
+/// alert will have (`offline:<device>`, `rule:<rule>:<device>`) with when the
+/// count began.
+type Counting = BTreeMap<String, DateTime<Utc>>;
+
+/// What the engine notes on disk for the run after this one.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Note {
+    /// The alerts standing: not sent again, and they keep their age.
+    standing: Standing,
+    /// The counts still running. Only raised alerts were noted, so a count
+    /// that was running when homeCore stopped began again at the start:
+    /// "above 30 for 20 minutes", 15 minutes in, was raised 20 minutes after
+    /// the restart instead of 5.
+    #[serde(default)]
+    counting: Counting,
+}
+
+/// The note as written: now the standing alerts and the counts in progress;
+/// before that each alert's id with when it was raised; and first the ids
+/// alone. All three still read. (No alert id is `standing` or `counting`,
+/// and those hold objects, not times, so the forms can't be mistaken.)
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum StandingNote {
     Timed(Standing),
+    Counting(Note),
     Ids(std::collections::BTreeSet<String>),
 }
 
-/// The alerts noted as standing by an earlier run.
-fn read_standing(path: &std::path::Path) -> Standing {
+/// The alerts noted as standing by an earlier run, and the counts it had
+/// running.
+fn read_standing(path: &std::path::Path) -> Note {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str(&text) {
-            Ok(StandingNote::Timed(standing)) => standing,
-            Ok(StandingNote::Ids(ids)) => ids.into_iter().map(|id| (id, None)).collect(),
+            Ok(StandingNote::Timed(standing)) => Note {
+                standing,
+                counting: Counting::new(),
+            },
+            Ok(StandingNote::Counting(note)) => note,
+            Ok(StandingNote::Ids(ids)) => Note {
+                standing: ids.into_iter().map(|id| (id, None)).collect(),
+                counting: Counting::new(),
+            },
             Err(e) => {
-                warn!(file = %path.display(), error = %e, "The note of alerts already sent ({}) can't be read: {e}. Alerts still standing from before this start may be sent once more and count their age from this start; the note is rewritten at the next change", path.display());
+                warn!(file = %path.display(), error = %e, "The note of alerts already sent ({}) can't be read: {e}. Alerts still standing from before this start may be sent once more and count their age from this start, and a wait that was running (\"for N minutes\", offline) begins again; the note is rewritten at the next change", path.display());
                 Default::default()
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => {
-            warn!(file = %path.display(), error = %e, "Could not read the note of alerts already sent ({}): {e}. Alerts still standing from before this start may be sent once more and count their age from this start", path.display());
+            warn!(file = %path.display(), error = %e, "Could not read the note of alerts already sent ({}): {e}. Alerts still standing from before this start may be sent once more and count their age from this start, and a wait that was running (\"for N minutes\", offline) begins again", path.display());
             Default::default()
         }
     }
@@ -742,9 +772,36 @@ impl Memory {
     /// minutes" after a restart, and its alert went away for those minutes.
     /// An entry whose device is back, or whose state no longer holds, is
     /// dropped by the first pass like any other.
-    fn remembered(raised: &BTreeMap<String, DateTime<Utc>>) -> Self {
+    ///
+    /// `counting` is the same for the waits that had not run out: only
+    /// raised alerts were remembered, so a device offline for 4 minutes, or
+    /// a reading over its line for 15 of its 20, counted from nothing after
+    /// a restart and its alert came that much late. A count is taken over a
+    /// raised time for the same id: it is the later of the two (the alert
+    /// cleared and its state came back before homeCore stopped).
+    ///
+    /// Not covered: what happened while homeCore was down. A reading that
+    /// went back under its line and over again in that time, or a device
+    /// that came back and dropped again, keeps the start from before, so
+    /// its alert can come early by up to the wait. homeCore can't tell that
+    /// from a state that held throughout; a state that no longer holds at
+    /// the first pass is dropped, and counts afresh if it returns.
+    fn remembered(
+        raised: &BTreeMap<String, DateTime<Utc>>,
+        counting: &Counting,
+        now: DateTime<Utc>,
+    ) -> Self {
         let mut memory = Self::default();
-        for (id, at) in raised {
+        // A count that began after now (the clock was set back) would not
+        // run out until that time came round again, plus the wait.
+        let counting = counting.iter().filter(|(id, at)| {
+            let sound = **at <= now;
+            if !sound {
+                warn!(alert = %id, began = %at, "The count noted for alert {id} began at {at}, which is after the time now (was the clock set back?). It is not used: the wait for this alert counts from this start");
+            }
+            sound
+        });
+        for (id, at) in raised.iter().chain(counting) {
             if let Some(device_id) = id
                 .strip_prefix(AlertKind::Offline.as_str())
                 .and_then(|rest| rest.strip_prefix(':'))
@@ -755,6 +812,21 @@ impl Memory {
             }
         }
         memory
+    }
+
+    /// The counts running that have raised nothing yet, for the note: each
+    /// under its alert's id, with when it began. `raised` is what the note
+    /// holds as standing from this pass; those carry their own time.
+    fn counting(&self, raised: &BTreeMap<String, Alert>) -> Counting {
+        let offline = self
+            .offline_since
+            .iter()
+            .map(|(device_id, at)| (format!("{}:{device_id}", AlertKind::Offline.as_str()), *at));
+        let held = self.held_since.iter().map(|(id, at)| (id.clone(), *at));
+        offline
+            .chain(held)
+            .filter(|(id, _)| !raised.contains_key(id))
+            .collect()
     }
 }
 
@@ -821,7 +893,10 @@ async fn run(
     // to come back (a plugin's alerts, "open for 10 minutes") was sent again
     // at every restart.
     let started = tokio::time::Instant::now();
-    let mut standing = notify
+    let Note {
+        mut standing,
+        mut counting,
+    } = notify
         .sent_file
         .as_deref()
         .map(read_standing)
@@ -832,7 +907,7 @@ async fn run(
         .iter()
         .filter_map(|(id, at)| Some((id.clone(), (*at)?)))
         .collect();
-    let mut memory = Memory::remembered(&raised);
+    let mut memory = Memory::remembered(&raised, &counting, Utc::now());
     let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     if let Some(svc) = notify.service.clone() {
         tokio::spawn(sender(svc, inbox));
@@ -983,12 +1058,24 @@ async fn run(
                 now_standing.entry(id.clone()).or_insert(*at);
             }
         }
-        if now_standing != standing {
+        // And the waits still running, so the next run goes on counting
+        // from where they began. This is the alerts engine's own pass, not
+        // the path from an event to an automation, and the note is written
+        // only when a count begins or ends or an alert comes or goes: a
+        // count's start does not move while it runs.
+        let now_counting = memory.counting(&after);
+        if now_standing != standing || now_counting != counting {
             standing = now_standing;
+            counting = now_counting;
             if let Some(path) = &notify.sent_file {
-                let text = serde_json::to_string(&standing).unwrap_or_else(|_| "{}".into());
-                if let Err(e) = std::fs::write(path, text) {
-                    warn!(file = %path.display(), error = %e, "Could not note the alerts already sent in {}: {e}. Alerts are unaffected now; after a restart, ones still standing may be sent once more. Written again at the next change", path.display());
+                let written = serde_json::to_string(&Note {
+                    standing: standing.clone(),
+                    counting: counting.clone(),
+                })
+                .map_err(std::io::Error::other)
+                .and_then(|text| std::fs::write(path, text));
+                if let Err(e) = written {
+                    warn!(file = %path.display(), error = %e, "Could not note the alerts already sent in {}: {e}. Alerts are unaffected now; after a restart, ones still standing may be sent once more and a wait that was running begins again. Written again at the next change", path.display());
                 }
             }
         }
@@ -1920,7 +2007,9 @@ mod tests {
         assert!(handle.get("config:glue.toml:one").unwrap().raised_at >= started);
         // And the note says so for the run after this one.
         let noted = || -> Standing {
-            serde_json::from_str(&std::fs::read_to_string(&sent_file).unwrap()).unwrap()
+            serde_json::from_str::<Note>(&std::fs::read_to_string(&sent_file).unwrap())
+                .unwrap()
+                .standing
         };
         let until = tokio::time::Instant::now() + Duration::from_secs(5);
         while !noted().contains_key("config:glue.toml:one") && tokio::time::Instant::now() < until {
@@ -1936,13 +2025,14 @@ mod tests {
     /// The note written by a homeCore that kept only the ids still reads:
     /// those alerts are not sent again, they only have no time to restore.
     #[test]
-    fn the_note_of_standing_alerts_reads_in_both_its_forms() {
+    fn the_note_of_standing_alerts_reads_in_all_its_forms() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("alerts.sent");
-        assert!(read_standing(&file).is_empty());
+        assert_eq!(read_standing(&file), Note::default());
         std::fs::write(&file, r#"["offline:hue.lamp","wet:yolink.sink"]"#).unwrap();
+        assert!(read_standing(&file).counting.is_empty());
         assert_eq!(
-            read_standing(&file),
+            read_standing(&file).standing,
             BTreeMap::from([
                 ("offline:hue.lamp".to_string(), None),
                 ("wet:yolink.sink".to_string(), None),
@@ -1953,18 +2043,247 @@ mod tests {
             r#"{"offline:hue.lamp":"2026-01-02T03:04:05Z","wet:yolink.sink":null}"#,
         )
         .unwrap();
+        let timed = BTreeMap::from([
+            (
+                "offline:hue.lamp".to_string(),
+                Some("2026-01-02T03:04:05Z".parse().unwrap()),
+            ),
+            ("wet:yolink.sink".to_string(), None),
+        ]);
+        assert!(read_standing(&file).counting.is_empty());
+        assert_eq!(read_standing(&file).standing, timed);
+        // An empty one of that form is not taken for the newest.
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(read_standing(&file), Note::default());
+        // The form with the counts in progress, and as it is written back.
+        std::fs::write(
+            &file,
+            r#"{"standing":{"offline:hue.lamp":"2026-01-02T03:04:05Z","wet:yolink.sink":null},"counting":{"rule:r3:freezer":"2026-01-02T04:00:00Z"}}"#,
+        )
+        .unwrap();
+        let note = read_standing(&file);
+        assert_eq!(note.standing, timed);
         assert_eq!(
-            read_standing(&file),
+            note.counting,
+            BTreeMap::from([(
+                "rule:r3:freezer".to_string(),
+                "2026-01-02T04:00:00Z".parse().unwrap()
+            )])
+        );
+        std::fs::write(&file, serde_json::to_string(&note).unwrap()).unwrap();
+        assert_eq!(read_standing(&file), note);
+        std::fs::write(&file, "not json").unwrap();
+        assert_eq!(read_standing(&file), Note::default());
+    }
+
+    fn freezer_rule() -> AlertRule {
+        AlertRule {
+            id: "r3".into(),
+            device_ids: vec!["freezer".into()],
+            attribute: "temperature".into(),
+            value: json!(-10),
+            op: AlertOp::Above,
+            state_label: None,
+            after: None,
+            until: None,
+            for_minutes: Some(15),
+            mode: None,
+            mode_on: true,
+            ..garage_rule()
+        }
+    }
+
+    /// A wait that had not run out when homeCore stopped began again at the
+    /// start: only raised alerts were noted. A freezer too warm for 10 of
+    /// its 15 minutes was reported 15 minutes after the restart, not 5, and
+    /// a device 4 minutes offline took another 5.
+    #[test]
+    fn a_count_still_running_goes_on_from_where_it_began_after_a_restart() {
+        let began = Utc::now();
+        let mut bridge = device("hue.bridge", json!({}));
+        bridge.available = false;
+        let mut lamp = device("hue.lamp", json!({}));
+        lamp.available = false;
+        let freezer = device("freezer", json!({"temperature": -4.0}));
+        let mut fridge = device("fridge", json!({"temperature": -4.0}));
+        let rules = [
+            freezer_rule(),
+            AlertRule {
+                id: "r4".into(),
+                device_ids: vec!["fridge".into()],
+                ..freezer_rule()
+            },
+        ];
+        let none = BTreeMap::new();
+
+        // The run before: everything starts counting, nothing is raised.
+        let mut memory = Memory::default();
+        let devices = [
+            bridge.clone(),
+            lamp.clone(),
+            freezer.clone(),
+            fridge.clone(),
+        ];
+        let out = pass(&devices, &rules, &none, began, at(3, 0), &mut memory);
+        assert!(out.is_empty());
+        let counting = memory.counting(&out);
+        assert_eq!(
+            counting,
             BTreeMap::from([
-                (
-                    "offline:hue.lamp".to_string(),
-                    Some("2026-01-02T03:04:05Z".parse().unwrap())
-                ),
-                ("wet:yolink.sink".to_string(), None),
+                ("offline:hue.bridge".to_string(), began),
+                ("offline:hue.lamp".to_string(), began),
+                ("rule:r3:freezer".to_string(), began),
+                ("rule:r4:fridge".to_string(), began),
             ])
         );
-        std::fs::write(&file, "not json").unwrap();
-        assert!(read_standing(&file).is_empty());
+
+        // The restart, 4 minutes in. The lamp is back and the fridge is
+        // cold again: their counts are dropped, as they would have been.
+        let start = began + Span::minutes(4);
+        let mut memory = Memory::remembered(&BTreeMap::new(), &counting, start);
+        lamp.available = true;
+        fridge.attributes.insert("temperature".into(), json!(-18.0));
+        let devices = [
+            bridge.clone(),
+            lamp.clone(),
+            freezer.clone(),
+            fridge.clone(),
+        ];
+        let out = pass(&devices, &rules, &none, start, at(3, 4), &mut memory);
+        assert!(out.is_empty());
+        assert_eq!(
+            memory.counting(&out),
+            BTreeMap::from([
+                ("offline:hue.bridge".to_string(), began),
+                ("rule:r3:freezer".to_string(), began),
+            ])
+        );
+
+        // 6 minutes from when it began the bridge is offline long enough,
+        // though this run has seen it so for 2.
+        let out = pass(
+            &devices,
+            &rules,
+            &out,
+            began + Span::minutes(6),
+            at(3, 6),
+            &mut memory,
+        );
+        assert_eq!(out["offline:hue.bridge"].raised_at, began);
+        assert!(!out.contains_key("rule:r3:freezer"));
+        // Raised, it is the standing alerts' to note, not a count.
+        assert_eq!(
+            memory.counting(&out),
+            BTreeMap::from([("rule:r3:freezer".to_string(), began)])
+        );
+
+        // The lamp and the fridge go wrong again: their waits are whole.
+        lamp.available = false;
+        fridge.attributes.insert("temperature".into(), json!(-4.0));
+        let devices = [bridge, lamp, freezer, fridge];
+        let later = began + Span::minutes(16);
+        let out = pass(&devices, &rules, &out, later, at(3, 16), &mut memory);
+        assert_eq!(out["rule:r3:freezer"].raised_at, began);
+        assert!(!out.contains_key("offline:hue.lamp"));
+        assert!(!out.contains_key("rule:r4:fridge"));
+        assert_eq!(
+            memory.counting(&out),
+            BTreeMap::from([
+                ("offline:hue.lamp".to_string(), later),
+                ("rule:r4:fridge".to_string(), later),
+            ])
+        );
+    }
+
+    /// A count noted as beginning after the time now (the clock was set
+    /// back) is not taken up: it would not run out until that time came.
+    #[test]
+    fn a_count_from_the_future_begins_again() {
+        let now = Utc::now();
+        let counting = BTreeMap::from([("offline:hue.bridge".to_string(), now + Span::hours(2))]);
+        let mut memory = Memory::remembered(&BTreeMap::new(), &counting, now);
+        let mut bridge = device("hue.bridge", json!({}));
+        bridge.available = false;
+        let none = BTreeMap::new();
+        assert!(pass(
+            std::slice::from_ref(&bridge),
+            &[],
+            &none,
+            now,
+            at(3, 0),
+            &mut memory
+        )
+        .is_empty());
+        let later = now + Span::minutes(6);
+        let out = pass(&[bridge], &[], &none, later, at(3, 6), &mut memory);
+        assert_eq!(out["offline:hue.bridge"].raised_at, now);
+    }
+
+    /// The engine itself: it notes a count when it begins, and the run
+    /// after takes it up, so a device offline 4 minutes before a restart is
+    /// reported a minute after it. It was reported 5 minutes after.
+    #[tokio::test]
+    async fn the_engine_notes_a_running_count_and_the_next_run_takes_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut bridge = device("hue.bridge", json!({}));
+        bridge.available = false;
+        state.upsert_device(&bridge).await.unwrap();
+        let mut lamp = device("hue.lamp", json!({}));
+        lamp.available = false;
+        state.upsert_device(&lamp).await.unwrap();
+        let sent_file = dir.path().join("alerts.sent");
+        // The run before stopped while the bridge's 5 minutes were still
+        // running; they have run out since.
+        let began = Utc::now() - chrono::Duration::minutes(6);
+        std::fs::write(
+            &sent_file,
+            serde_json::to_string(&Note {
+                standing: Standing::new(),
+                counting: BTreeMap::from([("offline:hue.bridge".to_string(), began)]),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let handle = AlertsHandle::new();
+        let started = Utc::now();
+        spawn(
+            EventBus::new(64),
+            state,
+            handle.clone(),
+            None,
+            AlertNotify {
+                service: None,
+                channel: None,
+                sent_file: Some(sent_file.clone()),
+            },
+        );
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.list().is_empty() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The bridge's count went on and has run out; the lamp's begins.
+        assert_eq!(handle.get("offline:hue.bridge").unwrap().raised_at, began);
+        assert!(handle.get("offline:hue.lamp").is_none());
+        let noted = || read_standing(&sent_file);
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while noted().counting.contains_key("offline:hue.bridge")
+            && tokio::time::Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let noted = noted();
+        assert_eq!(noted.standing["offline:hue.bridge"], Some(began));
+        assert_eq!(
+            noted.counting.keys().collect::<Vec<_>>(),
+            ["offline:hue.lamp"]
+        );
+        assert!(noted.counting["offline:hue.lamp"] >= started);
     }
 
     /// Since when a device was offline, and since when a reading was past
@@ -2000,7 +2319,7 @@ mod tests {
             ("rule:r3:freezer".to_string(), since),
             ("wet:yolink.sink".to_string(), since),
         ]);
-        let mut memory = Memory::remembered(&raised);
+        let mut memory = Memory::remembered(&raised, &Counting::new(), now);
         let devices = [bridge, back.clone(), freezer];
         let out = pass(
             &devices,
