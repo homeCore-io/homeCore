@@ -166,7 +166,7 @@ pub async fn require_auth(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
+        .and_then(bearer_of)
         .map(|t| t.to_string());
 
     let remote_ip = request
@@ -744,6 +744,19 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ScenesRun {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// The token in an `Authorization: Bearer <token>` header. The scheme is
+/// matched in any case, as HTTP says it is. Matched exactly, `bearer <key>`
+/// from a client that lowercases it was no token at all, and on a
+/// whitelisted address the request went on as a local admin, whatever the
+/// key was narrowed to.
+pub(crate) fn bearer_of(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim_start())
+        .filter(|t| !t.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1229,5 +1242,15 @@ mod address_tests {
         assert!(parse_cidr("fd00::/8").is_some());
         assert!(parse_cidr(" 10.0.0.1 ").is_some());
         assert!(parse_cidr("10.0.0.0/33").is_none());
+    }
+
+    #[test]
+    fn the_bearer_scheme_is_read_in_any_case() {
+        assert_eq!(super::bearer_of("Bearer abc"), Some("abc"));
+        assert_eq!(super::bearer_of("bearer abc"), Some("abc"));
+        assert_eq!(super::bearer_of("BEARER  abc"), Some("abc"));
+        assert_eq!(super::bearer_of("Basic abc"), None);
+        assert_eq!(super::bearer_of("Bearer "), None);
+        assert_eq!(super::bearer_of("Bearerabc"), None);
     }
 }

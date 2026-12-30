@@ -44,6 +44,37 @@ fn parse_hm(s: &str) -> Option<(u32, u32)> {
     Some((h, m))
 }
 
+/// Whether any block covers this weekday and minute of the day.
+///
+/// A block that runs overnight (an end before its start) belongs to the day
+/// it starts on: "Fri 22:00 to 06:00" is Friday night into Saturday morning.
+/// Both halves were checked against the same day, so it ran on Friday's
+/// early morning, which nobody asked for, and stopped at Saturday's midnight.
+fn active_at(blocks: &[serde_json::Value], weekday: Weekday, minute: u32) -> bool {
+    let today = weekday_name(weekday);
+    let yesterday = weekday_name(weekday.pred());
+    blocks.iter().any(|block| {
+        let days = block["days"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let start = block["start"].as_str().and_then(parse_hm);
+        let end = block["end"].as_str().and_then(parse_hm);
+        let (Some((sh, sm)), Some((eh, em))) = (start, end) else {
+            return false;
+        };
+        let (start_min, end_min) = (sh * 60 + sm, eh * 60 + em);
+        if start_min <= end_min {
+            // Normal range: 08:00 - 17:00
+            days.contains(&today) && minute >= start_min && minute < end_min
+        } else {
+            // Overnight: 22:00 - 06:00
+            (days.contains(&today) && minute >= start_min)
+                || (days.contains(&yesterday) && minute < end_min)
+        }
+    })
+}
+
 /// Recalculate a schedule device's `active` state from the current time.
 pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str) {
     let dev = match state.get_device(device_id).await {
@@ -63,42 +94,7 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
         .unwrap_or_default();
 
     let now = hc_time::now_local();
-    let today = weekday_name(now.weekday());
-    let now_minutes = now.hour() * 60 + now.minute();
-
-    let mut is_active = false;
-    for block in &blocks {
-        let days = block["days"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
-            .unwrap_or_default();
-
-        if !days.contains(&today) {
-            continue;
-        }
-
-        let start = block["start"].as_str().and_then(parse_hm);
-        let end = block["end"].as_str().and_then(parse_hm);
-
-        if let (Some((sh, sm)), Some((eh, em))) = (start, end) {
-            let start_min = sh * 60 + sm;
-            let end_min = eh * 60 + em;
-
-            if start_min <= end_min {
-                // Normal range: 08:00 - 17:00
-                if now_minutes >= start_min && now_minutes < end_min {
-                    is_active = true;
-                    break;
-                }
-            } else {
-                // Overnight: 22:00 - 06:00
-                if now_minutes >= start_min || now_minutes < end_min {
-                    is_active = true;
-                    break;
-                }
-            }
-        }
-    }
+    let is_active = active_at(&blocks, now.weekday(), now.hour() * 60 + now.minute());
 
     let currently_active = dev
         .attributes
@@ -117,5 +113,30 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
     .await
     {
         warn!(%device_id, error = %e, "Could not save schedule {device_id} as {}: {e}. It is tried again at the next tick", if is_active { "active" } else { "inactive" });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_overnight_block_belongs_to_the_day_it_starts() {
+        let blocks = [json!({ "days": ["Fri", "Sat"], "start": "22:00", "end": "06:00" })];
+        let at = |day, h: u32| active_at(&blocks, day, h * 60);
+        assert!(!at(Weekday::Fri, 3), "Thursday night was not asked for");
+        assert!(at(Weekday::Fri, 23));
+        assert!(at(Weekday::Sat, 3));
+        assert!(!at(Weekday::Sat, 12));
+        assert!(at(Weekday::Sat, 22));
+        assert!(at(Weekday::Sun, 5), "Saturday night ends on Sunday morning");
+        assert!(!at(Weekday::Sun, 6));
+        assert!(!at(Weekday::Sun, 23));
+
+        let day = [json!({ "days": ["Mon"], "start": "08:00", "end": "17:00" })];
+        assert!(active_at(&day, Weekday::Mon, 9 * 60));
+        assert!(!active_at(&day, Weekday::Tue, 9 * 60));
+        assert!(!active_at(&day, Weekday::Mon, 17 * 60));
     }
 }

@@ -346,6 +346,12 @@ pub enum Event {
         /// The alert as it was, so a rule can tell which kind cleared.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alert: Option<Box<crate::alert::Alert>>,
+        /// Set when the alert left the list though its condition did not
+        /// end: `ignored` (a person chose not to see it) or `rule_off` (its
+        /// alert rule was turned off or deleted). Lists drop it either way;
+        /// "when the alert clears" automations run only when this is unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Someone marked an active alert seen.
     AlertAcknowledged {

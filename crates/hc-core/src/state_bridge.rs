@@ -382,7 +382,9 @@ impl StateBridge {
                             warn!(device_id, error = %e, "Could not register {device_id} with the type and name its ecosystem profile ({profile}) gives it: {e}. Its reading is still stored; registration is tried again on its next report");
                         }
                     }
-                    return self.handle_state(&device_id, &json_payload, partial).await;
+                    return self
+                        .handle_state(&device_id, &json_payload, partial, retain)
+                        .await;
                 }
                 Ok(Some(InboundResult::Availability {
                     profile,
@@ -441,7 +443,7 @@ impl StateBridge {
                 "state" | "state/partial" => {
                     let json: serde_json::Value = serde_json::from_slice(payload)?;
                     return self
-                        .handle_state(device_id, &json, dt.kind == "state/partial")
+                        .handle_state(device_id, &json, dt.kind == "state/partial", retain)
                         .await;
                 }
                 "availability" => {
@@ -823,6 +825,7 @@ impl StateBridge {
         device_id: &str,
         incoming: &serde_json::Value,
         partial: bool,
+        retained: bool,
     ) -> Result<()> {
         let attrs = match incoming.as_object() {
             Some(m) => m.clone(),
@@ -896,12 +899,21 @@ impl StateBridge {
         for key in ["_hc", "origin", "correlation_id"] {
             device.attributes.remove(key);
         }
-        device.last_seen = Utc::now();
         // A report means the device is there. Say so when that is news: the
         // "online" its plugin sends next then changes nothing, and without this
         // a client that saw it registered unavailable would never hear it came up.
-        let came_online = !device.available;
-        device.available = true;
+        //
+        // Not one the broker kept and handed over as core subscribed: that is
+        // what the device last said, perhaps days ago. Taken as a live
+        // report, it marked an offline device online whenever it came after
+        // the kept "offline" (with nothing left to say otherwise if the
+        // plugin was stopped), fired "came online" automations, and made
+        // every device look heard from just now.
+        let came_online = !retained && !device.available;
+        if !retained {
+            device.last_seen = Utc::now();
+            device.available = true;
+        }
         device.last_change = Some(change.clone());
 
         // Sync display name from the "name" attribute when it arrives in a state
@@ -3104,6 +3116,41 @@ mod alert_tests {
         .unwrap();
         let bridge = StateBridge::new(EventBus::new(16), EventBus::new(64), store.clone());
         (dir, store, bridge)
+    }
+
+    /// What the broker kept is what the device last said, not a sign of life.
+    #[tokio::test]
+    async fn a_kept_state_does_not_bring_a_device_online() {
+        let (_dir, store, bridge) = identity_bridge().await;
+        let state = "homecore/devices/hue/x/state";
+        bridge.handle_mqtt(state, br#"{"on":true}"#).await.unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue/x/availability", b"offline")
+            .await
+            .unwrap();
+        let before = store.get_device("hue.x").await.unwrap().unwrap();
+        assert!(!before.available);
+
+        // Core subscribes again and is handed the kept state.
+        bridge
+            .handle_message(state, br#"{"on":false}"#, true)
+            .await
+            .unwrap();
+        let kept = store.get_device("hue.x").await.unwrap().unwrap();
+        assert_eq!(
+            kept.attributes["on"],
+            serde_json::json!(false),
+            "still read"
+        );
+        assert!(!kept.available, "a kept state brought the device online");
+        assert_eq!(
+            kept.last_seen, before.last_seen,
+            "nor was it heard just now"
+        );
+
+        // A live report does.
+        bridge.handle_mqtt(state, br#"{"on":true}"#).await.unwrap();
+        assert!(store.get_device("hue.x").await.unwrap().unwrap().available);
     }
 
     /// Unregistering follows the rule registering does: an id with an

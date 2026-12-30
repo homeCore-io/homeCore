@@ -1041,6 +1041,9 @@ async fn main() -> Result<()> {
     .with_startup_delay(config.startup.plugin_ready_delay_secs)
     .with_drain_timeout(config.shutdown.drain_timeout_secs)
     .with_catchup_window(config.scheduler.catchup_window_minutes)
+    .with_scheduler_alive_file(
+        std::path::Path::new(&config.storage.state_db_path).with_file_name("scheduler.alive"),
+    )
     .with_rules_dir(rules_dir.clone())
     .with_calendar_dir(calendar_dir.clone())
     .with_calendar_expansion_days(calendar_expansion_days)

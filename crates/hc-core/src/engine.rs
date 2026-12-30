@@ -730,10 +730,15 @@ impl RuleEngine {
                             if still_matches_for_duration(trigger, &self.device_cache, changed)
                                 && availability_held(&self.state, trigger, held).await
                             {
-                                let tctx = TriggerContext {
-                                    trigger_index: (!rule.triggers.is_empty()).then_some(index),
-                                    ..TriggerContext::default()
-                                };
+                                let tctx = payload
+                                    .get("context")
+                                    .and_then(|c| {
+                                        serde_json::from_value::<TriggerContext>(c.clone()).ok()
+                                    })
+                                    .unwrap_or_else(|| TriggerContext {
+                                        trigger_index: (!rule.triggers.is_empty()).then_some(index),
+                                        ..TriggerContext::default()
+                                    });
                                 let _ = self.fire_rule(rule, tctx).await?;
                             } else {
                                 debug!(rule_name = %rule.name, "deferred_rule_fire: device state changed, not firing");
@@ -796,6 +801,10 @@ impl RuleEngine {
             let tctx = extract_trigger_ctx(event, rule, trigger, index);
             // Check for_duration_secs — if set, defer the fire
             let for_dur = trigger_for_duration(trigger);
+            // What started the wait goes with it, to be the run's context:
+            // "either door open for 5 minutes" ran knowing neither which
+            // door nor its value, so `{{trigger.device_id}}` was empty.
+            let held_ctx = serde_json::to_value(&tctx).unwrap_or(JsonValue::Null);
             matching.push((rule, tctx, for_dur.is_some()));
 
             if let Some(dur_secs) = for_dur {
@@ -860,6 +869,7 @@ impl RuleEngine {
                                 "trigger_index": index,
                                 "available": held,
                                 "device_id": changed,
+                                "context": held_ctx,
                             }),
                         });
                     } else {
@@ -2612,12 +2622,12 @@ fn still_matches_for_duration(
                 return false;
             };
             if let Some(expected) = to {
-                if curr != expected {
+                if !same_value(curr, expected) {
                     return false;
                 }
             }
             if let Some(excluded) = not_to {
-                if curr == excluded {
+                if same_value(curr, excluded) {
                     return false;
                 }
             }
@@ -2799,26 +2809,26 @@ fn trigger_check(trigger: &Trigger, event: &Event) -> TriggerResult {
                     };
                     let prev_val = previous.get(attr.as_str());
                     // Must have changed
-                    if prev_val == Some(curr_val) {
+                    if prev_val.is_some_and(|p| same_value(p, curr_val)) {
                         return NoMatch("attribute value unchanged");
                     }
                     if let Some(expected) = to {
-                        if curr_val != expected {
+                        if !same_value(curr_val, expected) {
                             return NoMatch("attribute did not change to expected value (to)");
                         }
                     }
                     if let Some(excluded) = not_to {
-                        if curr_val == excluded {
+                        if same_value(curr_val, excluded) {
                             return NoMatch("attribute changed to excluded value (not_to)");
                         }
                     }
                     if let Some(expected_from) = from {
-                        if prev_val != Some(expected_from) {
+                        if !prev_val.is_some_and(|p| same_value(p, expected_from)) {
                             return NoMatch("previous value does not match 'from' filter");
                         }
                     }
                     if let Some(excluded_from) = not_from {
-                        if prev_val == Some(excluded_from) {
+                        if prev_val.is_some_and(|p| same_value(p, excluded_from)) {
                             return NoMatch("previous value matches 'not_from' exclusion");
                         }
                     }
@@ -3114,6 +3124,15 @@ fn trigger_check(trigger: &Trigger, event: &Event) -> TriggerResult {
                 NoMatch("not an alert like that")
             }
         }
+        // Ignored, or its alert rule turned off: gone from the list, but the
+        // leak is still a leak. "When the wet alert clears, open the valve"
+        // ran on a person pressing Ignore, with the sensor wet.
+        (
+            Trigger::AlertCleared { .. },
+            Event::AlertCleared {
+                reason: Some(_), ..
+            },
+        ) => NoMatch("the alert was hidden, its condition did not end"),
         (Trigger::AlertCleared { filter }, Event::AlertCleared { alert, .. }) => {
             match alert.as_deref() {
                 Some(a) if filter.matches(a) => Matched,
@@ -3163,8 +3182,8 @@ fn compare_op_symbol(op: &CompareOp) -> &'static str {
 
 pub(crate) fn compare(actual: &JsonValue, op: &CompareOp, expected: &JsonValue) -> bool {
     match op {
-        CompareOp::Eq => actual == expected,
-        CompareOp::Ne => actual != expected,
+        CompareOp::Eq => same_value(actual, expected),
+        CompareOp::Ne => !same_value(actual, expected),
         CompareOp::Gt => num_cmp(actual, expected) == Some(std::cmp::Ordering::Greater),
         CompareOp::Gte => matches!(
             num_cmp(actual, expected),
@@ -3175,6 +3194,18 @@ pub(crate) fn compare(actual: &JsonValue, op: &CompareOp, expected: &JsonValue) 
             num_cmp(actual, expected),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
+    }
+}
+
+/// Equal as a person means it: two numbers are equal by value. As JSON, 20
+/// and 20.0 are different numbers, so "setpoint == 20" never held for a
+/// device that reports 20.0 (and "!= 20" always did).
+fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Number(_), JsonValue::Number(_)) => {
+            num_cmp(a, b) == Some(std::cmp::Ordering::Equal)
+        }
+        _ => a == b,
     }
 }
 
@@ -3360,7 +3391,27 @@ mod tests {
             alert_id: "fw".into(),
             device_id: "wled_1".into(),
             alert: Some(Box::new(update.clone())),
+            reason: None,
         };
+        let hidden = Event::AlertCleared {
+            timestamp: Utc::now(),
+            alert_id: "fw".into(),
+            device_id: "wled_1".into(),
+            alert: Some(Box::new(update.clone())),
+            reason: Some("ignored".into()),
+        };
+        assert!(
+            !matches!(
+                trigger_check(
+                    &Trigger::AlertCleared {
+                        filter: AlertFilter::default()
+                    },
+                    &hidden
+                ),
+                TriggerResult::Matched
+            ),
+            "an ignored alert is not a cleared one"
+        );
         let on_clear = Trigger::AlertCleared {
             filter: AlertFilter {
                 topic: Some("firmware_update".into()),
@@ -3946,6 +3997,72 @@ mod tests {
         // The first wait ends at 1 s; the door has been open only 0.7 s.
         assert_eq!(deferred_fires(&mut rx, Duration::from_millis(900)).await, 0);
         assert_eq!(deferred_fires(&mut rx, Duration::from_millis(800)).await, 1);
+    }
+
+    /// 20 and 20.0 are the same number to whoever wrote the rule.
+    #[test]
+    fn numbers_are_equal_by_value() {
+        assert!(compare(&json!(20.0), &CompareOp::Eq, &json!(20)));
+        assert!(!compare(&json!(20.0), &CompareOp::Ne, &json!(20)));
+        assert!(compare(&json!(20.5), &CompareOp::Ne, &json!(20)));
+        assert!(!compare(&json!("20"), &CompareOp::Eq, &json!(20)));
+        let trigger: Trigger = serde_json::from_value(json!({ "DeviceStateChanged": {
+            "device_id": "stat", "attribute": "setpoint", "to": 20
+        }}))
+        .unwrap();
+        let to_20 = dsc_event("stat", "setpoint", json!(19.5), json!(20.0));
+        assert!(matches!(
+            trigger_check(&trigger, &to_20),
+            TriggerResult::Matched
+        ));
+        let same = dsc_event("stat", "setpoint", json!(20), json!(20.0));
+        assert!(!matches!(
+            trigger_check(&trigger, &same),
+            TriggerResult::Matched
+        ));
+    }
+
+    /// A run started by "open for 1 second" knows which door and its value.
+    #[tokio::test]
+    async fn a_held_trigger_runs_with_what_started_it() {
+        let id = "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c64";
+        let (engine, _dir) = an_engine(&[&format!(r#"Rule(id: "{id}", name: "door", enabled: true, priority: 0,
+            trigger: DeviceStateChanged(device_id: "door", attribute: Some("open"), to: Some(true), for_duration_secs: Some(1)),
+            actions: [])"#)])
+        .await;
+        let mut rx = engine.pub_bus.subscribe();
+        engine
+            .device_cache
+            .insert("door".into(), HashMap::from([("open".into(), json!(true))]));
+        engine
+            .handle_event(&dsc_event("door", "open", json!(false), json!(true)))
+            .await
+            .unwrap();
+        let fire = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if matches!(&e, Event::Custom { event_type, .. } if event_type == "deferred_rule_fire") {
+                    break e;
+                }
+            }
+        })
+        .await
+        .expect("the wait ended");
+        engine.handle_event(&fire).await.unwrap();
+        let rule_id: Uuid = id.parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.fire_history.get(&rule_id).is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let last = engine
+            .fire_history
+            .get(&rule_id)
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert_eq!(last.trigger_context.device_id.as_deref(), Some("door"));
+        assert_eq!(last.trigger_context.value, Some(json!(true)));
     }
 
     /// "Above 30 for 1 second": every report while above started a wait of

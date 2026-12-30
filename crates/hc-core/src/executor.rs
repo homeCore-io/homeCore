@@ -2974,6 +2974,7 @@ mod alert_step_tests {
             alert_id: "a".into(),
             device_id: "wled_1".into(),
             alert: None,
+            reason: None,
         })
         .unwrap();
         tokio::time::timeout(Duration::from_secs(2), run)

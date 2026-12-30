@@ -648,10 +648,15 @@ async fn run(
                 continue;
             }
         };
-        let rules = state.list_alert_rules().await.unwrap_or_else(|e| {
-            warn!(error = %e, "Alerts could not read the alert rules: {e}. This check goes on with none, so alerts that need a rule are not raised until the next check");
-            Vec::new()
-        });
+        // Going on with no rules cleared every rule's alert, and announced
+        // each as cleared, on one failed read.
+        let rules = match state.list_alert_rules().await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "Alerts could not read the alert rules: {e}. Alerts are not updated this time; the next change or tick tries again");
+                continue;
+            }
+        };
         let cfg = battery
             .as_ref()
             .map(|b| b.borrow().clone())
@@ -695,6 +700,7 @@ async fn run(
                 after.extend(alerts_for_rules_off(off, &before, now));
             }
         }
+        let unhidden: std::collections::BTreeSet<String> = after.keys().cloned().collect();
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
             acks.retain(|id, _| after.contains_key(id));
@@ -733,6 +739,7 @@ async fn run(
                     alert_id: id.clone(),
                     device_id: alert.device_id.clone(),
                     alert: Some(Box::new(alert.clone())),
+                    reason: hidden_why(alert, &unhidden, &rules).map(str::to_string),
                 });
             }
         }
@@ -740,6 +747,21 @@ async fn run(
             *active = after;
         }
     }
+}
+
+/// Why an alert left the list though its condition did not end, if that is
+/// what happened: it is still wanted but ignored, or its alert rule is off
+/// or gone.
+fn hidden_why(
+    alert: &Alert,
+    unhidden: &std::collections::BTreeSet<String>,
+    rules: &[AlertRule],
+) -> Option<&'static str> {
+    if unhidden.contains(&alert.id) {
+        return Some("ignored");
+    }
+    let rule = alert.rule_id.as_deref()?;
+    (!rules.iter().any(|r| r.id == rule && r.enabled)).then_some("rule_off")
 }
 
 /// Leave out what a person chose not to see.

@@ -142,6 +142,7 @@ pub struct Core {
     /// Minutes back from startup to search for missed time-based triggers.
     /// 0 disables catch-up entirely.  Default: 15.
     catchup_window_minutes: u32,
+    scheduler_alive_file: Option<std::path::PathBuf>,
     /// Optional shutdown receiver — when `true` is sent the engine and scheduler
     /// will stop gracefully.  If not provided a never-firing channel is created.
     shutdown_rx: Option<watch::Receiver<bool>>,
@@ -200,6 +201,7 @@ impl Core {
             glue_path: None,
             startup_delay_secs: 10,
             catchup_window_minutes: 15,
+            scheduler_alive_file: None,
             shutdown_rx: None,
             drain_timeout_secs: 10,
             rules_dir: None,
@@ -349,6 +351,13 @@ impl Core {
     /// Set to 0 to disable.  Default: 15 minutes.
     pub fn with_catchup_window(mut self, minutes: u32) -> Self {
         self.catchup_window_minutes = minutes;
+        self
+    }
+
+    /// Where the scheduler notes the last minute it looked at, so a restart
+    /// doesn't run again what ran just before it.
+    pub fn with_scheduler_alive_file(mut self, path: std::path::PathBuf) -> Self {
+        self.scheduler_alive_file = Some(path);
         self
     }
 
@@ -726,6 +735,9 @@ impl Core {
             Arc::clone(&rules_handle),
             self.catchup_window_minutes,
         );
+        if let Some(path) = &self.scheduler_alive_file {
+            sched = sched.with_alive_file(path.clone());
+        }
         if let Some(ref cal) = calendar_handle {
             sched = sched.with_calendar(Arc::clone(cal));
         }

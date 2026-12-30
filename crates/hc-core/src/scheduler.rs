@@ -48,6 +48,9 @@ pub struct Scheduler {
     /// `(rule, alert)` pairs an `AlertActiveFor` has fired for — each alert
     /// fires a rule once, however long it then lasts.
     alert_fired: Arc<DashMap<(Uuid, String), ()>>,
+    /// Where the scheduler notes the last minute it looked at, so a start
+    /// knows how long it was really away.
+    alive_file: Option<std::path::PathBuf>,
 }
 
 impl Scheduler {
@@ -68,6 +71,33 @@ impl Scheduler {
             calendar: None,
             alerts: None,
             alert_fired: Arc::new(DashMap::new()),
+            alive_file: None,
+        }
+    }
+
+    /// Keep the last minute looked at in this file. Without it a start
+    /// assumes it was away for the whole catch-up window.
+    pub fn with_alive_file(mut self, path: std::path::PathBuf) -> Self {
+        self.alive_file = Some(path);
+        self
+    }
+
+    /// The last minute an earlier run looked at, if it left word.
+    fn last_alive(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let path = self.alive_file.as_ref()?;
+        match std::fs::read_to_string(path) {
+            Ok(text) => match chrono::DateTime::parse_from_rfc3339(text.trim()) {
+                Ok(t) => Some(t.with_timezone(&chrono::Utc)),
+                Err(e) => {
+                    warn!(file = %path.display(), error = %e, "The scheduler's note of when it last ran ({}) is not a time: {e}. This start assumes homeCore was away for the whole catch-up window; the note is rewritten within a minute", path.display());
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                warn!(file = %path.display(), error = %e, "Could not read the scheduler's note of when it last ran ({}): {e}. This start assumes homeCore was away for the whole catch-up window", path.display());
+                None
+            }
         }
     }
 
@@ -135,15 +165,30 @@ impl Scheduler {
         );
 
         // ── Startup catch-up ────────────────────────────────────────────────
+        let last_alive = self.last_alive();
         if self.catchup_window_minutes > 0 {
-            self.fire_catchup().await;
+            self.fire_catchup(last_alive).await;
         }
+        let mut note_failed = false;
 
         // The local minute the last tick looked at, and the local minute each
         // rule's time of day last fired at. Times of day go by the wall clock,
         // which daylight saving moves: going back, 01:30 came round twice and
         // fired twice; going forward, 02:30 never came and never fired.
-        let mut prev_minute: Option<chrono::NaiveDateTime> = None;
+        // A minute the earlier run already looked at is not looked at again
+        // by this one: restarted at 07:00:20, "at 07:00" ran a second time.
+        let mut prev_minute: Option<chrono::NaiveDateTime> = last_alive
+            .map(|t| {
+                let t = t.with_timezone(&hc_time::now_local().timezone());
+                t.date_naive()
+                    .and_time(t.time().with_second(0).unwrap_or(t.time()))
+            })
+            .filter(|m| {
+                let now = hc_time::now_local();
+                *m == now
+                    .date_naive()
+                    .and_time(now.time().with_second(0).unwrap_or(now.time()))
+            });
         let mut fired_at: std::collections::HashMap<Uuid, chrono::NaiveDateTime> =
             std::collections::HashMap::new();
 
@@ -159,6 +204,17 @@ impl Scheduler {
             // A minute is looked at once: waking a hair early by the wall
             // clock would otherwise look at the one before again.
             if prev_minute != Some(this_minute) {
+                if let Some(path) = &self.alive_file {
+                    match std::fs::write(path, chrono::Utc::now().to_rfc3339()) {
+                        Ok(()) => note_failed = false,
+                        // Said once, not every minute.
+                        Err(e) if !note_failed => {
+                            note_failed = true;
+                            warn!(file = %path.display(), error = %e, "The scheduler could not note when it last ran in {}: {e}. Triggers still run; after a restart, ones due in the last {} minutes may run a second time. It is tried again every minute", path.display(), self.catchup_window_minutes);
+                        }
+                        Err(_) => {}
+                    }
+                }
                 // Hold the read lock only for the duration of the tick evaluation.
                 {
                     let rules = self.rules.read().await;
@@ -345,13 +401,30 @@ impl Scheduler {
     /// wall-clock time. The current minute is the main loop's: its first tick
     /// runs straight after this, and a trigger due now fired from both.
     /// `SunEvent`, `TimeOfDay` and `Cron` triggers are considered.
-    async fn fire_catchup(&self) {
+    async fn fire_catchup(&self, last_alive: Option<chrono::DateTime<chrono::Utc>>) {
         let now = hc_time::now_local();
+        // The window is the time homeCore was really away, at most the
+        // configured one. Taken from the clock alone, a restart at 07:03
+        // ran "at 07:00" again though it had run three minutes before.
+        let Some(window_start_dt) = catchup_start(now, self.catchup_window_minutes, last_alive)
+        else {
+            let rules = self.rules.read().await;
+            for rule in rules.iter() {
+                if rule
+                    .all_triggers()
+                    .any(|t| matches!(t, Trigger::Periodic { .. }))
+                {
+                    self.last_periodic_fire.insert(rule.id, Instant::now());
+                }
+            }
+            info!("Scheduler catch-up: homeCore was away for under a minute, so no time trigger was missed");
+            return;
+        };
         // Strip seconds and nanoseconds from both endpoints so in_catchup_window
         // comparisons are at minute granularity (matches how trigger times are stored).
         let now_time =
             NaiveTime::from_hms_opt(now.hour(), now.minute(), 0).unwrap_or_else(|| now.time());
-        let window_start_dt = now - chrono::Duration::minutes(self.catchup_window_minutes as i64);
+        let away_secs = (now - window_start_dt).num_seconds().max(0) as u64;
         let window_start_naive =
             NaiveTime::from_hms_opt(window_start_dt.hour(), window_start_dt.minute(), 0)
                 .unwrap_or_else(|| window_start_dt.time());
@@ -411,7 +484,7 @@ impl Scheduler {
                     // an immediate double-fire once the main loop starts.
                     Trigger::Periodic { every_n, unit } => {
                         let period_secs = periodic_to_secs(*every_n, unit);
-                        if self.catchup_window_minutes as u64 * 60 >= period_secs {
+                        if away_secs >= period_secs {
                             self.last_periodic_fire.insert(rule.id, Instant::now());
                             true
                         } else {
@@ -474,6 +547,34 @@ fn minute_of(time: NaiveTime) -> NaiveTime {
 ///
 /// `now` itself is excluded: the scheduler's first tick matches the current
 /// minute, and a trigger due in it was fired by both catch-up and that tick.
+/// Where the catch-up window starts: the configured minutes back, or the
+/// minute after the last one an earlier run looked at when that is later.
+/// `None` when that leaves nothing before this minute. A note from the
+/// future (the clock was set back) is no note.
+fn catchup_start<Tz: chrono::TimeZone>(
+    now: chrono::DateTime<Tz>,
+    window_minutes: u32,
+    last_alive: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<chrono::DateTime<Tz>> {
+    let floor = |t: chrono::DateTime<Tz>| {
+        t.clone()
+            .with_second(0)
+            .and_then(|t| t.with_nanosecond(0))
+            .unwrap_or(t)
+    };
+    let this_minute = floor(now.clone());
+    let mut start = floor(now.clone() - chrono::Duration::minutes(window_minutes as i64));
+    if let Some(last) = last_alive.map(|t| t.with_timezone(&now.timezone())) {
+        if last <= now {
+            let after = floor(last) + chrono::Duration::minutes(1);
+            if after > start {
+                start = after;
+            }
+        }
+    }
+    (start < this_minute).then_some(start)
+}
+
 fn in_catchup_window(trigger: NaiveTime, window_start: NaiveTime, now: NaiveTime) -> bool {
     // Callers pass window_start and now already stripped to minute precision.
     // Strip trigger to minute precision too for a consistent comparison.
@@ -851,6 +952,27 @@ mod cron_tests {
         let hm = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
         // Restart at 07:00:20 with a 15-minute window: a 07:00 trigger is the
         // tick's, not catch-up's; 06:50 is catch-up's.
+        // How far back a start looks: no further than it was away.
+        let utc = |h, m, sec| chrono::Utc.with_ymd_and_hms(2026, 3, 4, h, m, sec).unwrap();
+        let woke = utc(7, 3, 20);
+        assert_eq!(catchup_start(woke, 15, None), Some(utc(6, 48, 0)));
+        assert_eq!(
+            catchup_start(woke, 15, Some(utc(6, 0, 0))),
+            Some(utc(6, 48, 0))
+        );
+        // Last looked at 07:00: "at 07:00" ran then and is not run again.
+        assert_eq!(
+            catchup_start(woke, 15, Some(utc(7, 0, 30))),
+            Some(utc(7, 1, 0))
+        );
+        assert_eq!(catchup_start(woke, 15, Some(utc(7, 2, 50))), None);
+        assert_eq!(catchup_start(woke, 15, Some(utc(7, 3, 5))), None);
+        // A note from the future is no note.
+        assert_eq!(
+            catchup_start(woke, 15, Some(utc(9, 0, 0))),
+            Some(utc(6, 48, 0))
+        );
+
         assert!(!in_catchup_window(hm(7, 0), hm(6, 45), hm(7, 0)));
         assert!(times_match(hm(7, 0), hm(7, 0)));
         assert!(in_catchup_window(hm(6, 50), hm(6, 45), hm(7, 0)));

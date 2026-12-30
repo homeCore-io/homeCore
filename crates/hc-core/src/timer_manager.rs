@@ -659,6 +659,10 @@ impl TimerManager {
             .cloned()
             .collect();
         let remaining = current.get("remaining_secs").and_then(|v| v.as_u64());
+        // Nothing changed (a cancel on a timer already cancelled): no event.
+        if changed.is_empty() {
+            return Ok(());
+        }
 
         let _ = self.pub_bus.publish(Event::DeviceStateChanged {
             timestamp: Utc::now(),
@@ -896,6 +900,24 @@ mod tests {
 
     /// A start for a timer that isn't there started a task anyway, which
     /// held a handle and later fired at nothing.
+    /// Writing the state a timer already has is no change, and no event.
+    #[tokio::test]
+    async fn a_state_written_again_is_not_announced() {
+        let m = manager().await;
+        let set = || {
+            m.set_state(
+                "core.timer_tea",
+                "cancelled",
+                None,
+                DeviceChange::homecore("test"),
+            )
+        };
+        set().await.unwrap();
+        let mut rx = m.pub_bus.subscribe();
+        set().await.unwrap();
+        assert!(rx.try_recv().is_err(), "an unchanged timer was announced");
+    }
+
     #[tokio::test]
     async fn a_start_for_no_such_timer_starts_nothing() {
         let m = manager().await;

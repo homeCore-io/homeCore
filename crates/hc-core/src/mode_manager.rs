@@ -717,6 +717,12 @@ impl ModeManager {
             });
         }
 
+        // Nothing changed, nothing to say. Every sun mode is written again at
+        // each sunrise, sunset and start; announcing those made a rule on
+        // "the night mode changed" (no attribute named) run again each time.
+        if changed.is_empty() {
+            return Ok(());
+        }
         let _ = self.pub_bus.publish(Event::DeviceStateChanged {
             timestamp: chrono::Utc::now(),
             device_id: mode.id.clone(),

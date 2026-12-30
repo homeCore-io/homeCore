@@ -12274,7 +12274,7 @@ components:
         | `plugin_refused` | `plugin_id`, `what`, `owner` (a plugin refused another's device or a topic it may not use; `plugins:read`) |
         | `system_alert` | `severity`, `message` |
         | `alert_raised` | `alert` (an `Alert`), `update` |
-        | `alert_cleared` | `alert_id`, `device_id`, `alert` |
+        | `alert_cleared` | `alert_id`, `device_id`, `alert`, `reason` (`ignored` or `rule_off` when the alert was hidden rather than ended; absent otherwise) |
         | `alert_acknowledged` | `alert` |
         | `custom` | `event_type`, `payload` |
       properties:
