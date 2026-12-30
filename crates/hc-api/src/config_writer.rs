@@ -49,11 +49,133 @@ pub fn plugin_install_lock() -> &'static tokio::sync::Mutex<()> {
     &LOCK
 }
 
+/// How long [`lock_plugin_config_file`] waits for the plugin. An edit holds
+/// the lock for one read and one write; longer means a holder that is stuck,
+/// and a save must not hang on it.
+const CONFIG_FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The lock file for the plugin config at `config`: `.<file name>.lock`
+/// beside it. The plugin SDKs use the same name (`config_file.rs` in the Rust
+/// SDK); change them together.
+pub fn plugin_config_lock_path(config: &Path) -> std::path::PathBuf {
+    let name = config
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    config.with_file_name(format!(".{name}.lock"))
+}
+
+/// Held with [`plugin_config_lock`] from reading a plugin's config file to
+/// writing it back; dropping it lets the plugin in.
+#[must_use = "the lock is let go when this is dropped: keep it until the file is written"]
+pub struct PluginConfigFileLock {
+    /// The open lock file, when the lock was taken; closing it releases it.
+    file: Option<std::fs::File>,
+}
+
+impl PluginConfigFileLock {
+    /// Whether the lock was taken; `false` after the logged fallback.
+    pub fn held(&self) -> bool {
+        self.file.is_some()
+    }
+}
+
+impl Drop for PluginConfigFileLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            if let Err(e) = file.unlock() {
+                // Closing the file, next, releases it in any case.
+                tracing::warn!(
+                    error = %e,
+                    "Could not release the lock on a plugin's config file ({e}); it is released as the lock file is closed, so nothing waits on it"
+                );
+            }
+        }
+    }
+}
+
+/// Take the lock a plugin takes when it rewrites its own config file.
+///
+/// [`plugin_config_lock`] keeps homeCore's own edits apart, but it is in this
+/// process only. A plugin that saves to its own file (hc-thermostat keeps each
+/// setpoint there) read it and wrote it whole in another process: at the same
+/// moment as a save here, whichever wrote last put back the other's old
+/// values. Both sides now hold an advisory lock on a file beside the config
+/// from the read to the write. Take it after [`plugin_config_lock`], never
+/// before, and never hold it across a wait.
+///
+/// Never fails: when the lock file can't be made or locked, or the plugin
+/// holds it for more than two seconds, that is logged and the edit goes ahead
+/// without it, as it did before there was a lock.
+pub fn lock_plugin_config_file(config: &Path) -> PluginConfigFileLock {
+    let at = plugin_config_lock_path(config);
+    let opened = (|| {
+        if let Some(parent) = at.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        // Never truncated: the file is only a thing to lock.
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&at)
+    })();
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                path = %config.display(),
+                lock = %at.display(),
+                error = %e,
+                "Could not open the lock file {} for the plugin config {} ({e}). The config is saved without it; if the plugin saves to the same file at this moment, one of the two changes can be lost. Check that the folder can be written",
+                at.display(),
+                config.display()
+            );
+            return PluginConfigFileLock { file: None };
+        }
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return PluginConfigFileLock { file: Some(file) },
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < CONFIG_FILE_LOCK_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tracing::warn!(
+                    path = %config.display(),
+                    lock = %at.display(),
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "The plugin config {} has been locked by its plugin for over {} s, far longer than an edit takes. It is saved without the lock; if the plugin is still writing it, one of the two changes can be lost",
+                    config.display(),
+                    CONFIG_FILE_LOCK_WAIT.as_secs()
+                );
+                return PluginConfigFileLock { file: None };
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                tracing::warn!(
+                    path = %config.display(),
+                    lock = %at.display(),
+                    error = %e,
+                    "Could not lock {} for the plugin config {} ({e}); this file system may not support file locks. The config is saved without it; if the plugin saves to the same file at this moment, one of the two changes can be lost",
+                    at.display(),
+                    config.display()
+                );
+                return PluginConfigFileLock { file: None };
+            }
+        }
+    }
+}
+
 /// Read a plugin's config at `path`, lay `patch` over it by section, and
 /// write it back, as one step no other edit of a plugin's config can land
 /// in the middle of.
 pub fn patch_plugin_config_file(path: &Path, patch: &serde_json::Value) -> Result<()> {
     let _edit = plugin_config_lock();
+    let _file = lock_plugin_config_file(path);
     let current =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let next = apply_section_patch(&current, patch)?;
@@ -488,6 +610,59 @@ mod plugin_config_lock_tests {
             );
         }
         assert_eq!(doc["logging"]["level"].as_str(), Some("info"));
+    }
+
+    /// The Rust SDK pins the same name in `config_file.rs`: a plugin and
+    /// homeCore that lock different files lock nothing.
+    #[test]
+    fn the_lock_file_is_the_one_the_plugin_sdk_uses() {
+        assert_eq!(
+            plugin_config_lock_path(Path::new("/srv/hc/config/plugins/thermostat.toml")),
+            Path::new("/srv/hc/config/plugins/.thermostat.toml.lock")
+        );
+    }
+
+    /// A plugin rewriting its own config (a thermostat's setpoint) while a
+    /// save here was under way: each read the file and wrote it whole, and
+    /// the lock here was in this process only, so one change was lost. Here
+    /// the "plugin" holds the file lock as the SDK does across its read and
+    /// write; the save waits for it and is laid over what the plugin wrote.
+    #[test]
+    fn a_save_waits_for_the_plugin_rewriting_its_own_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin.toml");
+        std::fs::write(
+            &path,
+            "[logging]\nlevel = \"info\"\n\n[heat]\nsetpoint = 18\n",
+        )
+        .unwrap();
+
+        let plugin = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(plugin_config_lock_path(&path))
+            .unwrap();
+        plugin.lock().unwrap();
+        let plugin_read = std::fs::read_to_string(&path).unwrap();
+
+        let save = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let patch = serde_json::json!({ "logging": { "level": "debug" } });
+                patch_plugin_config_file(&path, &patch).unwrap();
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!save.is_finished(), "the save did not wait for the plugin");
+        std::fs::write(&path, plugin_read.replace("setpoint = 18", "setpoint = 21")).unwrap();
+        plugin.unlock().unwrap();
+        save.join().unwrap();
+
+        let doc: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["logging"]["level"].as_str(), Some("debug"));
+        assert_eq!(doc["heat"]["setpoint"].as_integer(), Some(21));
     }
 
     /// An uninstall waits for the install or update that is running.

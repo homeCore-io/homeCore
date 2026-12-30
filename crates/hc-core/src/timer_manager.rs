@@ -669,7 +669,7 @@ impl TimerManager {
         }
         dev.last_seen = Utc::now();
         dev.last_change = Some(change.clone());
-        if let Err(e) = self.state.upsert_device(&dev).await {
+        if let Err(e) = self.state.write_device_state(&dev).await {
             return Err(CmdFailure::internal(format!(
                 "could not save the timer's state: {e}"
             )));
@@ -728,7 +728,7 @@ async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) -> bool
     dev.last_seen = Utc::now();
     let change = DeviceChange::homecore("timer_manager");
     dev.last_change = Some(change.clone());
-    if let Err(e) = state.upsert_device(&dev).await {
+    if let Err(e) = state.write_device_state(&dev).await {
         warn!(%device_id, error = %e, "Timer {device_id} finished but that could not be saved: {e}. Rules still hear it finish; after a restart it may show its old state");
     }
     let device_name = dev.effective_name().to_string();
@@ -778,7 +778,7 @@ async fn reset_for_repeat(device_id: &str, duration_secs: u64, state: &StateStor
     dev.last_seen = Utc::now();
     let change = DeviceChange::homecore("timer_manager");
     dev.last_change = Some(change.clone());
-    if let Err(e) = state.upsert_device(&dev).await {
+    if let Err(e) = state.write_device_state(&dev).await {
         warn!(%device_id, error = %e, "Repeating timer {device_id} started its next round but that could not be saved: {e}. It keeps running; after a restart it may show its old state");
     }
     let device_name = dev.effective_name().to_string();

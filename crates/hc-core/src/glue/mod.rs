@@ -100,7 +100,7 @@ pub(crate) async fn apply_state_update(
     dev.last_seen = Utc::now();
     dev.last_change = Some(change.clone());
 
-    if let Err(e) = state.upsert_device(&dev).await {
+    if let Err(e) = state.write_device_state(&dev).await {
         return Err(CmdFailure::internal(format!(
             "could not save the device's state: {e}"
         )));

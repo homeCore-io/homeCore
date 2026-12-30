@@ -9383,6 +9383,16 @@ paths:
 
         Returns `503` when log streaming is not enabled in `homecore.toml`
         (the ring buffer only exists when the feature is configured).
+
+        **Following the log.** Every line from the ring carries `seq`, a
+        number one greater than the line before it, in the order lines
+        reached homeCore (a plugin's line carries the time the plugin wrote
+        it, so that order is not always the order of the timestamps). Ask
+        with `after_seq=<next_after_seq of the last answer>` to get the lines
+        since, each once. Sequences start again at 1 when homeCore restarts:
+        when `boot_id` differs from the last answer's, discard the answer and
+        ask again with `after_seq=0`. Following by `since` alone misses a
+        line that arrives late and cannot tell two equal lines apart.
       tags: [system]
       security:
         - bearerAuth: []
@@ -9425,16 +9435,28 @@ paths:
           schema:
             type: string
             format: date-time
+        - name: after_seq
+          in: query
+          description: |
+            Only lines whose `seq` is greater than this. With it, `limit`
+            takes the oldest matches instead of the newest, so a reader more
+            than `limit` lines behind pages forward and misses none. Applies
+            together with `since` and the other filters. `400` with
+            `persisted=true` (the lines on disk have no sequence).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
         - name: limit
           in: query
-          description: Maximum number of lines to return, taken from the most recent matches (default 100, capped at 1000)
+          description: Maximum number of lines to return (default 100, capped at 1000), taken from the most recent matches; with `after_seq`, from the oldest
           schema:
             type: integer
             default: 100
             maximum: 1000
       responses:
         "200":
-          description: Matching log lines, chronological (oldest first)
+          description: Matching log lines, in the order they were logged (oldest first)
           content:
             application/json:
               schema:
@@ -9444,6 +9466,30 @@ paths:
                   persisted:
                     type: boolean
                     description: Whether the lines came from disk (`persisted=true`). Added in core 0.1.133.
+                  boot_id:
+                    type: string
+                    description: |
+                      Names this run of homeCore. Sequences start again at 1
+                      after a restart, so a reader holding an `after_seq`
+                      from another `boot_id` must ask again from 0. Absent
+                      with `persisted=true`.
+                  next_after_seq:
+                    type: integer
+                    format: int64
+                    description: |
+                      The `after_seq` to ask with next: the last line
+                      returned when `after_seq` was given and more matches
+                      remain than `limit`, otherwise the sequence of the
+                      newest line homeCore has logged, matching or not.
+                      Absent with `persisted=true`.
+                  dropped:
+                    type: integer
+                    format: int64
+                    description: |
+                      How many lines after `after_seq` had already left the
+                      in-memory ring, whatever the filters: the reader fell
+                      further behind than the ring holds. `0` without
+                      `after_seq`. Absent with `persisted=true`.
                   count:
                     type: integer
                     description: Number of lines in `lines`
@@ -9468,6 +9514,16 @@ paths:
                           type: object
                           additionalProperties: true
                           description: Structured tracing fields; omitted when null
+                        seq:
+                          type: integer
+                          format: int64
+                          description: The line's sequence in this run of homeCore (see `after_seq`). Absent with `persisted=true`.
+        "400":
+          description: "`after_seq` given with `persisted=true`"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -9508,6 +9564,12 @@ paths:
         - `target` — tracing target prefix (`starts_with` match)
         - `plugin_id` — only lines forwarded by this plugin
         - `q` — case-insensitive substring of the message or fields (core 0.1.133)
+
+        **Dropped lines:** a client that reads more slowly than homeCore logs
+        is skipped ahead and the lines in between are not sent. With
+        `notices=true` it is told: a frame `{"type": "lagged", "dropped": N}`
+        (N counted before the filters) where the gap is. Without it every
+        frame is a log line. `GET /logs?after_seq=` reads without gaps.
       parameters:
         - name: token
           in: query
@@ -9539,6 +9601,12 @@ paths:
             type: integer
             default: 50
             maximum: 500
+        - name: notices
+          in: query
+          description: Also send a `{"type": "lagged", "dropped": N}` frame when lines were dropped for this client. Off by default, so every frame is a log line.
+          schema:
+            type: boolean
+            default: false
         - name: client_id
           in: query
           description: Optional per-tab fingerprint; surfaces in `GET /ws/connections`

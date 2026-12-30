@@ -348,6 +348,11 @@ pub struct AppState {
     /// "who may scrape metrics". Empty (default) means the endpoint is locked
     /// down — every caller gets 403.
     pub metrics_whitelist: Arc<Vec<IpNet>>,
+    /// `[auth] trusted_proxies`: the reverse proxies and UI servers whose
+    /// `X-Forwarded-For` names the caller a sign-in is counted under
+    /// (`rate_limit::client_ip`). It grants nothing, and never decides
+    /// `whitelist`. Empty (the default): the header is never read.
+    pub trusted_proxies: Arc<Vec<IpNet>>,
     /// UIDs allowed to connect to the admin UDS listener. Empty = "only the
     /// homecore service UID", which is resolved and added by main.rs at
     /// startup. Checked defensively after filesystem perms so a misconfigured
@@ -961,6 +966,7 @@ impl AppState {
             event_log,
             whitelist: Arc::new(whitelist),
             metrics_whitelist: Arc::new(Vec::new()),
+            trusted_proxies: Arc::new(Vec::new()),
             uds_allowed_uids: Arc::new(std::collections::HashSet::new()),
             refresh_token_expiry_days: 30,
             ended_sessions: Arc::default(),
@@ -1320,6 +1326,13 @@ impl AppState {
         self.metrics_whitelist = Arc::new(allow);
         self
     }
+
+    /// Set `[auth] trusted_proxies` (see [`rate_limit::parse_trusted_proxies`]):
+    /// whose `X-Forwarded-For` the sign-in limit reads its caller from.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpNet>) -> Self {
+        self.trusted_proxies = Arc::new(proxies);
+        self
+    }
 }
 
 /// Build the top-level axum `Router`.
@@ -1335,7 +1348,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         .route("/metrics", get(metrics::metrics_handler))
         .route(
             "/auth/login",
-            post(auth_handlers::login).layer(middleware::from_fn(rate_limit::login_rate_limit)),
+            post(auth_handlers::login).layer(middleware::from_fn_with_state(
+                state.clone(),
+                rate_limit::login_rate_limit,
+            )),
         )
         .route("/auth/refresh", post(auth_handlers::refresh))
         // Holding the refresh token is the proof; no bearer needed.

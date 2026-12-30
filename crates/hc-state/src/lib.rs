@@ -617,6 +617,17 @@ impl StateStore {
         Ok(true)
     }
 
+    /// Write what a known device reports, keeping its name, room and other
+    /// metadata as they stand now; a device not there yet is written whole.
+    /// In memory, like a state report: nothing is waited on. See
+    /// [`DeviceStore::write_state`].
+    pub async fn write_device_state(&self, state: &DeviceState) -> Result<()> {
+        if self.devices.write_state(state) {
+            return Ok(());
+        }
+        self.upsert_device(state).await
+    }
+
     /// Change a device as it stands now and write it: for a person's edit to
     /// a device (its name, room, icon…) or anything else that changes part of
     /// a record. Returns the device as written, `None` if there is none.

@@ -1683,6 +1683,19 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Whose X-Forwarded-For the sign-in limit reads its caller from. It
+    // grants nothing, so ranges are fine here.
+    let trusted_proxies = hc_api::rate_limit::parse_trusted_proxies(&config.auth.trusted_proxies);
+    if !trusted_proxies.is_empty() {
+        info!(
+            count = trusted_proxies.len(),
+            entries = %trusted_proxies.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
+            "[auth] trusted_proxies: sign-in tries through {} are counted per caller, by the \
+             address each reports in X-Forwarded-For",
+            trusted_proxies.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+        );
+    }
+
     // Parse the separate metrics whitelist — same lenient parser as the auth
     // whitelist (CIDR or bare IP). Empty list means /metrics is unreachable.
     let metrics_whitelist: Vec<IpNet> = config
@@ -1865,7 +1878,8 @@ async fn main() -> Result<()> {
         &config.auth.admin_uds.allowed_uids,
     ))
     .with_refresh_token_expiry_days(config.auth.refresh_token_expiry_days)
-    .with_metrics_whitelist(metrics_whitelist);
+    .with_metrics_whitelist(metrics_whitelist)
+    .with_trusted_proxies(trusted_proxies);
 
     // The same notification service the rule executor holds, so a send-test
     // exercises the channel that actually delivers.

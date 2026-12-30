@@ -257,6 +257,18 @@ fn auth() -> Section {
                      Single addresses only (127.0.0.1, ::1): a range is skipped.",
                 ),
         )
+        .field(
+            Field::list("auth.trusted_proxies", "text")
+                .label("Trusted proxies")
+                .help(
+                    "Addresses or ranges (127.0.0.1, 172.18.0.0/16) of the reverse \
+                     proxies and UI servers people sign in through. homeCore reads \
+                     X-Forwarded-For only from these, to count sign-in tries per \
+                     person instead of per proxy. It grants no access. Empty: \
+                     everyone behind one proxy shares its five tries a minute. \
+                     Applies after a restart.",
+                ),
+        )
 }
 
 fn admin_uds() -> Section {

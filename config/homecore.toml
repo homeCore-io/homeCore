@@ -132,6 +132,26 @@ token_expiry_hours = 24
 #   "192.168.1.0/24",    # home LAN
 # ]
 
+# Trusted proxies: the reverse proxies and UI servers people sign in through.
+# Sign-in is limited to five tries a minute per caller. Through the web app's
+# server (or any proxy) every sign-in comes from that server's address, so
+# without this list everyone shares its five tries, and one person's wrong
+# passwords lock everybody out for a minute.
+#
+# homeCore reads the X-Forwarded-For header only from the addresses listed
+# here, and only to count sign-in tries: the caller is the right-most entry
+# that is not itself a trusted proxy. It grants no access and has no effect
+# on `whitelist`. Addresses or CIDR ranges; applies after a restart.
+#
+# List the address homeCore sees the web app's server (and any proxy between
+# it and homeCore) connect from. Only list machines you run: a listed address
+# can name any caller it likes.
+#
+# trusted_proxies = [
+#   "127.0.0.1",         # the web app on this machine
+#   "172.18.0.0/16",     # or its Docker network
+# ]
+
 # ---------------------------------------------------------------------------
 # Storage
 #

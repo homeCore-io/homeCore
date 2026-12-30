@@ -683,19 +683,33 @@ pub struct AlertNotify {
 /// yet: a plugin's alerts come back only once it has started and reported.
 const STANDING_GRACE: Duration = Duration::from_secs(300);
 
+/// The alerts standing, each with when it was raised (unknown for one noted
+/// by a homeCore that kept only the ids, until it is seen again).
+type Standing = BTreeMap<String, Option<DateTime<Utc>>>;
+
+/// The note as written: now each alert's id with when it was raised, and
+/// before that the ids alone.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StandingNote {
+    Timed(Standing),
+    Ids(std::collections::BTreeSet<String>),
+}
+
 /// The alerts noted as standing by an earlier run.
-fn read_standing(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+fn read_standing(path: &std::path::Path) -> Standing {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str(&text) {
-            Ok(ids) => ids,
+            Ok(StandingNote::Timed(standing)) => standing,
+            Ok(StandingNote::Ids(ids)) => ids.into_iter().map(|id| (id, None)).collect(),
             Err(e) => {
-                warn!(file = %path.display(), error = %e, "The note of alerts already sent ({}) can't be read: {e}. Alerts still standing from before this start may be sent once more; the note is rewritten at the next change", path.display());
+                warn!(file = %path.display(), error = %e, "The note of alerts already sent ({}) can't be read: {e}. Alerts still standing from before this start may be sent once more and count their age from this start; the note is rewritten at the next change", path.display());
                 Default::default()
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => {
-            warn!(file = %path.display(), error = %e, "Could not read the note of alerts already sent ({}): {e}. Alerts still standing from before this start may be sent once more", path.display());
+            warn!(file = %path.display(), error = %e, "Could not read the note of alerts already sent ({}): {e}. Alerts still standing from before this start may be sent once more and count their age from this start", path.display());
             Default::default()
         }
     }
@@ -718,6 +732,60 @@ pub struct Memory {
     /// When a rule's state was first seen on a device whose attribute has no
     /// change time recorded.
     held_since: HashMap<String, DateTime<Utc>>,
+}
+
+impl Memory {
+    /// What the run before this one remembered, as far as its note of
+    /// standing alerts says: since when each offline device was offline, and
+    /// since when each alert rule's state held. Both began again at every
+    /// start, so a device offline since yesterday read "offline for 2
+    /// minutes" after a restart, and its alert went away for those minutes.
+    /// An entry whose device is back, or whose state no longer holds, is
+    /// dropped by the first pass like any other.
+    fn remembered(raised: &BTreeMap<String, DateTime<Utc>>) -> Self {
+        let mut memory = Self::default();
+        for (id, at) in raised {
+            if let Some(device_id) = id
+                .strip_prefix(AlertKind::Offline.as_str())
+                .and_then(|rest| rest.strip_prefix(':'))
+            {
+                memory.offline_since.insert(device_id.to_string(), *at);
+            } else if id.starts_with("rule:") {
+                memory.held_since.insert(id.clone(), *at);
+            }
+        }
+        memory
+    }
+}
+
+/// Give an alert standing since before this start the time it was raised
+/// then, the first time it is seen again, when nothing better is known: its
+/// time fell to `now`, as it does for a plugin alert that carries no `since`.
+/// Those began again at every start, so the alert showed as new and "active
+/// for 30 minutes" ran once more half an hour after each restart. A time
+/// that comes from the device or the plugin is left alone: it is the truth,
+/// and may be later than the note's if the alert ended and began again while
+/// homeCore was down. Each remembered time is used once: an alert that
+/// clears and comes back in this run is a new one.
+fn restore_raised(
+    after: &mut BTreeMap<String, Alert>,
+    before: &BTreeMap<String, Alert>,
+    raised: &mut BTreeMap<String, DateTime<Utc>>,
+    now: DateTime<Utc>,
+) {
+    if raised.is_empty() {
+        return;
+    }
+    for (id, alert) in after.iter_mut() {
+        if before.contains_key(id) {
+            continue;
+        }
+        if let Some(at) = raised.remove(id) {
+            if alert.raised_at == now && at < now {
+                alert.raised_at = at;
+            }
+        }
+    }
 }
 
 /// Start the engine. It reads the store, so it needs nothing from before it
@@ -745,7 +813,6 @@ async fn run(
     let mut rx = pub_bus.subscribe();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut memory = Memory::default();
     // Automations a removed device turned off, as of an edit count.
     let mut off_seen: Option<(u64, Vec<RuleOff>)> = None;
     let mut primed = false;
@@ -759,6 +826,13 @@ async fn run(
         .as_deref()
         .map(read_standing)
         .unwrap_or_default();
+    // When each of those was raised, for the first time it is seen again:
+    // kept as long as the alerts themselves are (`STANDING_GRACE`).
+    let mut raised: BTreeMap<String, DateTime<Utc>> = standing
+        .iter()
+        .filter_map(|(id, at)| Some((id.clone(), (*at)?)))
+        .collect();
+    let mut memory = Memory::remembered(&raised);
     let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     if let Some(svc) = notify.service.clone() {
         tokio::spawn(sender(svc, inbox));
@@ -860,6 +934,10 @@ async fn run(
                 after.extend(alerts_for_rules_off(off, &before, now));
             }
         }
+        if started.elapsed() >= STANDING_GRACE {
+            raised.clear();
+        }
+        restore_raised(&mut after, &before, &mut raised, now);
         let unhidden: std::collections::BTreeSet<String> = after.keys().cloned().collect();
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
@@ -877,7 +955,7 @@ async fn run(
         if primed {
             for alert in after
                 .values()
-                .filter(|a| !before.contains_key(&a.id) && !standing.contains(&a.id))
+                .filter(|a| !before.contains_key(&a.id) && !standing.contains_key(&a.id))
             {
                 if let Some(out) = outgoing(&notify, &rules, &topics, &plugins, alert) {
                     let _ = outbox.send(out);
@@ -891,17 +969,24 @@ async fn run(
         // restarted with the leak still there. Clients still get the event.
         let stood: std::collections::BTreeSet<&String> = after
             .keys()
-            .filter(|id| !before.contains_key(*id) && standing.contains(*id))
+            .filter(|id| !before.contains_key(*id) && standing.contains_key(*id))
             .collect();
         let stood: std::collections::BTreeSet<String> = stood.into_iter().cloned().collect();
-        let mut now_standing: std::collections::BTreeSet<String> = after.keys().cloned().collect();
+        // Each with when it was raised, so the run after this one can show
+        // the same age and count "active for" from the same moment.
+        let mut now_standing: Standing = after
+            .iter()
+            .map(|(id, a)| (id.clone(), Some(a.raised_at)))
+            .collect();
         if started.elapsed() < STANDING_GRACE {
-            now_standing.extend(standing.iter().cloned());
+            for (id, at) in &standing {
+                now_standing.entry(id.clone()).or_insert(*at);
+            }
         }
         if now_standing != standing {
             standing = now_standing;
             if let Some(path) = &notify.sent_file {
-                let text = serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into());
+                let text = serde_json::to_string(&standing).unwrap_or_else(|_| "{}".into());
                 if let Err(e) = std::fs::write(path, text) {
                     warn!(file = %path.display(), error = %e, "Could not note the alerts already sent in {}: {e}. Alerts are unaffected now; after a restart, ones still standing may be sent once more. Written again at the next change", path.display());
                 }
@@ -1781,6 +1866,192 @@ mod tests {
                 ("config:glue.toml:three".to_string(), true),
             ])
         );
+    }
+
+    /// When an alert was raised began again at every start for the alerts
+    /// whose time only the engine knew (here one with no time of its own,
+    /// like a plugin alert without a `since`), so each showed as new and
+    /// "active for N minutes" ran again N minutes after every restart. The
+    /// note of standing alerts now carries the time, and the next run takes
+    /// it up and writes it on.
+    #[tokio::test]
+    async fn an_alert_standing_before_a_restart_keeps_when_it_was_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let sent_file = dir.path().join("alerts.sent");
+        std::fs::write(
+            &sent_file,
+            r#"{"config:glue.toml:two":"2026-01-02T03:04:05Z","config:glue.toml:gone":"2026-01-02T03:04:05Z"}"#,
+        )
+        .unwrap();
+        let then: DateTime<Utc> = "2026-01-02T03:04:05Z".parse().unwrap();
+        let handle = AlertsHandle::new();
+        spawn(
+            EventBus::new(64),
+            state,
+            handle.clone(),
+            None,
+            AlertNotify {
+                service: None,
+                channel: None,
+                sent_file: Some(sent_file.clone()),
+            },
+        );
+        let problem = |entry: &str| crate::config_problems::ConfigProblem {
+            file: "glue.toml".into(),
+            entry: entry.into(),
+            what: "helper".into(),
+            problem: "its id is not a timer id".into(),
+            fix: "use core.timer_tea".into(),
+        };
+        let started = Utc::now();
+        handle.set_config_problems("glue.toml", vec![problem("one"), problem("two")]);
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.list().len() != 2 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The one from before keeps its time; the new one is new.
+        assert_eq!(handle.get("config:glue.toml:two").unwrap().raised_at, then);
+        assert!(handle.get("config:glue.toml:one").unwrap().raised_at >= started);
+        // And the note says so for the run after this one.
+        let noted = || -> Standing {
+            serde_json::from_str(&std::fs::read_to_string(&sent_file).unwrap()).unwrap()
+        };
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !noted().contains_key("config:glue.toml:one") && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let noted = noted();
+        assert_eq!(noted["config:glue.toml:two"], Some(then));
+        assert!(noted["config:glue.toml:one"].is_some_and(|at| at >= started));
+        // One not seen yet is kept, with its time, while it may still come back.
+        assert_eq!(noted["config:glue.toml:gone"], Some(then));
+    }
+
+    /// The note written by a homeCore that kept only the ids still reads:
+    /// those alerts are not sent again, they only have no time to restore.
+    #[test]
+    fn the_note_of_standing_alerts_reads_in_both_its_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alerts.sent");
+        assert!(read_standing(&file).is_empty());
+        std::fs::write(&file, r#"["offline:hue.lamp","wet:yolink.sink"]"#).unwrap();
+        assert_eq!(
+            read_standing(&file),
+            BTreeMap::from([
+                ("offline:hue.lamp".to_string(), None),
+                ("wet:yolink.sink".to_string(), None),
+            ])
+        );
+        std::fs::write(
+            &file,
+            r#"{"offline:hue.lamp":"2026-01-02T03:04:05Z","wet:yolink.sink":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_standing(&file),
+            BTreeMap::from([
+                (
+                    "offline:hue.lamp".to_string(),
+                    Some("2026-01-02T03:04:05Z".parse().unwrap())
+                ),
+                ("wet:yolink.sink".to_string(), None),
+            ])
+        );
+        std::fs::write(&file, "not json").unwrap();
+        assert!(read_standing(&file).is_empty());
+    }
+
+    /// Since when a device was offline, and since when a reading was past
+    /// its line, were kept in memory only. After a restart the offline alert
+    /// went away for five minutes and came back as new, and "above for 15
+    /// minutes" counted its minutes again.
+    #[test]
+    fn offline_and_held_alerts_count_from_before_a_restart() {
+        let now = Utc::now();
+        let since = now - Span::hours(3);
+        let mut bridge = device("hue.bridge", json!({}));
+        bridge.available = false;
+        let mut back = device("hue.lamp", json!({}));
+        back.available = true;
+        let freezer = device("freezer", json!({"temperature": -4.0}));
+        let rule = AlertRule {
+            id: "r3".into(),
+            device_ids: vec!["freezer".into()],
+            attribute: "temperature".into(),
+            value: json!(-10),
+            op: AlertOp::Above,
+            state_label: None,
+            after: None,
+            until: None,
+            for_minutes: Some(15),
+            mode: None,
+            mode_on: true,
+            ..garage_rule()
+        };
+        let raised = BTreeMap::from([
+            ("offline:hue.bridge".to_string(), since),
+            ("offline:hue.lamp".to_string(), since),
+            ("rule:r3:freezer".to_string(), since),
+            ("wet:yolink.sink".to_string(), since),
+        ]);
+        let mut memory = Memory::remembered(&raised);
+        let devices = [bridge, back.clone(), freezer];
+        let out = pass(
+            &devices,
+            std::slice::from_ref(&rule),
+            &BTreeMap::new(),
+            now,
+            at(3, 0),
+            &mut memory,
+        );
+        assert_eq!(out["offline:hue.bridge"].raised_at, since);
+        assert_eq!(out["rule:r3:freezer"].raised_at, since);
+        // The lamp came back while homeCore was down: no alert, and if it
+        // drops again its five minutes count from then.
+        assert!(!out.contains_key("offline:hue.lamp"));
+        back.available = false;
+        let out = pass(&[back], &[], &out, now, at(3, 0), &mut memory);
+        assert!(!out.contains_key("offline:hue.lamp"));
+    }
+
+    /// A plugin alert that carries no `since` took the time of the pass that
+    /// first saw it, so it was a new alert after every restart.
+    #[test]
+    fn a_plugin_alert_without_a_since_keeps_its_time_across_a_restart() {
+        let devices = [wled("wled_1")];
+        let now = Utc::now();
+        let then = now - Span::hours(2);
+        let told = now - Span::minutes(40);
+        let mut timed = PluginAlert::new("restarted", "Restarted");
+        timed.key = Some("timed".into());
+        timed.since = Some(told);
+        let p = plugins_saying(
+            "wled_1",
+            "plugin.wled",
+            vec![PluginAlert::new("restarted", "Restarted"), timed],
+        );
+        let plain_id = "plugin:plugin.wled:restarted:wled_1".to_string();
+        let timed_id = format!("{plain_id}:timed");
+        let mut raised = BTreeMap::from([(plain_id.clone(), then), (timed_id.clone(), then)]);
+        let before = BTreeMap::new();
+        let mut after = from_plugins(&devices, &p, &[], &before, now);
+        restore_raised(&mut after, &before, &mut raised, now);
+        assert_eq!(after[&plain_id].raised_at, then);
+        // The plugin's own time is the truth: the alert may have ended and
+        // begun again while homeCore was down.
+        assert_eq!(after[&timed_id].raised_at, told);
+        // Used once: cleared and back in this run, it is a new alert.
+        assert!(raised.is_empty());
+        let later = now + Span::minutes(3);
+        let mut again = from_plugins(&devices, &p, &[], &before, later);
+        restore_raised(&mut again, &before, &mut raised, later);
+        assert_eq!(again[&plain_id].raised_at, later);
     }
 
     /// A provider that does not answer holds up its own message only: the

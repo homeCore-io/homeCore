@@ -574,6 +574,44 @@ mod tests {
         assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
     }
 
+    /// A stopped plugin's own alerts are not shown, so its alert on a notice
+    /// says nothing for it: a notice it still has (the broker hands a kept
+    /// one back after a restart) had no alert at all while its plugin was
+    /// stopped, its own being hidden and health's held back for it.
+    #[test]
+    fn a_stopped_plugin_s_own_alert_does_not_speak_for_its_notice() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.notices.insert(
+            "plugin.hue".into(),
+            vec![PluginNotice::error(
+                "bridge_unreachable_x",
+                "Cannot reach the bridge",
+            )],
+        );
+        p.reported.insert(
+            "hue_x_bridge".into(),
+            Reported {
+                plugin_id: "plugin.hue".into(),
+                alerts: vec![PluginAlert::new("bridge_unreachable", "Unreachable")],
+            },
+        );
+        // Another plugin being stopped changes nothing for this one.
+        p.stopped.insert("plugin.wled".into());
+        assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+
+        p.stopped.insert("plugin.hue".into());
+        let out = alerts(&p, &BTreeMap::new(), now);
+        assert_eq!(
+            out.keys().collect::<Vec<_>>(),
+            ["plugin_health:plugin.hue:bridge_unreachable_x"]
+        );
+
+        // Running again, its own alert is shown and says it.
+        p.stopped.remove("plugin.hue");
+        assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+    }
+
     #[test]
     fn not_running_shows_in_health_but_keeps_its_own_alert() {
         let now = Utc::now();

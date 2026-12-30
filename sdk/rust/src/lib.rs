@@ -29,6 +29,7 @@
 pub use hc_types::config_descriptor;
 
 pub mod api_access;
+pub mod config_file;
 pub mod conformance;
 pub mod device_actions;
 pub mod mqtt_log_layer;
@@ -2488,7 +2489,10 @@ impl PluginClient {
         let stop_signal = stopping::signal();
         tokio::pin!(stop_signal);
         let mut stop_by: Option<tokio::time::Instant> = None;
-        // What a failed connection left unsent, for the next one.
+        // What a failed connection left unsent, for the next one. A stop
+        // asked for while connected needs nothing more for these: rumqttc
+        // sends what is handed back before it reads the client's queue, so
+        // they go out ahead of the goodbye and its DISCONNECT.
         let mut unsent = unsent::Unsent::default();
         loop {
             let event = tokio::select! {
@@ -2506,9 +2510,13 @@ impl PluginClient {
                 _ = tokio::time::sleep_until(stop_by.unwrap_or_else(tokio::time::Instant::now)),
                     if stop_by.is_some() =>
                 {
+                    // What was held from a failed connection used to go
+                    // here without a word.
+                    let waiting = unsent.waiting();
                     warn!(
                         plugin_id = %plugin_id,
-                        "Plugin {plugin_id} could not finish marking its devices offline and disconnecting within 1.8 s of being asked to stop; exiting anyway, as homeCore kills it at 2 s. Devices not yet marked keep their last availability"
+                        unsent = waiting,
+                        "Plugin {plugin_id} could not finish marking its devices offline and disconnecting within 1.8 s of being asked to stop; exiting anyway, as homeCore kills it at 2 s. Devices not yet marked keep their last availability, and {waiting} messages held from a failed connection were not sent again"
                     );
                     std::process::exit(0);
                 }
@@ -2730,6 +2738,16 @@ impl PluginClient {
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = &mut stop_signal, if stop_by.is_none() => {
+                            // What was held for the next connection used
+                            // to go here without a word.
+                            let stranded = unsent.stranded();
+                            if stranded > 0 {
+                                warn!(
+                                    plugin_id = %plugin_id,
+                                    abandoned = stranded,
+                                    "Plugin {plugin_id} was asked to stop while not connected to the broker, with {stranded} messages its last connection failed with still waiting to be sent again. They are given up: homeCore does not get them, and the plugin reports its devices' state afresh when it next starts"
+                                );
+                            }
                             info!(
                                 plugin_id = %plugin_id,
                                 "Plugin {plugin_id} stopped as asked while not connected to the broker, so its devices could not be marked offline"
@@ -3744,7 +3762,18 @@ fn handle_management_cmd(mgmt: &ManagementHandle, cmd: &Value) -> Value {
                                 })
                             }
                         };
-                    toml::to_string_pretty(&toml_val).unwrap_or_default()
+                    // An error here used to be read as an empty config, which
+                    // was then written over the plugin's file.
+                    match toml::to_string_pretty(&toml_val) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            return serde_json::json!({
+                                "request_id": request_id,
+                                "status": "error",
+                                "error": format!("the config can't be written as TOML: {e}"),
+                            })
+                        }
+                    }
                 } else {
                     return serde_json::json!({
                         "request_id": request_id,
@@ -3752,7 +3781,16 @@ fn handle_management_cmd(mgmt: &ManagementHandle, cmd: &Value) -> Value {
                         "error": "missing 'config' field",
                     });
                 };
-                match std::fs::write(path, &config_str) {
+                // With the lock homeCore takes for its own edits of this
+                // file, and moved into place whole: written straight over
+                // the file, this could land between homeCore's read and its
+                // write and be undone, and a reader could see half of it.
+                let path = std::path::Path::new(path);
+                let written = {
+                    let _held = config_file::lock(path);
+                    config_file::write(path, config_str.as_bytes())
+                };
+                match written {
                     Ok(()) => serde_json::json!({
                         "request_id": request_id,
                         "status": "ok",

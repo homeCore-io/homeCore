@@ -302,6 +302,25 @@ impl DeviceStore {
         true
     }
 
+    /// Take in what `state` reports for a known device, in memory like
+    /// [`upsert_state_only`](Self::upsert_state_only), whatever its metadata
+    /// says: the name, room and the rest stay as the record holds them now.
+    /// `false` when there is no such device.
+    ///
+    /// For core's own devices (a timer counting, a helper changing): they
+    /// read the record, change its state and write it back whole. A rename
+    /// landing between the two was written over with the old name.
+    pub fn write_state(&self, state: &DeviceState) -> bool {
+        let mut cache = self.cache.write().unwrap();
+        let Some(current) = cache.get(&state.device_id) else {
+            return false;
+        };
+        let merged = current.with_state_of(state);
+        self.cache_insert(&mut cache, &merged);
+        self.dirty.lock().unwrap().insert(state.device_id.clone());
+        true
+    }
+
     /// Write a device, and say what kind of write it was — so the caller can
     /// announce a new device or changed metadata without a second read.
     ///
@@ -611,6 +630,27 @@ mod seen_tests {
         assert_eq!(store.flush_seen().unwrap(), 1);
         assert_eq!(on_disk(&db, "lamp").last_seen, later);
         assert_eq!(store.flush_seen().unwrap(), 0, "nothing left to write");
+    }
+
+    /// A timer's tick written from a copy read before a rename keeps the rename.
+    #[test]
+    fn a_state_write_keeps_a_rename_made_since_the_device_was_read() {
+        let (_dir, _db, store) = store();
+        let timer = DeviceState::new("core.timer_tea", "Tea", "core.timer");
+        store.upsert(&timer).unwrap();
+        let mut read = store.get("core.timer_tea").unwrap().unwrap();
+        store
+            .update("core.timer_tea", &|d| {
+                d.name_override = Some("Kettle".into())
+            })
+            .unwrap();
+        read.attributes
+            .insert("state".into(), serde_json::json!("running"));
+        assert!(store.write_state(&read));
+        let now = store.get("core.timer_tea").unwrap().unwrap();
+        assert_eq!(now.name_override.as_deref(), Some("Kettle"));
+        assert_eq!(now.attributes["state"], serde_json::json!("running"));
+        assert!(!store.write_state(&DeviceState::new("ghost", "g", "p")));
     }
 
     /// A rename made from a copy read before a state report used to put the

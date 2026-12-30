@@ -508,10 +508,9 @@ pub mod devices {
     }
 
     fn save(path: &str, doc: &DocumentMut) -> Result<()> {
-        let tmp = format!("{path}.tmp");
-        std::fs::write(&tmp, doc.to_string())?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        // Whole or not at all, and the owner's only: it holds a password.
+        plugin_sdk_rs::config_file::write(std::path::Path::new(path), doc.to_string().as_bytes())
+            .with_context(|| format!("writing {path}"))
     }
 
     fn list(doc: &mut DocumentMut) -> &mut ArrayOfTables {
@@ -542,6 +541,9 @@ pub mod devices {
     /// the plugin skips at start): that entry takes `hc_id` and keeps the
     /// rest, so adding it again is how it is put right from the plugin's page.
     pub fn add(path: &str, hc_id: &str, host: &str, name: &str, area: Option<&str>) -> Result<()> {
+        // Held to the save: homeCore saves this file too (Settings), and
+        // whichever wrote second dropped the other's change.
+        let _held = plugin_sdk_rs::config_file::lock(std::path::Path::new(path));
         let mut doc = load(path)?;
         let l = list(&mut doc);
         if find(l, hc_id).is_some() {
@@ -583,6 +585,9 @@ pub mod devices {
         poll_interval_secs: Option<Option<u64>>,
         catalog: Option<Option<&str>>,
     ) -> Result<()> {
+        // Held to the save: homeCore saves this file too (Settings), and
+        // whichever wrote second dropped the other's change.
+        let _held = plugin_sdk_rs::config_file::lock(std::path::Path::new(path));
         let mut doc = load(path)?;
         let l = list(&mut doc);
         let i = find(l, hc_id).with_context(|| format!("no controller is {hc_id}"))?;
@@ -620,6 +625,9 @@ pub mod devices {
 
     /// Stop looking after a controller. Whether it was there.
     pub fn remove(path: &str, hc_id: &str) -> Result<bool> {
+        // Held to the save: homeCore saves this file too (Settings), and
+        // whichever wrote second dropped the other's change.
+        let _held = plugin_sdk_rs::config_file::lock(std::path::Path::new(path));
         let mut doc = load(path)?;
         let l = list(&mut doc);
         let Some(i) = find(l, hc_id) else {

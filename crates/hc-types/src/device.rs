@@ -527,6 +527,20 @@ impl DeviceState {
         }
         metadata(self) == metadata(other)
     }
+
+    /// This record with `report`'s state laid over it: what it reports
+    /// (attributes, availability, when it was heard and changed) from
+    /// `report`, everything a person or a registration set from `self`.
+    pub fn with_state_of(&self, report: &DeviceState) -> DeviceState {
+        let mut out = self.clone();
+        out.available = report.available;
+        out.attributes.clone_from(&report.attributes);
+        out.attributes_changed_at
+            .clone_from(&report.attributes_changed_at);
+        out.last_seen = report.last_seen;
+        out.last_change.clone_from(&report.last_change);
+        out
+    }
 }
 
 /// The derived fields plus `room`. The derive above is `remote = "Self"`, so

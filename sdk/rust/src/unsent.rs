@@ -64,6 +64,24 @@ pub(crate) struct Unsent {
 }
 
 impl Unsent {
+    /// How many publishes are held for a connection that is not there: what
+    /// is lost if the plugin stops now. None once the broker has accepted
+    /// the connection, since rumqttc then sends what is left here before
+    /// anything from the client's queue, a goodbye and its DISCONNECT
+    /// included.
+    pub(crate) fn stranded(&self) -> usize {
+        if self.connected {
+            0
+        } else {
+            self.waiting.len()
+        }
+    }
+
+    /// How many publishes are still to be handed back to rumqttc.
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// Follow one poll of `eventloop`: take its unsent publishes when the
     /// poll failed, and hand one back when the connection is up and rumqttc
     /// is ready for it.
@@ -514,6 +532,38 @@ mod tests {
         }
         unsent.take("plugin.x", &mut pending, None);
         assert_eq!(waiting(&unsent), vec![pair("t/queued", "x")]);
+    }
+
+    /// A plugin asked to stop while it held messages for a connection it did
+    /// not have went without a word about them. The count is what its
+    /// stopping says; with the connection up there is nothing to say, as
+    /// they are sent ahead of the goodbye.
+    #[test]
+    fn what_is_held_with_no_connection_is_counted_as_stranded() {
+        let mut opts = rumqttc::MqttOptions::new("plugin.unsent-test", "127.0.0.1", 1);
+        opts.set_clean_session(true);
+        let mut eventloop = EventLoop::new(opts, 8);
+        let mut unsent = Unsent::default();
+        assert_eq!(unsent.stranded(), 0);
+        eventloop.pending.extend([
+            publish("t/1", "x", false, 1),
+            publish("t/2", "x", false, 0),
+            publish("t/3", "x", false, 0),
+        ]);
+        unsent.after_poll(
+            "plugin.x",
+            &Err(ConnectionError::RequestsDone),
+            &mut eventloop,
+        );
+        assert_eq!(unsent.stranded(), 3);
+
+        let connack = Ok(Event::Incoming(Packet::ConnAck(rumqttc::ConnAck::new(
+            rumqttc::ConnectReturnCode::Success,
+            false,
+        ))));
+        unsent.after_poll("plugin.x", &connack, &mut eventloop);
+        assert_eq!(unsent.stranded(), 0, "connected: they go before a goodbye");
+        assert_eq!(unsent.waiting(), 2, "one is with rumqttc, two to follow");
     }
 
     #[test]

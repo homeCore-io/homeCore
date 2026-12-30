@@ -142,11 +142,13 @@ impl Scheduler {
                     // its message at each start. What was already due when
                     // the run before this one last looked, that run fired.
                     //
-                    // Not covered: an alert whose `raised_at` starts over
-                    // with the process (a device offline, an alert rule on
-                    // "above"/"below", a plugin alert without a `since`) is
-                    // a new alert as far as anything here can tell, and
-                    // fires again once it has lasted its minutes anew.
+                    // That holds for the alerts whose time only the alerts
+                    // engine knows too (a device offline, an alert rule on
+                    // "above"/"below", a plugin alert without a `since`):
+                    // it notes each standing alert's `raised_at` and takes
+                    // it up again at start (`alerts::restore_raised`). Only
+                    // when that note is lost does such an alert start over,
+                    // and fire again once it has lasted its minutes anew.
                     if fired_by_earlier_run(alert.raised_at, *minutes, self.earlier_run) {
                         debug!(rule_id = %rule.id, alert = %alert.id, "Scheduler: AlertActiveFor was due before this start; the run before fired it");
                         continue;

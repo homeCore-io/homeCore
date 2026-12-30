@@ -1261,6 +1261,75 @@ mod tests {
         assert_eq!(guest.attributes.get("on"), Some(&json!(true)));
     }
 
+    /// The loop itself, on a clock that is run forward: waking from its
+    /// minute's sleep with no sun time come, it changes nothing (it used to
+    /// flip the mode whenever its sleep ended, whatever the clock said), and
+    /// once an hour it works every mode out again and puts right one that is
+    /// wrong.
+    #[tokio::test(start_paused = true)]
+    async fn the_mode_loop_leaves_modes_alone_between_sun_times_and_puts_them_right_each_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let manager = ModeManager::new(
+            EventBus::new(64),
+            EventBus::new(64),
+            state.clone(),
+            LocationConfig::default(),
+            dir.path().join("modes.toml"),
+            0,
+        );
+        let running = tokio::spawn(manager.start());
+        let night_is = |state: StateStore| async move {
+            let d = state.get_device(MODE_NIGHT_ID).await.unwrap()?;
+            d.attributes.get("on").and_then(|v| v.as_bool())
+        };
+        // Real time for the store's writes, a millisecond of the test's
+        // clock a turn: far from the loop's minute.
+        let settle = || async {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let mut right = None;
+        for _ in 0..2500 {
+            right = night_is(state.clone()).await;
+            if right.is_some() {
+                break;
+            }
+            settle().await;
+        }
+        let right = right.expect("the loop gives the night mode its state at start");
+
+        // Someone (a write gone wrong, a missed wake) leaves it wrong.
+        let mut d = state.get_device(MODE_NIGHT_ID).await.unwrap().unwrap();
+        d.attributes.insert("on".into(), json!(!right));
+        state.upsert_device(&d).await.unwrap();
+
+        // Thirty wakes later nothing has been touched: no sun time has come
+        // by the real clock, and the hour is not up. (Only a sunrise or
+        // sunset in the very milliseconds this test runs would say otherwise.)
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        settle().await;
+        assert_eq!(night_is(state.clone()).await, Some(!right));
+
+        // Past the hour it is worked out again.
+        tokio::time::sleep(Duration::from_secs(31 * 60)).await;
+        let mut now = None;
+        for _ in 0..2500 {
+            now = night_is(state.clone()).await;
+            if now == Some(right) {
+                break;
+            }
+            settle().await;
+        }
+        assert_eq!(now, Some(right), "put right at the hourly look");
+        running.abort();
+    }
+
     #[test]
     fn replacing_a_mode_keeps_the_others_as_written() {
         let dir = tempfile::tempdir().unwrap();

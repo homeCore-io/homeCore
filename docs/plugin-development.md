@@ -332,6 +332,24 @@ web app draws the form from them, writing only what changed, comments kept.
 homeCore restarts the plugin when its file changes. The template's `config.rs`
 includes the coverage test that stops a new setting from being uneditable.
 
+### A plugin that saves to its own config file
+
+homeCore saves that file too, when someone changes a setting. Two writers
+that each read the file, change it and write it whole lose one of the
+changes. So take the lock both sides use, from your read to your write, and
+write the file whole:
+
+```rust
+let _held = plugin_sdk_rs::config_file::lock(path);
+let mut doc = read(path)?;
+// … change it …
+plugin_sdk_rs::config_file::write(path, doc.to_string().as_bytes())?;
+```
+
+The lock is an advisory one on `.<file name>.lock` beside the config. A
+plugin in another language takes the same lock (`flock`, exclusive) on that
+file; the SDK's `set_config` already does.
+
 ### More than one copy of a plugin
 
 homeCore (0.3.2+) can install a plugin more than once: two hubs, two

@@ -6,6 +6,8 @@
 //!   target=hc_core      Optional target prefix filter
 //!   history=50          Lines of ring-buffer history to send first (max 500)
 //!   q=duplicate         Case-insensitive substring of the message or fields (0.1.133)
+//!   notices=true        Also send `{"type":"lagged","dropped":N}` when this
+//!                       client was too slow and lines were dropped
 
 use crate::metrics::MetricsCollector;
 use crate::ws::{register_connection, send_bounded, WsConnections};
@@ -50,6 +52,11 @@ pub struct LogStreamQuery {
     pub q: Option<String>,
     #[serde(default = "default_history")]
     pub history: usize,
+    /// Also send a notice frame when lines were dropped for this client (see
+    /// [`lagged_notice`]). Asked for, not sent to everyone: the web app
+    /// takes every frame for a log line.
+    #[serde(default)]
+    pub notices: bool,
     /// Optional per-tab fingerprint, mirrors `/events/stream`. Surfaces
     /// in the active-connection registry (OPS-1 piece 3) so an operator
     /// can tell apart simultaneous logs/stream subscribers.
@@ -154,6 +161,7 @@ pub async fn log_stream_handler(
         params.q.as_deref(),
     );
     let history_count = params.history.min(500);
+    let notices = params.notices;
     let client_id = params.client_id.clone();
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
@@ -167,7 +175,7 @@ pub async fn log_stream_handler(
             socket,
             log_stream,
             filter,
-            history_count,
+            (history_count, notices),
             connections,
             client_id,
             ip,
@@ -184,7 +192,7 @@ async fn handle_socket(
     mut socket: WebSocket,
     state: LogStreamState,
     filter: LineFilter,
-    history_count: usize,
+    (history_count, notices): (usize, bool),
     connections: WsConnections,
     client_id: Option<String>,
     ip: IpAddr,
@@ -213,6 +221,7 @@ async fn handle_socket(
     //
     //   history_send_failed — couldn't write a queued line to the socket
     //   event_send_failed   — couldn't write a live broadcast line
+    //   notice_send_failed  — couldn't write a "lines were dropped" notice
     //   send_timeout        — a line took longer than ws::SEND_TIMEOUT to go out
     //   bus_closed          — log broadcast channel closed (server shutdown)
     //   socket_closed       — recv returned None (client went away)
@@ -265,7 +274,21 @@ async fn handle_socket(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            debug!("log_stream: lagged by {n} events");
+                            // Debug, not a warning: a warning is itself a
+                            // line for a stream that is already behind.
+                            debug!(
+                                dropped = n,
+                                notices,
+                                "A log stream client read too slowly and lines were dropped for it; the stream goes on from the oldest line still held"
+                            );
+                            // The client was never told: its log simply had
+                            // a hole in it.
+                            if notices {
+                                let frame = Message::Text(lagged_notice(n).into());
+                                if let Err(reason) = send_bounded(&mut socket, frame, "notice_send_failed").await {
+                                    break 'sock reason;
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break 'sock "bus_closed",
                     }
@@ -281,6 +304,14 @@ async fn handle_socket(
         .ws_disconnects_total
         .with_label_values(&["logs_stream", reason])
         .inc();
+}
+
+/// The frame a `notices=true` client gets when it read too slowly and
+/// `dropped` lines went by unsent (counted before its filters, so at most
+/// that many of the lines it asked for). Told apart from a log line by
+/// `type`, which no line has.
+fn lagged_notice(dropped: u64) -> String {
+    json!({ "type": "lagged", "dropped": dropped }).to_string()
 }
 
 // ── REST log-tail endpoint (OPS-1 piece 2) ──────────────────────────────────
@@ -314,9 +345,17 @@ pub struct LogTailQuery {
     /// Optional RFC3339 timestamp; only lines newer than this are
     /// returned. Useful for incremental polling.
     pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only lines with a sequence greater than this (each line's `seq`):
+    /// the way to follow the log. With it, `limit` takes the oldest matches,
+    /// not the newest, so a reader pages forward and misses none.
+    pub after_seq: Option<u64>,
     /// Maximum number of lines (default 100, cap 1000). Returns the
     /// most recent matching entries.
     pub limit: Option<usize>,
+}
+
+fn bad_request(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
 }
 
 fn forbidden() -> Response {
@@ -346,10 +385,14 @@ fn unavailable(msg: &str) -> Response {
 /// ```text
 /// {
 ///   "count": <usize>,
-///   "lines": [LogLine, ...],  // chronological, oldest first
-///   "persisted": bool
+///   "lines": [LogLine, ...],  // in the order they were logged, oldest first
+///   "persisted": bool,
+///   // from the ring only (see `tail_of_ring`):
+///   "boot_id": <string>, "next_after_seq": <u64>, "dropped": <u64>
 /// }
 /// ```
+/// and each ring line carries its `seq`. `after_seq=N` returns the lines
+/// after sequence N.
 ///
 /// Admins only, as `/logs/stream`. 503 when the log-stream feature isn't
 /// enabled in config (or, for `persisted=true`, when nothing is kept on disk).
@@ -361,7 +404,25 @@ pub async fn list_logs(
     if !claims.is_admin() {
         return forbidden();
     }
+    let filter = LineFilter::new(
+        &params.level,
+        params.target.clone(),
+        params.plugin_id.clone(),
+        params.q.as_deref(),
+    );
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_TAIL_LIMIT)
+        .min(MAX_TAIL_LIMIT);
+
     let snapshot: Vec<LogLine> = if params.persisted {
+        // The lines on disk have no sequence: answering as if `after_seq`
+        // were not there would hand a follower the same lines every time.
+        if params.after_seq.is_some() {
+            return bad_request(
+                "after_seq reads the in-memory log; it cannot be used with persisted=true",
+            );
+        }
         match &state.warn_log {
             Some(w) => {
                 let w = w.clone();
@@ -373,22 +434,21 @@ pub async fn list_logs(
         }
     } else {
         match &state.log_stream {
-            Some(ls) => ring_snapshot(ls),
+            Some(ls) => {
+                let ring = hc_logging::broadcast_layer::sequenced_snapshot(&ls.ring, &ls.tx);
+                return Json(tail_of_ring(
+                    ring,
+                    &filter,
+                    params.since,
+                    params.after_seq,
+                    limit,
+                ))
+                .into_response();
+            }
             None => return unavailable("log streaming not enabled"),
         }
     };
-
-    let filter = LineFilter::new(
-        &params.level,
-        params.target.clone(),
-        params.plugin_id.clone(),
-        params.q.as_deref(),
-    );
     let since = params.since;
-    let limit = params
-        .limit
-        .unwrap_or(DEFAULT_TAIL_LIMIT)
-        .min(MAX_TAIL_LIMIT);
 
     let filtered: Vec<LogLine> = snapshot
         .into_iter()
@@ -406,6 +466,73 @@ pub async fn list_logs(
         "persisted": params.persisted,
     }))
     .into_response()
+}
+
+/// The answer of `GET /logs` from the ring.
+///
+/// Following the log by time (`since`, a few seconds back, skipping what was
+/// seen) lost a line that reached homeCore later than that and showed two
+/// equal lines once. So every line carries its `seq`, and a follower asks
+/// with `after_seq`:
+///
+/// - without `after_seq`, the newest `limit` matches, as ever;
+/// - with it, the *oldest* `limit` matches after that sequence, so a reader
+///   that is more than `limit` behind pages forward and misses none;
+/// - `next_after_seq` is the `after_seq` to ask with next: the last line
+///   returned when there are more to page through, otherwise the newest line
+///   the ring has been given, matching or not;
+/// - `dropped` is how many lines after `after_seq` had already left the ring
+///   (0 without `after_seq`): the reader fell further behind than the ring
+///   holds, and is told so;
+/// - `boot_id` names this run of homeCore. Sequences start again at 1 after
+///   a restart: a reader that sees it change must ask again from 0.
+fn tail_of_ring(
+    ring: hc_logging::broadcast_layer::Sequenced,
+    filter: &LineFilter,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    after_seq: Option<u64>,
+    limit: usize,
+) -> serde_json::Value {
+    let oldest_seq = ring.lines.first().map_or(ring.latest_seq + 1, |(s, _)| *s);
+    let dropped = after_seq.map_or(0, |after| oldest_seq.saturating_sub(after + 1));
+    let mut matching: Vec<(u64, LogLine)> = ring
+        .lines
+        .into_iter()
+        .filter(|(seq, _)| after_seq.is_none_or(|after| *seq > after))
+        .filter(|(_, l)| filter.passes(l))
+        .filter(|(_, l)| since.is_none_or(|t| l.timestamp > t))
+        .collect();
+    let mut next_after_seq = ring.latest_seq;
+    if after_seq.is_some() {
+        if matching.len() > limit {
+            matching.truncate(limit);
+            next_after_seq = matching.last().map_or(next_after_seq, |(seq, _)| *seq);
+        }
+    } else {
+        // "Last N matching": from the tail.
+        let start = matching.len().saturating_sub(limit);
+        matching.drain(..start);
+    }
+    let lines: Vec<serde_json::Value> = matching
+        .into_iter()
+        .map(|(seq, line)| {
+            // A line is always an object; were it not, it goes out as it is
+            // and the reader's time cursor still follows it.
+            let mut v = json!(line);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("seq".into(), json!(seq));
+            }
+            v
+        })
+        .collect();
+    json!({
+        "count": lines.len(),
+        "lines": lines,
+        "persisted": false,
+        "boot_id": ring.boot_id,
+        "next_after_seq": next_after_seq,
+        "dropped": dropped,
+    })
 }
 
 /// The ring, copied under its lock so filtering doesn't block live writers.
@@ -701,6 +828,121 @@ mod tests {
             message: message.into(),
             fields: serde_json::Value::Null,
         }
+    }
+
+    fn ring_of(messages: &[&str]) -> hc_logging::broadcast_layer::Sequenced {
+        // Sequences 11.. : ten lines have already left the ring.
+        hc_logging::broadcast_layer::Sequenced {
+            boot_id: "boot-a".into(),
+            latest_seq: 10 + messages.len() as u64,
+            lines: messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (11 + i as u64, line("INFO", "hc_core", m, 0)))
+                .collect(),
+        }
+    }
+
+    fn all() -> LineFilter {
+        LineFilter::new("info", None, None, None)
+    }
+
+    fn seqs(answer: &serde_json::Value) -> Vec<u64> {
+        answer["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["seq"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// `GET /logs` could only be followed by time, which lost a line that
+    /// arrived late and showed two equal lines once. Lines carry `seq` and
+    /// `after_seq` returns the ones after it, equal or not, whatever their
+    /// timestamps.
+    #[test]
+    fn after_seq_returns_every_later_line_whatever_its_time() {
+        let mut ring = ring_of(&["a", "same", "same", "late"]);
+        // Written by a plugin a minute before it reached homeCore.
+        ring.lines[3].1.timestamp = Utc::now() - Duration::seconds(60);
+        let got = tail_of_ring(ring.clone(), &all(), None, Some(11), 100);
+        assert_eq!(seqs(&got), [12, 13, 14]);
+        assert_eq!(got["lines"][2]["message"], "late");
+        assert_eq!(got["count"], 3);
+        assert_eq!(got["boot_id"], "boot-a");
+        assert_eq!(got["next_after_seq"], 14);
+        assert_eq!(got["dropped"], 0);
+        // Nothing new: nothing back, and the same place to ask from.
+        let got = tail_of_ring(ring.clone(), &all(), None, Some(14), 100);
+        assert_eq!(got["count"], 0);
+        assert_eq!(got["next_after_seq"], 14);
+        // The other filters still apply, and what they pass over is not
+        // asked for again.
+        let only = LineFilter::new("info", None, None, Some("late"));
+        let got = tail_of_ring(ring.clone(), &only, None, Some(0), 100);
+        assert_eq!(seqs(&got), [14]);
+        let none = LineFilter::new("error", None, None, None);
+        let got = tail_of_ring(ring, &none, None, Some(11), 100);
+        assert_eq!(got["count"], 0);
+        assert_eq!(got["next_after_seq"], 14);
+    }
+
+    /// With more new lines than `limit`, the newest were returned and the
+    /// ones before them never were. A follower gets the oldest and is told
+    /// where to ask from next.
+    #[test]
+    fn after_seq_pages_forward_from_the_oldest_line() {
+        let ring = ring_of(&["a", "b", "c", "d", "e"]);
+        let got = tail_of_ring(ring.clone(), &all(), None, Some(11), 2);
+        assert_eq!(seqs(&got), [12, 13]);
+        assert_eq!(got["next_after_seq"], 13);
+        let got = tail_of_ring(ring.clone(), &all(), None, Some(13), 2);
+        assert_eq!(seqs(&got), [14, 15]);
+        assert_eq!(got["next_after_seq"], 15);
+        // Without after_seq the newest are returned, as before, with their
+        // sequences and the place to follow from.
+        let got = tail_of_ring(ring, &all(), None, None, 2);
+        assert_eq!(seqs(&got), [14, 15]);
+        assert_eq!(got["next_after_seq"], 15);
+        assert_eq!(got["dropped"], 0);
+        assert_eq!(got["persisted"], false);
+    }
+
+    /// A reader further behind than the ring reaches got what was left and
+    /// no word that lines were gone.
+    #[test]
+    fn a_reader_behind_the_ring_is_told_how_many_lines_it_lost() {
+        let ring = ring_of(&["a", "b"]);
+        // Has read up to 4: 5..=10 are gone.
+        let got = tail_of_ring(ring.clone(), &all(), None, Some(4), 100);
+        assert_eq!(got["dropped"], 6);
+        assert_eq!(seqs(&got), [11, 12]);
+        // Has read up to 10: nothing lost.
+        assert_eq!(
+            tail_of_ring(ring, &all(), None, Some(10), 100)["dropped"],
+            0
+        );
+        // An empty ring that has had no lines.
+        let empty = hc_logging::broadcast_layer::Sequenced {
+            boot_id: "boot-a".into(),
+            latest_seq: 0,
+            lines: vec![],
+        };
+        let got = tail_of_ring(empty, &all(), None, Some(0), 100);
+        assert_eq!(
+            (got["dropped"].as_u64(), got["count"].as_u64()),
+            (Some(0), Some(0))
+        );
+    }
+
+    /// A slow stream client's log had a hole and nothing said so. The notice
+    /// is not a line: it has a `type`, and none of a line's required names.
+    #[test]
+    fn the_lagged_notice_cannot_be_taken_for_a_log_line() {
+        let notice = lagged_notice(37);
+        let v: serde_json::Value = serde_json::from_str(&notice).unwrap();
+        assert_eq!(v, json!({"type": "lagged", "dropped": 37}));
+        assert!(serde_json::from_str::<LogLine>(&notice).is_err());
     }
 
     #[test]

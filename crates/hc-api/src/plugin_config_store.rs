@@ -116,6 +116,8 @@ impl PluginConfigStore {
 /// one: a reinstall keeps the config it finds. The broker checks a plugin's
 /// login against this same file, so the new password is good at once.
 pub fn ensure_broker_password(path: &Path) -> Result<bool> {
+    let _edit = crate::config_writer::plugin_config_lock();
+    let _file = crate::config_writer::lock_plugin_config_file(path);
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),

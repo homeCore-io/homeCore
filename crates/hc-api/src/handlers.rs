@@ -6760,6 +6760,10 @@ pub async fn install_plugin(
             entry.log_level = crate::configured_log_level(&record.config);
         }
         entry.installed_version = Some(record.version.clone());
+        // Installed again: "its program is missing" no longer holds. A
+        // plugin that is on clears this itself when it starts; one
+        // turned off would keep saying it.
+        entry.notices.retain(|n| n.code != "needs_reinstall");
         entry.enabled = record.enabled;
     }
     // Already supervised (reinstall / upgrade) → Restart relaunches the new
@@ -8083,6 +8087,8 @@ pub async fn put_plugin_config(
         // read the file and wrote it whole, and the first one's change was
         // lost.
         let _edit = crate::config_writer::plugin_config_lock();
+        // And against the plugin itself, which may be saving to this file.
+        let _file = crate::config_writer::lock_plugin_config_file(std::path::Path::new(path));
         let current = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
