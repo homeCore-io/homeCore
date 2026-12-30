@@ -14,9 +14,11 @@ clippy:
         -D warnings \
         -A clippy::type_complexity
 
-# Run tests
+# Run tests as CI does: every test program side by side with cargo-nextest,
+# then the doc tests, which nextest does not run.
 test:
-    cargo test --workspace
+    cargo nextest run --workspace --all-features --no-tests=pass
+    cargo test --workspace --all-features --doc
 
 # Debug build
 build:

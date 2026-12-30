@@ -24,8 +24,17 @@ name: Release
 # lives in ci.yml. What is gone is only the image. Run this workflow by hand —
 # Actions tab, or `gh workflow run release.yml --ref develop` — when a `:dev`
 # image is actually wanted; `docker/compose-dev.yml` pins that tag.
+#
+# The server is compiled on main, not on the tag. A server release is a
+# sixteen-minute compile, and it used to be attempted for the first time
+# after the tag existed. Now a push to main that changes the server's version
+# (which is what a release merge is) compiles the binaries and stores them
+# for that commit; the tag run finds them and only packs and publishes. Tag
+# before that run has finished, or a commit it never saw, and the tag run
+# compiles as before. Nothing is pushed or released from main.
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
       - 'hc-*-v*'
@@ -42,6 +51,14 @@ on:
         required: false
         default: ''
         type: string
+      prebuild:
+        description: >-
+          Compile the server for this commit and store the binaries, as a push
+          to main that bumps its version does. Only a run on main is of use:
+          a tag can read what main stored, nothing else.
+        required: false
+        default: false
+        type: boolean
 
 # contents: write — the reusable workflow's release job creates a GH Release.
 # packages: write — its docker-publish job pushes to ghcr.io. A called workflow
@@ -71,7 +88,18 @@ jobs:
           COMPONENT=core NAME=homecore PREFIX=""
           DISPATCH_PLUGIN="${{ inputs.plugin }}"
 
-          if [ -n "$DISPATCH_PLUGIN" ]; then
+          if [ "${{ inputs.prebuild }}" = "true" ]; then
+            COMPONENT=prebuild
+          elif [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF}" = refs/heads/main ]; then
+            # A push to main: compile ahead only when it changed the server's
+            # version, which a release merge does and nothing else should.
+            COMPONENT=none
+            BEFORE="${{ github.event.before }}"
+            if git fetch -q --depth=1 origin "$BEFORE" 2>/dev/null \
+                && git diff "$BEFORE" HEAD -- homecore/Cargo.toml | grep -qE '^[+-]version *='; then
+              COMPONENT=prebuild
+            fi
+          elif [ -n "$DISPATCH_PLUGIN" ]; then
             # Dispatch dry run. No tag is in flight, so the reusable workflow
             # skips its Release/registry jobs on its own and versions the
             # archive dev-<sha>; nothing here has to suppress them.
@@ -118,6 +146,8 @@ jobs:
     secrets: inherit
     with:
       binary_name: homecore
+      # The binaries main stored for this commit, if it did (see `prebuild`).
+      reuse_build: true
       # The repo root is a pure [workspace]; the binary's [package] lives here.
       version_manifest: homecore/Cargo.toml
       config_example: config/homecore.toml.example
@@ -141,6 +171,20 @@ jobs:
       image_name: hc-core
       dockerfile_name: Dockerfile.core
       docker_context_dir: docker
+
+  # ── The server, compiled ahead of its tag ─────────────────────────────────
+  #
+  # binary_name and extra_binaries must stay the same as `core` above: they
+  # are part of the name the build is stored under.
+  prebuild:
+    needs: resolve
+    if: needs.resolve.outputs.component == 'prebuild'
+    uses: homeCore-io/hc-scripts/.github/workflows/rust-release.yml@main
+    with:
+      binary_name: homecore
+      extra_binaries: hc-cli
+      version_manifest: homecore/Cargo.toml
+      prebuild_only: true
 
   # ── Any plugin ────────────────────────────────────────────────────────────
   #
