@@ -5188,6 +5188,17 @@ pub async fn import_automations(
 
 // ---------- Plugins ----------
 
+/// Who published a plugin, as a person reads it: a source's plugin by its
+/// repo and the source's name, the rest as [`describe_publisher`] says.
+///
+/// [`describe_publisher`]: crate::plugin_install::describe_publisher
+fn publisher_words(s: &AppState, publisher: &str) -> String {
+    match &s.sources {
+        Some(sources) => sources.describe_publisher(publisher),
+        None => crate::plugin_install::describe_publisher(publisher),
+    }
+}
+
 pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
     let hosted_contained = crate::plugin_runtime_handlers::contained_hosted(&s);
@@ -5211,7 +5222,7 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
                 seen["publisher_label"] = json!(if publisher.is_empty() {
                     String::new()
                 } else {
-                    crate::plugin_install::describe_publisher(&publisher)
+                    publisher_words(&s, &publisher)
                 });
                 seen["publisher"] = json!(publisher);
                 with_identity(&mut seen, &r.plugin_id, p, mp);
@@ -6555,6 +6566,9 @@ pub async fn install_plugin(
     // A downloaded temp file must outlive the blocking install that reads it.
     let mut _download_guard: Option<tempfile::NamedTempFile> = None;
     let origin;
+    // Where the package came from, for the answer and so for the audit: the
+    // source's id and name, and the address it was downloaded from.
+    let came_from: (Option<String>, String, Option<String>);
     let archive_path = if let (Some(id), Some(source_id)) = (
         body.get("id").and_then(Value::as_str),
         from_source.as_deref(),
@@ -6633,15 +6647,15 @@ pub async fn install_plugin(
                     source = %source_id,
                     "Did not install {id} from {}: {over} is installed from {}, and an update                      must come from the same source and publisher. Remove {over} first to                      install this one",
                     found.source_name,
-                    crate::plugin_install::describe_publisher(&c.installed)
+                    publisher_words(&s, &c.installed)
                 );
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({
                         "error": format!(
                             "{over} is installed from {}; this one is from {}. An update must                              come from the same source and publisher, so it was not installed.                              Remove {over} first to install this one",
-                            crate::plugin_install::describe_publisher(&c.installed),
-                            crate::plugin_install::describe_publisher(&c.offered)
+                            publisher_words(&s, &c.installed),
+                            publisher_words(&s, &c.offered)
                         ),
                         "code": "other_publisher",
                         "plugin_id": c.id,
@@ -6714,6 +6728,11 @@ pub async fn install_plugin(
         let p = f.path().to_string_lossy().into_owned();
         _download_guard = Some(f);
         origin = found.origin.clone();
+        came_from = (
+            Some(source_id.to_string()),
+            found.source_name.clone(),
+            Some(on_core.url.clone()),
+        );
         p
     } else if let Some(id) = body.get("id").and_then(Value::as_str) {
         let Some(reg) = s.registry.clone() else {
@@ -6991,6 +7010,8 @@ pub async fn install_plugin(
                         "placed_on": runtime_id,
                         "plugin_id": instance,
                         "version": pv.version,
+                        "source_name": crate::sources::OFFICIAL_REGISTRY,
+                        "from": art.url,
                         "interpreter": format!("{} {}", interp.kind, interp.version),
                         "engines": engines
                             .iter()
@@ -7050,6 +7071,11 @@ pub async fn install_plugin(
         _download_guard = Some(f);
         origin = crate::plugin_install::InstallOrigin::registry(id, &art.key_id)
             .with_listed_asks(pv.asks.clone());
+        came_from = (
+            Some(crate::sources::OFFICIAL_ID.to_string()),
+            crate::sources::OFFICIAL_REGISTRY.to_string(),
+            Some(art.url.clone()),
+        );
         p
     } else if let Some(p) = body
         .get("path")
@@ -7057,6 +7083,7 @@ pub async fn install_plugin(
         .filter(|p| !p.trim().is_empty())
     {
         origin = crate::plugin_install::InstallOrigin::local();
+        came_from = (None, "an uploaded package".to_string(), None);
         p.to_string()
     } else {
         return (
@@ -7087,6 +7114,13 @@ pub async fn install_plugin(
                 ),
         )
     };
+
+    // What each plugin runs now, to say which version an update replaced.
+    let ran_before: std::collections::HashMap<String, String> = mp
+        .records()
+        .into_iter()
+        .map(|r| (r.id, r.version))
+        .collect();
 
     // Unpack + copy + write config off the async runtime.
     let ctx_inner = (*ctx).clone();
@@ -7345,6 +7379,9 @@ pub async fn install_plugin(
             "contained": record.contained,
             "asks": { "listen": record.listen, "devices": record.devices },
             "source": crate::sources::source_id_of(&record.source),
+            "source_name": came_from.1,
+            "from": came_from.2,
+            "replaced": ran_before.get(&record.id).filter(|v| **v != record.version),
             "publisher": record.publisher,
             "activated": activated,
             "note": if activated {
@@ -9968,6 +10005,20 @@ fn orphan_suspects<'a>(
     )
 }
 
+/// Is everything homeCore knows of `d` newer than the plugin's count?
+///
+/// A plugin counts its devices when it sends a heartbeat, once a minute as a
+/// rule. A device it adds after that is held by homeCore at once but is not
+/// in the count until the next heartbeat, and for that minute the plugin
+/// looked as if it had dropped as many devices as it had just gained: a
+/// plugin given its first two lights was told both "may be gone" while both
+/// answered. Such a device is left out of the comparison. A device from
+/// before the count whose every value changed since is left out too; that
+/// can only hide an orphan until the next heartbeat, never invent one.
+fn newer_than_count(d: &DeviceState, counted_at: chrono::DateTime<chrono::Utc>) -> bool {
+    d.last_seen > counted_at && d.attributes_changed_at.values().all(|t| *t > counted_at)
+}
+
 /// `GET /api/v1/devices/orphaned`
 ///
 /// An *orphaned* device is one homeCore still holds a registration and retained
@@ -10022,9 +10073,14 @@ pub async fn orphaned_devices(State(s): State<AppState>, _: DevicesRead) -> impl
             continue;
         }
 
+        // No heartbeat, no count to compare with.
+        let Some(counted_at) = plugin.last_heartbeat else {
+            continue;
+        };
         let mut owned: Vec<_> = devices
             .iter()
             .filter(|d| d.plugin_id == plugin.plugin_id)
+            .filter(|d| !newer_than_count(d, counted_at))
             .collect();
 
         let core_holds = owned.len();
@@ -11864,6 +11920,34 @@ token = "TOKEN-TWO"
         let found = orphan_suspects(&mut owned, 2).expect("orphans");
         let ids: Vec<&str> = found.iter().map(|d| d.device_id.as_str()).collect();
         assert_eq!(ids, vec!["ghost_older", "ghost_old"]);
+    }
+
+    #[test]
+    fn a_device_added_after_the_count_is_not_compared_with_it() {
+        let counted_at = Utc::now() - chrono::Duration::seconds(30);
+        // Added ten seconds ago, with its first values: newer than the count.
+        let mut added = device_seen_days_ago("added", 0);
+        added
+            .attributes_changed_at
+            .insert("on".into(), Utc::now() - chrono::Duration::seconds(10));
+        assert!(newer_than_count(&added, counted_at));
+        // Added, and nothing said of it yet.
+        assert!(newer_than_count(
+            &device_seen_days_ago("bare", 0),
+            counted_at
+        ));
+        // From before the count and heard since: it was counted.
+        let mut old = device_seen_days_ago("old", 0);
+        old.attributes_changed_at
+            .insert("on".into(), Utc::now() - chrono::Duration::days(3));
+        old.attributes_changed_at
+            .insert("brightness_pct".into(), Utc::now());
+        assert!(!newer_than_count(&old, counted_at));
+        // Not heard since the count: the one an orphan check is about.
+        assert!(!newer_than_count(
+            &device_seen_days_ago("quiet", 90),
+            counted_at
+        ));
     }
 
     #[test]

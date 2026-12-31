@@ -301,6 +301,14 @@ impl std::error::Error for PublisherConflict {}
 /// (`prod-1`). When other publishers sign their own plugins, the index will
 /// name them, and so will this.
 pub fn describe_publisher(p: &str) -> String {
+    describe_publisher_as(p, None, None)
+}
+
+/// The same, with what the source it came from adds when homeCore still has
+/// that source: its name ("homeCore community plugins") in place of its id,
+/// and the repo as GitHub spells it ("homeCore-io/hc-shelly") in place of
+/// the pin's lowercase.
+pub fn describe_publisher_as(p: &str, source_name: Option<&str>, repo: Option<&str>) -> String {
     match p {
         "local" => "an uploaded package".into(),
         "declared" => "homecore.toml (by hand)".into(),
@@ -312,10 +320,16 @@ pub fn describe_publisher(p: &str) -> String {
             // The community plugins source names a publisher by its repo:
             // `community:dana/hc-shelly`. The repo is what a person knows.
             let who = who.strip_prefix("community:").unwrap_or(who);
+            // Only the spelling may differ: the pin is what is compared.
+            let who = repo.filter(|r| r.eq_ignore_ascii_case(who)).unwrap_or(who);
+            let listed = match source_name.map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) => name.to_string(),
+                None => format!("the source `{source}`"),
+            };
             if who.is_empty() || who == source {
-                format!("the source `{source}`")
+                listed
             } else {
-                format!("{who}, listed by the source `{source}`")
+                format!("{who}, listed in {listed}")
             }
         }
         key => format!("homeCore (registry key `{key}`)"),
@@ -923,6 +937,35 @@ fn make_executable(_p: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_plugins_publisher_reads_as_github_and_the_source_spell_it() {
+        let pin = "community:community:homecore-io/hc-example-plugin";
+        assert_eq!(
+            describe_publisher_as(
+                pin,
+                Some("homeCore community plugins"),
+                Some("homeCore-io/hc-example-plugin")
+            ),
+            "homeCore-io/hc-example-plugin, listed in homeCore community plugins"
+        );
+        // The source is gone: its id, and the pin's own spelling.
+        assert_eq!(
+            describe_publisher(pin),
+            "homecore-io/hc-example-plugin, listed in the source `community`"
+        );
+        // A repo that is not the pinned one is not shown in its place.
+        assert_eq!(
+            describe_publisher_as(pin, Some("Sam's plugins"), Some("mallory/other")),
+            "homecore-io/hc-example-plugin, listed in Sam's plugins"
+        );
+        // A source that names no publisher is the publisher.
+        assert_eq!(
+            describe_publisher_as("sam:sam", Some("Sam's plugins"), None),
+            "Sam's plugins"
+        );
+        assert_eq!(describe_publisher("sam:sam"), "the source `sam`");
+    }
 
     /// The package under its own id.
     fn admit_any(m: &PluginManifest) -> Result<String> {

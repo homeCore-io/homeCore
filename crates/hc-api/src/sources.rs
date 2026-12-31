@@ -47,6 +47,8 @@ use std::time::{Duration, Instant};
 pub const SOURCES_FILE: &str = "sources.json";
 /// The id homeCore's own registry is listed under. No source can take it.
 pub const OFFICIAL_ID: &str = "homecore";
+/// What homeCore's own registry is called where a source is named.
+pub const OFFICIAL_REGISTRY: &str = "homeCore's registry";
 /// Where homeCore's community plugins source is. It is offered, never added by itself.
 pub const COMMUNITY_URL: &str = "https://plugins.homecore.io/index.json";
 /// The key homeCore's community plugins source signs its list with. A list at that
@@ -2265,6 +2267,30 @@ impl Sources {
             p.plugin.icon.clone(),
             p.plugin.icon_dark.clone(),
         ))
+    }
+
+    /// A source plugin's publisher as a person reads it: the repo as the
+    /// source spells it and the source by its name, while homeCore still has
+    /// the source (on or off); else as the pin alone says it.
+    pub fn describe_publisher(&self, pinned: &str) -> String {
+        let Some((source_id, who)) = pinned.split_once(':') else {
+            return crate::plugin_install::describe_publisher(pinned);
+        };
+        let who = who.strip_prefix("community:").unwrap_or(who);
+        let inner = self.inner.lock().unwrap();
+        let name = inner
+            .saved
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .map(|s| s.name.clone());
+        let repo = inner
+            .live
+            .get(source_id)
+            .and_then(|l| l.index.as_ref())
+            .and_then(|i| i.plugins.iter().find(|p| p.repo.eq_ignore_ascii_case(who)))
+            .map(|p| p.repo.clone());
+        crate::plugin_install::describe_publisher_as(pinned, name.as_deref(), repo.as_deref())
     }
 
     /// The source whose entry for `plugin_id` the Catalog shows, if any.

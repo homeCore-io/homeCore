@@ -4490,7 +4490,11 @@ paths:
         `helper.created|updated|deleted`, `mode.created|updated|deleted`,
         `area.created|updated|deleted|devices_set|merged`,
         `scene.created|updated|deleted|imported`, `alert_rule.*`,
-        `plugin.installed|started|stopped|restarted|config_updated|action_run|devices_removed`,
+        `plugin.installed|started|stopped|restarted|config_updated|action_run|devices_removed`
+        (an install's or update's `detail` says what and from where: `version`,
+        `replaced` when it took the place of another version, `source` and
+        `source_name` ("homeCore's registry", a source's name, "an uploaded
+        package") and `from`, the address the package was downloaded from),
         `plugin_runtime.approved|denied|token_issued`,
         `broker.deny_added|deny_removed` (core 0.1.133; `detail.name` says which
         client id and/or address, as in `DenyEntry.label`) and
@@ -6937,6 +6941,11 @@ paths:
         and a plugin that never reports `device_count` would otherwise appear
         entirely orphaned. A plugin claiming *more* devices than homeCore holds is
         mid-registration, not orphaned, and is skipped.
+
+        The plugin's count is as old as its last heartbeat. A device homeCore
+        first heard of after that is left out of the comparison until the
+        next heartbeat counts it, so devices a plugin has just added are
+        never suspects.
 
         Requires the `devices:read` scope.
       tags: [devices]
@@ -13473,7 +13482,11 @@ components:
             configured.
         publisher_label:
           type: string
-          description: The publisher as a person reads it ("homeCore (registry key `prod-1`)", "an uploaded package").
+          description: |
+            The publisher as a person reads it ("homeCore (registry key `prod-1`)",
+            "an uploaded package"). For a plugin from another source, its repo
+            as GitHub spells it and the source by name
+            ("homeCore-io/hc-example-plugin, listed in homeCore community plugins").
         package:
           type: string
           description: |

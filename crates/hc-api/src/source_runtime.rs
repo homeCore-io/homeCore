@@ -704,6 +704,8 @@ pub(crate) async fn install(
                 .map(|e| format!("{} {}", e.kind, e.version))
                 .collect::<Vec<_>>(),
             "source": found.source_id,
+            "source_name": found.source_name,
+            "from": art.url,
             "publisher": found.origin.publisher,
             "contained": contained,
             "asks": found.asks,
