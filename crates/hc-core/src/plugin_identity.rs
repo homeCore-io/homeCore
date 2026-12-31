@@ -282,6 +282,19 @@ mod health_tests {
         }
     }
 
+    /// Uninstalled and installed again, a plugin is a new program: nothing
+    /// of the old one's process is shown for it.
+    #[test]
+    fn a_forgotten_plugin_shows_nothing_of_its_old_process() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.absorb(&heartbeat("aaaa", now));
+        assert_eq!(p.instances["plugin.hue"].latest.pid, Some(1));
+        assert!(p.forget("plugin.hue"));
+        assert!(!p.instances.contains_key("plugin.hue"));
+        assert!(!p.forget("plugin.hue"), "nothing left to forget");
+    }
+
     #[test]
     fn two_copies_make_the_plugin_failing_and_raise_an_alert() {
         let now = Utc::now();

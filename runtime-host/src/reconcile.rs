@@ -411,9 +411,13 @@ impl Reconciler {
 
     async fn converge_one(&mut self, d: &Desired) -> Result<Outcome> {
         if let Some(running) = self.running.get(&d.plugin_id) {
+            // Running as placed, and what it runs on is still here. With its
+            // interpreter or an engine gone it only exits and is started
+            // again: that is put back below, and the plugin restarted.
             if running.key == d.install_key()
                 && running.config == d.config
                 && running.contained == d.contained
+                && self.missing_under(d).is_none()
             {
                 return Ok(Outcome::Unchanged);
             }
@@ -465,6 +469,30 @@ impl Reconciler {
     async fn provision(&self, d: &Desired) -> Result<Installed> {
         let key = d.install_key();
         if install::is_installed(&self.root, &d.plugin_id, &key) {
+            // Its interpreter or an engine may have gone from under it (a
+            // folder deleted, a volume partly restored). The install points
+            // at where those are kept, so fetching them again mends it.
+            if let Some(gone) = self.missing_under(d) {
+                tracing::warn!(
+                    plugin_id = %d.plugin_id,
+                    "{} is installed here, but {gone} it runs on is missing from this runtime's \
+                     folder. Fetching it from homeCore again, then starting the plugin",
+                    d.plugin_id
+                );
+                if let Some(i) = &d.interpreter {
+                    if !install::is_interpreter_installed(&self.root, &i.kind, &i.version) {
+                        self.said(d, InstallStep::Interpreter, Some(i)).await;
+                        self.interpreter(i).await?;
+                    }
+                }
+                for e in &d.engines {
+                    if !install::is_cached(&self.root, install::Cache::Engines, &e.kind, &e.version)
+                    {
+                        self.said(d, InstallStep::Engine, Some(e)).await;
+                        self.engine(e).await?;
+                    }
+                }
+            }
             let installed = install::existing(&self.root, &d.plugin_id, &key)?;
             install::write_config(&installed.config, &d.config)?;
             return Ok(installed);
@@ -519,6 +547,21 @@ impl Reconciler {
             &d.config,
         )
         .await
+    }
+
+    /// The interpreter or engine a placement names that is not in this
+    /// runtime's folder, in words ("the python 3.15.2 interpreter"), or None
+    /// when everything it runs on is here.
+    fn missing_under(&self, d: &Desired) -> Option<String> {
+        if let Some(i) = &d.interpreter {
+            if !install::is_interpreter_installed(&self.root, &i.kind, &i.version) {
+                return Some(format!("the {} {} interpreter", i.kind, i.version));
+            }
+        }
+        d.engines
+            .iter()
+            .find(|e| !install::is_cached(&self.root, install::Cache::Engines, &e.kind, &e.version))
+            .map(|e| format!("the {} {} engine", e.kind, e.version))
     }
 
     /// The interpreter a placement names, unpacked here, fetching it through
@@ -1199,6 +1242,64 @@ mod tests {
             "an engine no install names is removed"
         );
         r.stop_all().await;
+    }
+
+    /// A plugin whose interpreter went from under it is not left running as it
+    /// is, exiting each time it starts: the interpreter is asked for again,
+    /// and the plugin restarted once it is back.
+    #[tokio::test]
+    async fn an_interpreter_gone_from_under_a_plugin_is_fetched_again() {
+        let root = tempfile::tempdir().unwrap();
+        install::install_interpreter(root.path(), "python", "3.13.17", &interpreter_archive())
+            .unwrap();
+        let placed = || on(desired("plugin.t", "0.1.0", "a = 1"), "3.13.17");
+        let key = placed().install_key();
+        install::install_target(
+            root.path(),
+            &interpreter_adapter(),
+            &install::Target {
+                plugin_id: "plugin.t",
+                package: "plugin.t",
+                version: "0.1.0",
+                key: &key,
+                interpreter: Some(
+                    &install::interpreter_dir(root.path(), "python", "3.13.17").unwrap(),
+                ),
+                engines: &[],
+                source: None,
+            },
+            &artifact("plugin.t", "0.1.0"),
+            "a = 1",
+        )
+        .await
+        .expect("first install");
+        let mut r = reconciler(root.path());
+        r.adapter = interpreter_adapter();
+        assert_eq!(r.converge(vec![placed()]).await.started, vec!["plugin.t"]);
+        // Nothing missing: left as it is.
+        let pass = r.converge(vec![placed()]).await;
+        assert!(!pass.changed_anything(), "{pass:?}");
+
+        std::fs::remove_dir_all(
+            install::interpreter_dir(root.path(), "python", "3.13.17").unwrap(),
+        )
+        .unwrap();
+        // homeCore cannot be reached in this test, so asking for it fails:
+        // said, and tried again on the next pass.
+        let pass = r.converge(vec![placed()]).await;
+        assert_eq!(pass.failed.len(), 1, "{pass:?}");
+        assert!(
+            pass.failed[0].1.contains("fetching python 3.13.17"),
+            "{pass:?}"
+        );
+
+        // Put back by hand here, nothing is missing any more and nothing is
+        // asked for. (A fetch that works restarts the plugin in its own pass.)
+        install::install_interpreter(root.path(), "python", "3.13.17", &interpreter_archive())
+            .unwrap();
+        let pass = r.converge(vec![placed()]).await;
+        assert!(pass.failed.is_empty(), "{pass:?}");
+        assert!(!pass.changed_anything(), "{pass:?}");
     }
 
     /// An interpreter update is a new environment beside the old one, made from

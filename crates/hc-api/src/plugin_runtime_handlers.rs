@@ -907,7 +907,14 @@ pub fn place_on_runtime(
             before.uncontained_by,
             before.uncontained_at,
         ),
-        Ok(None) => (from.is_some(), String::new(), String::new()),
+        Ok(None) => {
+            // Placed afresh: a new program, not the one last heard from
+            // under this id.
+            if let Some(alerts) = &state.alerts {
+                alerts.forget_plugin(plugin_id);
+            }
+            (from.is_some(), String::new(), String::new())
+        }
         Err(e) => anyhow::bail!(
             "could not read whether {plugin_id} runs contained, so it was not placed: {e}"
         ),

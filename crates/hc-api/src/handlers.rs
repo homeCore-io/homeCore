@@ -5984,6 +5984,11 @@ pub async fn deregister_plugin(
     // 3. Drop from the registry + clear learned state + retained topic.
     let removed_record = s.plugins.write().await.remove(&id);
     let removed = removed_record.is_some();
+    // What was heard from its process goes with it: installed again, it is
+    // a new program.
+    if let Some(alerts) = &s.alerts {
+        alerts.forget_plugin(&id);
+    }
     // Its supervisor says "stopped" only while the record exists, and it
     // is gone now; said here instead, or a plugin removed while down kept
     // its "isn't running" alert until core restarted.
