@@ -3687,11 +3687,30 @@ paths:
         `no_build` and `needs_newer_core` (422); `official_unreadable`,
         `download_failed`, and the store's own problem (`bad_signature`,
         `key_changed`, `rolled_back`, `unreachable`, `bad_index`) 502. A
-        store's plugin is installed contained, runs on homeCore's own
-        computer (never on a plugin runtime), may ask for no more than the
+        store's plugin is installed contained, may ask for no more than the
         index listed for that version, and is pinned to its store and
         publisher (`publisher`, such as `community:dana/hc-shelly`): the
         answer carries `store` and `publisher`.
+
+        A store's plugin runs on homeCore's own computer when the version
+        has a package for it, else **on a plugin runtime** (a `runtime`
+        build for an interpreter homeCore's own registry has). homeCore
+        downloads the package from the store's allowed hosts, checks it
+        against the signed index and reads it before anything is placed;
+        the runtime is handed those bytes and never an address. The answer
+        is then 202 with `placed_on`, `runtime` (`{id, name, kind}`),
+        `plugin_id`, `version`, `interpreter`, `engines`, `store`,
+        `publisher`, `contained: true` and `asks`. Its `risk_not_accepted`
+        answer names the runtime (`risk.runs_on`). More codes there:
+        `no_runtime` (422; `needs` lists the runtime kinds, none of which is
+        added and connected on a matching platform), `choose_runtime` (409;
+        `runtimes` lists the ids, send `runtime_id`), `runs_elsewhere` (409;
+        installed on homeCore and this version only runs on a runtime, or
+        the other way round), `bad_package` (422; the package is not what
+        the index listed: another plugin, version, runtime, series or
+        architecture, a `binary` of its own, an entry point outside itself,
+        more asked than listed, something to build, or a file outside
+        itself), `topics` and `no_engine` (409), `store_error` (500).
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3886,14 +3905,19 @@ paths:
         `closed`), `license`, `contact`, `listed`, `asks` (`{devices,
         listen}` of the newest version), `withdrawn` (`{reason, date}` or
         null) and `withdrawn_versions`. `versions` holds only the versions
-        this computer can install: not withdrawn, with a package for its
-        platform.
+        this house can install: not withdrawn, with a package for this
+        computer or one for a plugin runtime on an interpreter homeCore has,
+        and of each only those packages. `runs` says where the newest
+        version can run: `{native, runtimes: [{kind, series, platform, arch,
+        engines}]}`. An entry that needs a runtime nobody has added is still
+        listed; installing it answers `no_runtime`.
 
         `hidden` lists what a store offers and the Catalog does not show,
         each `{id, name, store, code, reason}`: `official_id` (homeCore's own
         registry has a plugin with that id, which wins), `other_store` (a
         store added earlier has it; the first added wins) and `no_build` (no
-        version for this computer).
+        version for this computer, nor for a plugin runtime on an
+        interpreter homeCore has).
 
         `stores` names each source with its `status` (`ok`, `off`,
         `problem`, `stale`, `not_read`) and `problem` (`{code, message,
@@ -8058,6 +8082,73 @@ paths:
                             kind: { type: string, example: python }
                             version: { type: string, example: 3.13.18 }
                             sha256: { type: string }
+                        contained:
+                          type: boolean
+                          description: Whether to keep it to its own folder.
+                        store:
+                          type: boolean
+                          description: |
+                            From a store, not homeCore's registry. The runtime
+                            then unpacks it strictly, runs it only on the
+                            interpreter named here, and allows it `asks` and
+                            nothing its own package says. Since core 0.3.25.
+                        asks:
+                          type: [object, "null"]
+                          description: What a store's plugin may have beyond its folder, from the store's signed index.
+                          properties:
+                            listen: { type: array, items: { type: integer } }
+                            devices: { type: array, items: { type: string } }
+        "404":
+          description: Unknown runtime, or the key does not match
+
+  /plugin-runtimes/{id}/containment:
+    post:
+      operationId: reportPluginRuntimeContainment
+      summary: A runtime says what containment is in force for its plugins
+      description: |
+        Sent whole by the runtime whenever it changes and at each check-in:
+        one entry per plugin it runs or refused to run. homeCore keeps the
+        last report in memory and shows it on each placed plugin
+        (`contained`, `containment`, a `cannot_contain` notice). Entries for
+        plugins not placed on this runtime are ignored. Authenticated by the
+        runtime's own secret. Since core 0.3.25; a runtime that gets 404 or
+        405 from an older homeCore stops sending.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plugins]
+              properties:
+                plugins:
+                  type: array
+                  items:
+                    type: object
+                    required: [plugin_id, contained]
+                    properties:
+                      plugin_id: { type: string }
+                      contained: { type: boolean }
+                      in_force:
+                        type: [object, "null"]
+                        description: What its running process is held to; absent when not contained or not started.
+                        properties:
+                          files: { type: boolean }
+                          listening: { type: boolean }
+                      refused:
+                        type: [string, "null"]
+                        description: Why the runtime could not contain it and did not start it.
+      responses:
+        "204":
+          description: Kept
         "404":
           description: Unknown runtime, or the key does not match
 
@@ -13434,9 +13525,20 @@ components:
             it off or on with `PATCH /plugins/{id}`. A contained plugin that
             cannot be contained on this machine is not started and carries a
             `cannot_contain` notice. For a plugin on a plugin runtime this is
-            its placement's setting, off by default, and the runtime
-            enforces it; `containment` and `asks` are then not known here.
-            Since core 0.3.25.
+            its placement's setting (off by default, on for a store's
+            plugin) and the runtime enforces it and reports back:
+            `containment` is what the runtime last said is in force, `null`
+            until it has, and a `cannot_contain` notice says the runtime
+            could not contain it and did not start it. Since core 0.3.25.
+        runtime:
+          description: |
+            The plugin runtime it is placed on, `{id, name, kind}`; absent
+            when homeCore runs it. Since core 0.3.25.
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            kind: { type: string, example: node }
         containment:
           description: |
             What is enforced for the run that last started, on this

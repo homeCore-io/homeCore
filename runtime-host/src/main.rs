@@ -22,6 +22,8 @@ mod logs;
 mod page;
 mod plugin;
 mod reconcile;
+#[cfg(test)]
+mod store_plugins;
 mod supervisor;
 
 use anyhow::{Context, Result};
@@ -352,6 +354,10 @@ async fn run(
         core_client::CoreClient::new(shared.http.clone(), &key.url, &key.runtime_id, &key.secret);
     let crash_notices = notices.clone();
     let crash_shared = shared.clone();
+    // How each hosted plugin is contained, told to homeCore when it changes
+    // and at every poll besides: homeCore keeps it in memory, so one that
+    // restarted is told again.
+    let contain_states = std::sync::Arc::new(reconcile::ContainStates::default());
     let mut reconciler = reconcile::Reconciler::new(
         shared.data_dir.clone(),
         adapter,
@@ -374,7 +380,8 @@ async fn run(
     .with_contain_reporter({
         let notices = notices.clone();
         move |plugin_id, why| report_cannot_contain(&notices, plugin_id, why)
-    });
+    })
+    .with_contain_states(contain_states.clone());
     let checkin =
         core_client::CoreClient::new(shared.http.clone(), &key.url, &key.runtime_id, &key.secret);
 
@@ -384,6 +391,27 @@ async fn run(
             .unwrap_or(30)
             .max(5),
     );
+
+    // Telling homeCore how the plugins here are contained: when it changes,
+    // and at every poll. A failure is logged there and tried again.
+    tokio::spawn({
+        let states = contain_states.clone();
+        let teller = core_client::CoreClient::new(
+            shared.http.clone(),
+            &key.url,
+            &key.runtime_id,
+            &key.secret,
+        );
+        async move {
+            loop {
+                tokio::select! {
+                    _ = states.changed() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                teller.containment(&states.all()).await;
+            }
+        }
+    });
 
     // Converge, forever. Core holds the desired state and this is the loop that
     // catches up with it, including everything that happened while the

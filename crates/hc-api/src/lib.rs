@@ -64,8 +64,11 @@ pub mod registry;
 pub mod room_lights_handlers;
 pub mod rotation_handlers;
 pub mod rule_file_store;
+pub mod store_runtime;
 pub mod stores;
 pub mod streaming;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod topic_access;
 pub mod ws;
 
@@ -1479,6 +1482,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         .route(
             "/plugin-runtimes/{id}/progress",
             post(plugin_runtime_handlers::report_install_progress),
+        )
+        .route(
+            "/plugin-runtimes/{id}/containment",
+            post(plugin_runtime_handlers::report_containment),
         )
         .route(
             "/plugin-runtimes/{id}/artifacts/{plugin_id}",

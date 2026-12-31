@@ -63,6 +63,9 @@ pub struct Contain {
     /// Told why when it cannot be contained (it is then not started), and
     /// `None` once it can.
     pub on_refused: std::sync::Arc<dyn Fn(&str, Option<&str>) + Send + Sync>,
+    /// Told what is in force once a run has started under the rules, and
+    /// not before: `(files, listening)`.
+    pub on_applied: std::sync::Arc<dyn Fn(&str, bool, bool) + Send + Sync>,
 }
 
 impl Contain {
@@ -193,6 +196,11 @@ async fn supervise_with<F>(
             .spawn()
         {
             Ok(mut c) => {
+                // What is in force is said once a run has started under it.
+                if let (Some(contain), Some(sandbox)) = (&entry.contain, &sandbox) {
+                    let applied = sandbox.applied();
+                    (contain.on_applied)(&entry.plugin_id, applied.files, applied.listening);
+                }
                 // Its output goes to the container log, prefixed with its id so
                 // two plugins can be told apart, and to the runtime's page.
                 if let Some(out) = c.stdout.take() {

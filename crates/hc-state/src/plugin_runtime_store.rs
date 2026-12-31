@@ -119,6 +119,32 @@ pub struct PlacementRecord {
     /// was containment, and until an admin turns it on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contained: bool,
+    /// Where it came from, when that is not homeCore's own registry:
+    /// `store:<id>`. Its package is then served from that store and no other.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Who published it, as the store's signed index said when it was placed
+    /// (`<store>:<publisher>`). An update must come from the same. Empty for
+    /// one from homeCore's own registry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publisher: String,
+    /// What the store's signed index said it asks for beyond its own folder,
+    /// which is what the person installing it agreed to. Its runtime gives it
+    /// these and no more, whatever its package says. None for one from
+    /// homeCore's own registry, whose package says for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<PlacedAsks>,
+}
+
+/// What a placed plugin may have beyond its own folder when it runs contained.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedAsks {
+    /// TCP ports it listens on.
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    /// Device files it opens (`/dev/ttyUSB0`).
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 impl PlacementRecord {
@@ -387,6 +413,9 @@ mod tests {
             engines: Vec::new(),
             topics: Vec::new(),
             contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
         }
     }
 

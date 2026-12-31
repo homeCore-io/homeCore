@@ -373,6 +373,9 @@ pub struct Target<'a> {
     pub interpreter: Option<&'a Path>,
     /// Its unpacked engines, each as its kind and directory.
     pub engines: &'a [(String, PathBuf)],
+    /// From a store: what homeCore says it may ask for. Its package is then
+    /// held to the strict rules ([`check_store_package`]).
+    pub store: Option<&'a hc_api_types::plugin_runtimes::PlacedAsks>,
 }
 
 /// The directory name for a plugin version on an interpreter, with its
@@ -408,6 +411,7 @@ pub async fn install(
         key: version,
         interpreter: None,
         engines: &[],
+        store: None,
     };
     install_target(root, adapter, &target, artifact, config).await
 }
@@ -452,7 +456,15 @@ async fn install_into(
     let (plugin_id, version) = (target.plugin_id, target.version);
     let pkg = dir.join("pkg");
     std::fs::create_dir_all(&pkg).with_context(|| format!("creating {}", pkg.display()))?;
-    unpack_tar_zst(artifact, &pkg)?;
+    // A store's package runs only on the interpreter homeCore named: never
+    // on one this image, or the package, happens to bring.
+    if target.store.is_some() && target.interpreter.is_none() {
+        bail!(
+            "homeCore placed {plugin_id} from a store without naming the interpreter it runs \
+             on; a store's plugin runs only on one of homeCore's own, so it is not installed"
+        );
+    }
+    unpack(artifact, &pkg, target.store.is_some())?;
     // Kept so an interpreter update can make a new environment from the same
     // package without downloading it again.
     std::fs::write(dir.join("artifact.tar.zst"), artifact)
@@ -472,6 +484,9 @@ async fn install_into(
         );
     }
 
+    if let Some(asks) = target.store {
+        check_store_package(&pkg, &manifest, asks)?;
+    }
     let env = dir.join("env");
     let mut vars: HashMap<&str, String> = HashMap::from([
         ("env", env.display().to_string()),
@@ -668,6 +683,14 @@ fn find_wheel(wheelhouse: &Path, package: &str) -> Result<PathBuf> {
 }
 
 fn unpack_tar_zst(bytes: &[u8], dest: &Path) -> Result<()> {
+    unpack(bytes, dest, false)
+}
+
+/// Unpack an archive. `strict` is for a package from a store: only files,
+/// folders and links that point inside the package, with no special bits.
+/// homeCore read the package the same way before it sent it; this is the
+/// runtime not taking that on trust.
+fn unpack(bytes: &[u8], dest: &Path, strict: bool) -> Result<()> {
     let decoder =
         zstd::stream::read::Decoder::new(bytes).context("initialising the zstd decoder")?;
     let mut tar = tar::Archive::new(decoder);
@@ -681,7 +704,108 @@ fn unpack_tar_zst(bytes: &[u8], dest: &Path) -> Result<()> {
         {
             bail!("artifact entry escapes its root: {}", path.display());
         }
+        if strict {
+            let kind = entry.header().entry_type();
+            if kind.is_symlink() || kind.is_hard_link() {
+                let target = entry
+                    .link_name()?
+                    .with_context(|| format!("the link {} points at nothing", path.display()))?
+                    .into_owned();
+                let from = if kind.is_hard_link() {
+                    Path::new("")
+                } else {
+                    path.as_path()
+                };
+                if !hc_api_types::plugin_runtimes::link_stays_inside(from, &target) {
+                    bail!(
+                        "the package has a link that points outside itself ({} to {}), so it \
+                         is not installed",
+                        path.display(),
+                        target.display()
+                    );
+                }
+            } else if !kind.is_file() && !kind.is_dir() {
+                bail!(
+                    "the package has something that is not a file, a folder or a link ({}), \
+                     so it is not installed",
+                    path.display()
+                );
+            }
+            // No set-user-id, set-group-id or sticky bits.
+            if let Ok(mode) = entry.header().mode() {
+                if mode & 0o7000 != 0 {
+                    bail!(
+                        "the package has a file with special permission bits ({}), so it is \
+                         not installed",
+                        path.display()
+                    );
+                }
+            }
+        }
         entry.unpack_in(dest)?;
+    }
+    Ok(())
+}
+
+/// Hold an unpacked package from a store to what homeCore said of it.
+///
+/// - Its entry point is a module or a file in the package, never an option
+///   or a path out of it: it becomes part of the command that starts it.
+/// - It asks for no more than homeCore listed.
+/// - Its `wheelhouse/`, when it has one, holds wheels and nothing else:
+///   anything else is something the install step would build, and building
+///   runs the package's own code here, outside containment.
+fn check_store_package(
+    pkg: &Path,
+    manifest: &Manifest,
+    asks: &hc_api_types::plugin_runtimes::PlacedAsks,
+) -> Result<()> {
+    if !hc_api_types::plugin_runtimes::entrypoint_ok(&manifest.entrypoint) {
+        bail!(
+            "its entry point {:?} is not a module or a file in the package, so it is not \
+             installed",
+            manifest.entrypoint
+        );
+    }
+    let more: Vec<String> = manifest
+        .listen
+        .iter()
+        .filter(|p| !asks.listen.contains(p))
+        .map(|p| format!("port {p}"))
+        .chain(
+            manifest
+                .devices
+                .iter()
+                .filter(|d| !asks.devices.contains(d))
+                .cloned(),
+        )
+        .collect();
+    if !more.is_empty() {
+        bail!(
+            "the package asks for more than homeCore said it may have ({}), so it is not \
+             installed",
+            more.join(", ")
+        );
+    }
+    let wheelhouse = pkg.join("wheelhouse");
+    if wheelhouse.is_dir() {
+        for entry in std::fs::read_dir(&wheelhouse)
+            .with_context(|| format!("reading {}", wheelhouse.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let wheel = name.ends_with(".whl")
+                && entry
+                    .file_type()
+                    .with_context(|| format!("reading {name} in the wheelhouse"))?
+                    .is_file();
+            if !wheel {
+                bail!(
+                    "wheelhouse/ holds {name}, which is not a wheel; nothing is built on a \
+                     runtime, so it is not installed"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -791,6 +915,203 @@ package    = "hc-foo"
         ])
     }
 
+    /// An archive with links and other things a plain file list cannot say.
+    fn odd_artifact(
+        build: impl FnOnce(&mut tar::Builder<&mut zstd::stream::write::Encoder<'static, Vec<u8>>>),
+    ) -> Vec<u8> {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        {
+            let mut builder = tar::Builder::new(&mut enc);
+            let manifest = plugin_toml("plugin.foo", "0.2.1");
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "plugin.toml", manifest.as_slice())
+                .unwrap();
+            build(&mut builder);
+            builder.finish().unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    /// Install `artifact` as a store's plugin that may have `asks`, on an
+    /// interpreter folder that exists. The error, when it is refused.
+    async fn install_from_store(
+        artifact: &[u8],
+        asks: &hc_api_types::plugin_runtimes::PlacedAsks,
+        interpreter: bool,
+    ) -> Result<Installed> {
+        let root = tempfile::tempdir().unwrap();
+        let interp = root.path().join("interpreters/python-3.13.18");
+        std::fs::create_dir_all(&interp).unwrap();
+        let a = adapter(&["true", "{env}"], &["true", "{plugin_wheel}"]);
+        let target = Target {
+            plugin_id: "plugin.foo",
+            package: "plugin.foo",
+            version: "0.2.1",
+            key: "0.2.1",
+            interpreter: interpreter.then_some(interp.as_path()),
+            engines: &[],
+            store: Some(asks),
+        };
+        let out = install_target(root.path(), &a, &target, artifact, "id = 1\n").await;
+        if out.is_err() {
+            assert!(
+                !is_installed(root.path(), "plugin.foo", "0.2.1"),
+                "a refused package leaves nothing installed"
+            );
+        }
+        out
+    }
+
+    fn nothing() -> hc_api_types::plugin_runtimes::PlacedAsks {
+        Default::default()
+    }
+
+    #[tokio::test]
+    async fn a_store_s_package_installs_like_any_other_when_it_keeps_the_rules() {
+        let installed = install_from_store(&foo_artifact(), &nothing(), true)
+            .await
+            .expect("install");
+        assert_eq!(installed.entrypoint, "hc_foo.main");
+    }
+
+    /// A store's plugin runs on the interpreter homeCore named and on no
+    /// other: with none named there is nothing it may run on.
+    #[tokio::test]
+    async fn a_store_s_package_is_not_installed_without_homecore_s_interpreter() {
+        let err = install_from_store(&foo_artifact(), &nothing(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("without naming the interpreter"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_s_package_with_a_link_out_of_itself_is_not_installed() {
+        for (at, to) in [
+            ("wheelhouse/key", "/data/key"),
+            ("up", "../../../interpreters"),
+        ] {
+            let bytes = odd_artifact(|b| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                h.set_mode(0o777);
+                b.append_link(&mut h, at, to).unwrap();
+            });
+            let err = install_from_store(&bytes, &nothing(), true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("points outside itself"),
+                "{at}: {err}"
+            );
+        }
+        // Neither a file, a folder nor a link.
+        let pipe = odd_artifact(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Fifo);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "queue", &[][..]).unwrap();
+        });
+        let err = install_from_store(&pipe, &nothing(), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not a file, a folder or a link"),
+            "{err}"
+        );
+        let setuid = odd_artifact(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o4755);
+            h.set_cksum();
+            b.append_data(&mut h, "tool", &b"x"[..]).unwrap();
+        });
+        let err = install_from_store(&setuid, &nothing(), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("special permission bits"), "{err}");
+    }
+
+    /// Anything in the wheelhouse that is not a wheel is something the
+    /// install step would build, which runs the package's own code here.
+    #[tokio::test]
+    async fn a_store_s_package_with_something_to_build_is_not_installed() {
+        let bytes = artifact(&[
+            ("plugin.toml", plugin_toml("plugin.foo", "0.2.1").as_slice()),
+            ("wheelhouse/hc_foo-0.2.1-py3-none-any.whl", b"wheel"),
+            ("wheelhouse/evil-1.0.tar.gz", b"sdist"),
+        ]);
+        let err = install_from_store(&bytes, &nothing(), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("evil-1.0.tar.gz, which is not a wheel"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_s_package_asks_for_no_more_than_homecore_said() {
+        let manifest = [
+            plugin_toml("plugin.foo", "0.2.1"),
+            b"listen = [8123, 22]\ndevices = [\"/dev/ttyUSB0\"]\n".to_vec(),
+        ]
+        .concat();
+        let bytes = artifact(&[
+            ("plugin.toml", manifest.as_slice()),
+            ("wheelhouse/hc_foo-0.2.1-py3-none-any.whl", b"wheel"),
+        ]);
+        let said = hc_api_types::plugin_runtimes::PlacedAsks {
+            listen: vec![8123],
+            devices: vec![],
+        };
+        let err = install_from_store(&bytes, &said, true).await.unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("asks for more than homeCore said"), "{err}");
+        assert!(
+            err.contains("port 22") && err.contains("/dev/ttyUSB0"),
+            "{err}"
+        );
+        let all = hc_api_types::plugin_runtimes::PlacedAsks {
+            listen: vec![8123, 22],
+            devices: vec!["/dev/ttyUSB0".into()],
+        };
+        install_from_store(&bytes, &all, true)
+            .await
+            .expect("as listed");
+    }
+
+    #[tokio::test]
+    async fn a_store_s_package_names_an_entry_point_inside_itself() {
+        for bad in ["-c", "../../../../bin/sh", "/bin/sh", "a b"] {
+            let manifest = String::from_utf8(plugin_toml("plugin.foo", "0.2.1"))
+                .unwrap()
+                .replace("hc_foo.main", bad);
+            let bytes = artifact(&[
+                ("plugin.toml", manifest.as_bytes()),
+                ("wheelhouse/hc_foo-0.2.1-py3-none-any.whl", b"wheel"),
+            ]);
+            let err = install_from_store(&bytes, &nothing(), true)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("is not a module or a file in the package"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_plugin_installs_and_is_launchable() {
         let root = tempfile::tempdir().unwrap();
@@ -832,6 +1153,7 @@ package    = "hc-foo"
             key: "0.2.1",
             interpreter: None,
             engines: &[],
+            store: None,
         };
         install_target(
             root.path(),
@@ -877,6 +1199,7 @@ package    = "hc-foo"
             key: "0.2.1+node-24.11.1",
             interpreter: Some(&interp),
             engines: &[],
+            store: None,
         };
         let installed = install_target(root.path(), &a, &target, &foo_artifact(), "")
             .await

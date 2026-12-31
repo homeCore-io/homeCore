@@ -1364,9 +1364,12 @@ carries `containment_pending: true` until the plugin has started again and
   (`store.homecore.io`, repo `homeCore-io/community-store`) is one, and its
   `CONTRIBUTING.md` says how to list a plugin there. What homeCore holds a
   store's plugin to, so build for it:
-  - It is installed **contained** (see "Running contained") and runs on
-    homeCore's own computer: publish a native package for each platform. A
-    version with no package for the house's platform is not offered there.
+  - It is installed **contained** (see "Running contained"). It runs on
+    homeCore's own computer from a native package (one per platform), or on
+    a Node.js or Python plugin runtime from a runtime package (see "Node.js
+    and Python plugins in a store" under §11). A version with neither a
+    package for the house's platform nor one for an interpreter homeCore
+    has is not offered there.
   - Its id is `plugin.` and a name of `a-z`, `0-9`, `-` and `_`, not ending
     in `-<number>` (that is how homeCore names a second copy), and not an id
     homeCore's own registry lists: that one wins and yours is hidden.
@@ -1413,8 +1416,10 @@ added until an admin adds it, the community store included.
   stores are marked as not reviewed by homeCore, with their author, whether
   the source is open, and the license. When two sources list one id,
   homeCore's own wins; between two stores, the one added first.
-- **Installing** a plugin from another store shows where it comes from and
-  what it can do, and asks once. It is kept to its own folder (contained),
+- **Installing** a plugin from another store shows where it comes from,
+  where it will run (homeCore, or which plugin runtime) and what it can do,
+  and asks once. It is kept to its own folder (contained), by homeCore or by
+  the runtime it runs on,
   but it can reach your network and the internet: homeCore cannot limit where
   a plugin connects. Updates are never automatic.
 - **Withdrawn.** When a store withdraws a plugin or the version you run, the
@@ -1535,6 +1540,84 @@ category = "Tools"         # where the Catalog groups it
   the target Python), installs the artifact offline and starts it against a
   broker as a release gate (on x86_64), attaches it to the GitHub Release, and notifies
   the registry. Both scripts run on a laptop too.
+
+### Node.js and Python plugins in a store
+
+A store's plugin runs on a plugin runtime the same way homeCore's own do, and
+is held to the same rules as a store's native plugin: the store's signed
+list, its allowed hosts, the publisher pin, what it asks for, withdrawal, and
+containment. What is particular to a runtime package:
+
+- **homeCore fetches it, not the runtime.** homeCore downloads the package
+  from the store's allowed hosts, checks it against the `sha256` in the
+  signed index, reads it, and hands those bytes to the runtime. A runtime is
+  never given an address. Each later time the runtime asks, homeCore finds
+  the package in the store's current list again; a store that is off or
+  removed, or a version withdrawn or no longer listed, is not handed over.
+- **Everything it needs is inside it.** Nothing is installed from a network
+  and no install step of the package's is run. A Node.js package carries its
+  `node_modules` under `app/` (built with `npm ci --omit=dev
+  --ignore-scripts`); nothing runs `npm`. A Python package carries the plugin
+  and every dependency as **wheels** in `wheelhouse/`; anything else there
+  (an sdist, which would have to be built) is refused, and the install is
+  offline with `--only-binary :all:`. A dependency with no wheel for the
+  platform cannot be used.
+- **It runs on homeCore's interpreter.** The package says which series it
+  was built for in its `abi`; the interpreter is the one homeCore's own
+  registry lists for that series. A package cannot bring one or name one:
+  `binary` in its `plugin.toml` is refused, and a build for a series
+  homeCore has no interpreter for is not offered.
+- **Contained on the runtime.** The runtime keeps it to its own folder
+  (`plugins/<id>/` there) with a short environment that has no key of the
+  runtime's, and tells homeCore what is in force; the plugin's page shows
+  that. The admin's switch is the same one. A runtime whose computer cannot
+  contain a process does not start it and says so.
+
+The index lists the build like any other, with where it runs:
+
+```json
+{ "os": "linux", "arch": "x86_64", "runtime": "node", "abi": "node24-glibc_2_28",
+  "url": "https://github.com/…/plugin.thing-1.0.0-node24.tar.zst",
+  "sha256": "…", "size": 123456 }
+```
+
+- `runtime`: `node` or `python` (absent or `native` is a package homeCore
+  runs itself, which has no `abi` and no `engines`).
+- `abi`: the interpreter series, a dash, the platform: `node24-glibc_2_28`,
+  `cp313-manylinux_2_28`. `os` is `linux`.
+- `arch`: `x86_64` or `aarch64`, one entry per architecture. A pure
+  JavaScript package is listed once per architecture with the same `url`.
+- `engines` (optional, at most four): programs homeCore's registry carries
+  that the plugin runs beside itself, each `{ "kind", "series" }`.
+- One build per `runtime`, `abi`, `os` and `arch` in a version.
+
+The package is a `.tar.zst` of plain files, folders and links that stay
+inside it, with `plugin.toml` at the top:
+
+```toml
+id         = "plugin.thing"
+name       = "Thing"
+version    = "1.0.0"          # the version it is listed under
+runtime    = "node"           # as listed
+abi        = "node24-glibc_2_28"   # as listed
+arch       = "any"            # or the architecture it is listed for
+entrypoint = "index.js"       # node: a .js/.mjs/.cjs file under app/
+# Python instead: entrypoint = "hc_thing.main" (a module), and
+# package = "hc-thing" (the wheel in wheelhouse/ that is the plugin)
+ui         = "ui"             # optional: its screens, a folder in the package
+listen     = []               # no more than the index lists under asks
+devices    = []
+```
+
+A package that is another plugin or version than listed, built for another
+runtime, series or architecture, names an entry point outside itself, asks
+for more than its listing, or holds anything but files, folders and links
+within itself is refused at install with the reason, and nothing is placed.
+hc-scripts' `build-node-artifact.sh` and `build-python-artifact.sh` write
+packages in this shape.
+
+When no runtime of the kind is added, the Catalog still shows the plugin and
+says which runtime it needs; with several that can run it, the admin chooses.
 
 ## 12. Before you call a plugin done
 

@@ -5222,6 +5222,26 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
     (StatusCode::OK, Json(json!(list)))
 }
 
+/// What a plugin placed on a plugin runtime says beside the rest: the
+/// runtime it runs on and, for one from a store, the store, who published it
+/// and what it may have there beyond its own folder.
+fn with_placement(
+    seen: &mut Value,
+    p: &hc_state::plugin_runtime_store::PlacementRecord,
+    runtime_names: &HashMap<String, (String, String)>,
+) {
+    let (name, kind) = runtime_names
+        .get(&p.runtime_id)
+        .cloned()
+        .unwrap_or_default();
+    seen["runtime"] = json!({ "id": p.runtime_id, "name": name, "kind": kind });
+    if let Some(store) = crate::stores::store_of(&p.source) {
+        seen["store"] = json!(store);
+        seen["publisher"] = json!(p.publisher);
+        seen["asks"] = json!(p.asks);
+    }
+}
+
 /// Which package a plugin runs (`plugin.zwave` for `plugin.zwave-2`, its own
 /// id otherwise) and the name the operator gave it, if any.
 fn with_identity(
@@ -5240,6 +5260,9 @@ fn with_identity(
         .and_then(|r| crate::stores::store_of(&r.source).map(str::to_string)));
     seen["has_icon"] = json!(record.as_ref().is_some_and(|r| !r.icon.is_empty()));
     seen["has_icon_dark"] = json!(record.as_ref().is_some_and(|r| !r.icon_dark.is_empty()));
+    if let Some(p) = publishers.placements.get(id) {
+        with_placement(seen, p, &publishers.runtime_names);
+    }
 }
 
 /// A registry plugin as the Catalog is given it: the index's entry, with
@@ -5558,6 +5581,20 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
                 .collect()
         })
         .unwrap_or_default();
+    // Where each placed plugin runs, and what a store's one may have there.
+    let runtimes = s.store.plugin_runtimes();
+    let runtime_names: HashMap<String, (String, String)> = runtimes
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.runtime_id, (r.name, r.kind)))
+        .collect();
+    let placed: HashMap<String, hc_state::plugin_runtime_store::PlacementRecord> = runtimes
+        .all_placements()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.plugin_id.clone(), p))
+        .collect();
     let map = s.plugins.read().await;
     let list: Vec<serde_json::Value> = map
         .values()
@@ -5567,6 +5604,9 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
             ));
             if let Some(store) = stores.get(&r.plugin_id) {
                 seen["store"] = json!(store);
+            }
+            if let Some(p) = placed.get(&r.plugin_id) {
+                with_placement(&mut seen, p, &runtime_names);
             }
             with_health(&s, &r.plugin_id, seen)
         })
@@ -5931,6 +5971,7 @@ pub async fn deregister_plugin(
     let unplaced = match s.store.plugin_runtimes().placement_of(&id) {
         Ok(Some(p)) => match s.store.plugin_runtimes().unplace(&p.runtime_id, &id) {
             Ok(gone) => {
+                crate::store_runtime::forget(&id);
                 if gone {
                     tracing::info!(
                         plugin_id = %id,
@@ -6203,6 +6244,11 @@ struct InstalledPublishers {
     /// Core's install records: id → publisher (empty before publishers were kept).
     records: HashMap<String, String>,
     placed: HashSet<String>,
+    /// The publisher of each plugin placed from a store.
+    placed_pins: HashMap<String, String>,
+    /// Every placement, by plugin id, and each runtime's name and kind.
+    placements: HashMap<String, hc_state::plugin_runtime_store::PlacementRecord>,
+    runtime_names: HashMap<String, (String, String)>,
     /// Runtime hosts: plugin ids that are runtimes, not plugins.
     runtimes: HashSet<String>,
     /// Every plugin core knows of: declared, installed, placed or connected.
@@ -6232,6 +6278,23 @@ impl InstalledPublishers {
         );
         Self {
             records: records.into_iter().map(|r| (r.id, r.publisher)).collect(),
+            placements: placements
+                .iter()
+                .map(|p| (p.plugin_id.clone(), p.clone()))
+                .collect(),
+            runtime_names: s
+                .store
+                .plugin_runtimes()
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.runtime_id, (r.name, r.kind)))
+                .collect(),
+            placed_pins: placements
+                .iter()
+                .filter(|p| !p.publisher.is_empty())
+                .map(|p| (p.plugin_id.clone(), p.publisher.clone()))
+                .collect(),
             placed: placements.into_iter().map(|p| p.plugin_id).collect(),
             packages,
             removed: mp.removed_ids().into_iter().collect(),
@@ -6299,6 +6362,11 @@ impl InstalledPublishers {
         match self.records.get(id) {
             Some(p) if p.is_empty() => Installed::Unpinned,
             Some(p) => Installed::Pinned(p.clone()),
+            // Placed from a store: pinned to that store and publisher, as
+            // one installed here is.
+            None if self.placed_pins.contains_key(id) => {
+                Installed::Pinned(self.placed_pins[id].clone())
+            }
             None if self.placed.contains(id) => Installed::Placed,
             None if self.known.contains(id) => Installed::Declared,
             None => Installed::Nothing,
@@ -6468,20 +6536,17 @@ pub async fn install_plugin(
                 id,
                 body.get("version").and_then(Value::as_str),
                 s.homecore_version,
-                accept_risk,
             )
             .await
         {
             Ok(f) => f,
             Err(p) => {
-                if p.code != "risk_not_accepted" {
-                    tracing::warn!(
-                        plugin_id = %id,
-                        store = %store_id,
-                        code = %p.code,
-                        "Did not install {id} from the store {store_id}: {p}"
-                    );
-                }
+                tracing::warn!(
+                    plugin_id = %id,
+                    store = %store_id,
+                    code = %p.code,
+                    "Did not install {id} from the store {store_id}: {p}"
+                );
                 return (p.status(), Json(p.body())).into_response();
             }
         };
@@ -6523,16 +6588,36 @@ pub async fn install_plugin(
                     .into_response();
             }
         }
-        if let Err(e) = choose(id, listed_single, &found.origin) {
-            return instance_refused(&e);
-        }
-        let f = match found.client.download_artifact(&found.artifact).await {
+        let instance = match choose(id, listed_single, &found.origin) {
+            Ok(i) => i,
+            Err(e) => return instance_refused(&e),
+        };
+        // Where it runs: here, or on a plugin runtime when it is written in
+        // another language. Decided before the person is asked to agree, so
+        // what they agree to says where.
+        let on_core = match crate::store_runtime::install(
+            &s,
+            &mp,
+            &ctx,
+            &stores,
+            &found,
+            id,
+            &instance,
+            body.get("runtime_id").and_then(Value::as_str),
+            accept_risk,
+        )
+        .await
+        {
+            crate::store_runtime::Outcome::OnCore(artifact) => artifact,
+            crate::store_runtime::Outcome::Answered(response) => return *response,
+        };
+        let f = match found.client.download_artifact(&on_core).await {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(
                     plugin_id = %id,
                     store = %store_id,
-                    url = %found.artifact.url,
+                    url = %on_core.url,
                     "Did not install {id} {} from {}: its package could not be had or is not                      the one the store's signed list names ({e:#}). Nothing was changed; try                      again",
                     found.version.version,
                     found.store_name
@@ -6784,6 +6869,7 @@ pub async fn install_plugin(
                         })
                         .collect(),
                     topics,
+                    None,
                 ) {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -7864,7 +7950,10 @@ async fn set_plugin_contained(
             "installed plugins are not kept on this server".into(),
         ));
     };
-    if !s.plugins.read().await.contains_key(id) {
+    // One placed on a plugin runtime may not have started yet, and so not be
+    // known as a plugin: its containment is the placement's all the same.
+    let placed = crate::plugin_runtime_handlers::placement_contained(s, id).is_some();
+    if !placed && !s.plugins.read().await.contains_key(id) {
         return Err(refuse(StatusCode::NOT_FOUND, "plugin not found".into()));
     }
     let Some(before) = mp.record(id) else {
@@ -8027,6 +8116,22 @@ pub async fn patch_plugin(
             Err(refused) => return *refused,
         }
         if body.as_object().is_some_and(|o| o.len() == 1) {
+            // On a plugin runtime: the placement says, and its runtime has
+            // not yet said what is in force under the new rule.
+            if let Some(contained) = crate::plugin_runtime_handlers::placement_contained(&s, &id) {
+                let in_force = crate::store_runtime::report_of(&id)
+                    .filter(|r| r.contained == contained)
+                    .and_then(|r| r.in_force)
+                    .map(|f| crate::Containment {
+                        files: f.files,
+                        listening: f.listening,
+                    });
+                return (
+                    StatusCode::OK,
+                    Json(contained_answer(&id, contained, in_force)),
+                )
+                    .into_response();
+            }
             let map = s.plugins.read().await;
             let rec = map.get(&id);
             return (
@@ -14853,6 +14958,9 @@ mod containment_tests {
             engines: Vec::new(),
             topics: Vec::new(),
             contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
         })
         .unwrap();
         s.plugins.write().await.insert(

@@ -881,6 +881,9 @@ mod tests {
             engines: Vec::new(),
             topics: Vec::new(),
             contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
         })
         .unwrap();
         let g = grant_api_access(&store, "plugin.mcp", &["devices:read".into()], LOCAL, true)

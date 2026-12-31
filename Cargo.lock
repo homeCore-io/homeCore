@@ -1886,6 +1886,7 @@ dependencies = [
  "anyhow",
  "axum 0.8.9",
  "chrono",
+ "hc-api",
  "hc-api-types",
  "hc-sandbox",
  "hex",
@@ -1901,6 +1902,7 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zip",
  "zstd",
 ]
 
