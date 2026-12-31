@@ -2076,3 +2076,15 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
         );
     }
 }
+
+/// The community store's address is good only with the key homeCore knows;
+/// any other store publishes its own.
+#[test]
+fn the_community_store_is_known_by_its_key() {
+    assert!(fingerprint(COMMUNITY_KEY).is_ok());
+    assert!(known_key(COMMUNITY_URL, COMMUNITY_KEY).is_ok());
+    let other = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let no = known_key(COMMUNITY_URL, other).unwrap_err();
+    assert_eq!(no.code, "bad_key");
+    assert!(known_key("https://plugins.example/index.json", other).is_ok());
+}

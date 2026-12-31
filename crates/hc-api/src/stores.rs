@@ -49,6 +49,10 @@ pub const STORES_FILE: &str = "stores.json";
 pub const OFFICIAL_ID: &str = "homecore";
 /// Where homeCore's community store is. It is offered, never added by itself.
 pub const COMMUNITY_URL: &str = "https://store.homecore.io/index.json";
+/// The key homeCore's community store signs its list with. A list at that
+/// address signed with any other is not the community store, whatever key is
+/// published beside it. A new key for the store arrives with a homeCore update.
+pub const COMMUNITY_KEY: &str = "YMDz4L1hf9aB4crLHeiU4guBIVx/Vvcv4eIiTCdKJ/g=";
 
 /// Notice on an installed plugin its store has withdrawn.
 pub const WITHDRAWN: &str = "withdrawn";
@@ -466,6 +470,25 @@ fn passes_off(name: &str) -> bool {
         .filter(char::is_ascii_alphanumeric)
         .collect();
     flat.contains("homecore") || flat.contains("official")
+}
+
+/// Refuse a key published at the community store's address that is not the
+/// one homeCore knows: whoever answers there is then not the community store.
+fn known_key(url: &str, key: &str) -> Result<(), Problem> {
+    if url != COMMUNITY_URL || key == COMMUNITY_KEY {
+        return Ok(());
+    }
+    Err(Problem::new(
+        502,
+        "bad_key",
+        format!(
+            "The key published at {url} is not the homeCore community store's key, so its \
+             list is not used."
+        ),
+        "Update homeCore, which brings a new key if the store changed its own. If homeCore is \
+         up to date, something between this computer and the store is answering for it: \
+         check the network and try again later",
+    ))
 }
 
 /// `community` for homeCore's community store, `other` for any other.
@@ -1540,6 +1563,7 @@ impl Stores {
                  the store",
             )
         })?;
+        known_key(url, &key)?;
         Ok(key)
     }
 
