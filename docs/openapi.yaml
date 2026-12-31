@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.24"
+  version: "0.3.25"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -3492,6 +3492,91 @@ paths:
         "502":
           description: The plugin didn't answer, sent a bad piece, or the file is too large
 
+  /plugins/{id}/icon:
+    get:
+      operationId: getPluginIcon
+      summary: An installed plugin's icon
+      description: |
+        The icon the plugin's package carried (`icon` / `icon_dark` in its
+        `plugin.toml`), checked when it was installed and again here: SVG or
+        PNG, a picture that can run nothing and load nothing. Show it in an
+        `<img>`, never inline. `GET /plugins` says which plugins have one
+        (`has_icon`, `has_icon_dark`).
+
+        Needs `plugins:read`. Added in core 0.3.25.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PluginId"
+        - name: theme
+          in: query
+          required: false
+          description: "`dark` asks for the icon for dark themes; the usual one is given when there is none."
+          schema: { type: string, enum: [light, dark] }
+      responses:
+        "200":
+          description: |
+            The icon, as `image/svg+xml` or `image/png`, with
+            `Content-Security-Policy: default-src 'none'; style-src
+            'unsafe-inline'; sandbox`, `X-Content-Type-Options: nosniff`, an
+            `ETag` (the file's sha256) and `Cache-Control: private,
+            max-age=3600`.
+          content:
+            image/svg+xml:
+              schema: { type: string }
+            image/png:
+              schema: { type: string, format: binary }
+        "304":
+          description: The copy the browser has (`If-None-Match`) is still the one
+        "404":
+          description: The plugin isn't installed by homeCore, or has no icon
+
+  /plugins/catalog/{id}/icon:
+    get:
+      operationId: getCatalogPluginIcon
+      summary: The icon of a plugin in the registry
+      description: |
+        The icon the registry lists for a plugin (`icon` / `icon_dark` on its
+        entry), for the Catalog. homeCore fetches the file from the registry
+        itself, holds it to the size and sha256 in the signed index, checks
+        it as it checks an installed plugin's, and keeps it under
+        `cache/plugin-icons/` in its home; the browser never asks the
+        registry. `GET /registry/plugins` says which have one (`has_icon`,
+        `has_icon_dark`).
+
+        An icon that can't be fetched or is refused answers 404, is logged
+        with the reason, and is tried again ten minutes later.
+
+        Needs `plugins:read`. Added in core 0.3.25.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PluginId"
+        - name: theme
+          in: query
+          required: false
+          description: "`dark` asks for the icon for dark themes; the usual one is given when there is none."
+          schema: { type: string, enum: [light, dark] }
+      responses:
+        "200":
+          description: |
+            The icon, as `image/svg+xml` or `image/png`, with
+            `Content-Security-Policy: default-src 'none'; style-src
+            'unsafe-inline'; sandbox`, `X-Content-Type-Options: nosniff`, an
+            `ETag` (the file's sha256) and `Cache-Control: private,
+            max-age=3600`.
+          content:
+            image/svg+xml:
+              schema: { type: string }
+            image/png:
+              schema: { type: string, format: binary }
+        "304":
+          description: The copy the browser has (`If-None-Match`) is still the one
+        "404":
+          description: No registry, the registry lists no icon for it, or the icon can't be shown
+
   /plugins/{id}/upload/{action}:
     post:
       operationId: uploadToPluginAction
@@ -3663,6 +3748,11 @@ paths:
                       through, and the profile is now in the plugin's way
                       (commands sent twice, devices mixed). Names the profile's
                       file and what to do; an alert says the same.
+
+                      Also set (0.3.25) when the package named an icon that
+                      was left out: missing, not SVG or PNG, too large, or an
+                      SVG that could run or load something. The plugin is
+                      installed without it. Both, when both apply.
         "400":
           description: Registry lookup, download, signature or unpack failed
         "503":
@@ -3750,7 +3840,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      description: "`{id, name, description, category, versions: [{version, min_core, artifacts: [{os, arch, runtime, abi, url, sha256, size, key_id}]}]}`"
+                      description: "`{id, name, description, category, versions: [{version, min_core, artifacts: [{os, arch, runtime, abi, url, sha256, size, key_id}]}], icon?, icon_dark?, has_icon, has_icon_dark}`. `icon` and `icon_dark` are the index's `{path, sha256, size, type}`; `has_icon` and `has_icon_dark` (0.3.25) say whether `GET /plugins/catalog/{id}/icon` has a picture to give."
                       additionalProperties: true
         "502":
           description: The registry couldn't be fetched or verified
@@ -12895,6 +12985,16 @@ components:
         display_name:
           type: [string, "null"]
           description: The name the operator gave it (PATCH `name`), if any. Since 0.3.2.
+        has_icon:
+          type: boolean
+          description: |
+            Its package carried an icon, which `GET /plugins/{id}/icon`
+            serves. False for a plugin on a runtime or declared by hand (ask
+            `GET /plugins/catalog/{id}/icon` for its package instead). Since
+            0.3.25.
+        has_icon_dark:
+          type: boolean
+          description: It also has an icon for dark themes (`?theme=dark`). Since 0.3.25.
         registered_at:
           type: string
           format: date-time
@@ -13040,6 +13140,12 @@ components:
         eleven-plugin house this is ~5 KB against ~127 KB.
       required: [plugin_id, status, registered_at]
       properties:
+        has_icon:
+          type: boolean
+          description: As on `PluginRecord`. Since 0.3.25.
+        has_icon_dark:
+          type: boolean
+          description: As on `PluginRecord`. Since 0.3.25.
         plugin_id:
           type: string
         registered_at:

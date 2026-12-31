@@ -65,6 +65,13 @@ pub struct ManagedRecord {
     /// cannot give itself more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// Its icon, a file beside its program (`icon.svg` or `icon.png`), from
+    /// its package and checked at install (`plugin_icon`). Empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// The icon for dark themes (`icon-dark.svg` or `icon-dark.png`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_dark: String,
 }
 
 impl ManagedRecord {
@@ -492,6 +499,8 @@ mod tests {
                 enabled: true,
                 installed_at: "2026-07-16".into(),
                 topics: Vec::new(),
+                icon: String::new(),
+                icon_dark: String::new(),
             })
             .unwrap();
 

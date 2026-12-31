@@ -1431,6 +1431,7 @@ dependencies = [
  "redb",
  "reqwest",
  "ron 0.12.2",
+ "roxmltree 0.21.1",
  "serde",
  "serde_json",
  "sha2",
@@ -2127,7 +2128,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "homecore"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
