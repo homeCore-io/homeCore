@@ -3925,9 +3925,10 @@ paths:
         `hidden` lists what a source offers and the Catalog does not show,
         each `{id, name, description, source, code, reason}`: `official_id` (homeCore's own
         registry has a plugin with that id, which wins), `other_source` (a
-        source added earlier has it; the first added wins) and `no_build` (no
+        source added earlier has it; the first added wins), `no_build` (no
         version for this computer, nor for a plugin runtime on an
-        interpreter homeCore has). `description` is what the source says the
+        interpreter homeCore has) and `all_withdrawn` (the source withdrew
+        every version it lists; `reason` says when and why). `description` is what the source says the
         plugin is, so one installed here that the Catalog no longer shows
         can still say it.
 
@@ -13532,6 +13533,11 @@ components:
           type: integer
         restart_count:
           type: integer
+          description: |
+            How many times homeCore has started it again since homeCore
+            itself started: after a crash, an update, a settings change or a
+            Restart. Its first start is not one, so a plugin installed a
+            moment ago says 0.
         supports_management:
           type: boolean
         last_heartbeat:
@@ -13758,6 +13764,11 @@ components:
           type: integer
         restart_count:
           type: integer
+          description: |
+            How many times homeCore has started it again since homeCore
+            itself started: after a crash, an update, a settings change or a
+            Restart. Its first start is not one, so a plugin installed a
+            moment ago says 0.
         supports_management:
           type: boolean
         last_heartbeat:

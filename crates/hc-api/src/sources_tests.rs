@@ -1852,6 +1852,46 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
     // A plugin's own report of itself does not wipe the notice.
     assert!(crate::core_notice(WITHDRAWN) && crate::core_notice(SOURCE_GONE));
 
+    // Every version withdrawn, one by one: the Catalog does not show it, and
+    // says that, not that there is nothing for this computer.
+    let withdraw_all = |l: &mut Value| {
+        for v in l["versions"].as_array_mut().unwrap() {
+            v["withdrawn"] = json!({ "reason": "Its cloud service closed.", "date": "2027-01-04" });
+            v["artifacts"] = json!([]);
+        }
+    };
+    web.publish("a", &index(&withdraw_all), &k);
+    sources.refresh("community", false).await.unwrap();
+    let c = catalog(&s).await;
+    assert_eq!(c["plugins"], json!([]), "{c}");
+    assert_eq!(c["hidden"][0]["code"], "all_withdrawn", "{c}");
+    let why = c["hidden"][0]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("withdrew every version of")
+            && why.ends_with("on 2027-01-04: Its cloud service closed."),
+        "{why}"
+    );
+    assert!(!why.contains("this computer"), "{why}");
+    let (status, body) = install(
+        &s,
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::CONFLICT, Some(WITHDRAWN)),
+        "{body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("withdrew every version of"),
+        "{body}"
+    );
+    // The one installed here still says its own version was withdrawn.
+    assert_eq!(notices().await.len(), 1);
+
     // The whole plugin withdrawn: said, listed as withdrawn, not installed.
     web.publish(
         "a",

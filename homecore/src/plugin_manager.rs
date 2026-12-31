@@ -295,6 +295,9 @@ async fn supervise(
     // Whether the last run went quiet: until it is heard from, a relaunch is
     // still "not responding", not "starting".
     let mut was_quiet = false;
+    // The first launch is a start, not a restart: a plugin installed a moment
+    // ago read "Restarts 1" with nothing having restarted it.
+    let mut launched = false;
     // Main supervisor loop — exits via break/return, not by mutating `running`.
     #[allow(clippy::while_immutable_condition)]
     while running {
@@ -310,7 +313,9 @@ async fn supervise(
         if !was_quiet {
             set_status(&plugins, &event_bus, &entry.id, "starting").await;
         }
-        record_restart(&plugins, &entry.id).await;
+        if std::mem::replace(&mut launched, true) {
+            record_restart(&plugins, &entry.id).await;
+        }
 
         // Read binary/config from the plugin's record so an upgrade (which
         // rewrites the record + sends Restart) launches the NEW binary without
@@ -2301,7 +2306,7 @@ mod contain_tests {
             let map = plugins.read().await;
             let rec = &map["plugin.test"];
             assert_eq!(rec.status, "offline");
-            assert_eq!(rec.restart_count, 1, "it was tried again by itself");
+            assert_eq!(rec.restart_count, 0, "it was tried again by itself");
             assert_eq!(rec.containment, None);
             assert_eq!(
                 rec.notices
@@ -2393,6 +2398,7 @@ mod contain_tests {
             {
                 let map = plugins.read().await;
                 let rec = &map["plugin.test"];
+                // Its first launch is not a restart; the second try is the first.
                 if rec.status == "offline" && rec.restart_count >= 1 {
                     assert!(rec.contained);
                     assert_eq!(rec.containment, None, "it never ran");
@@ -2409,6 +2415,56 @@ mod contain_tests {
         }
         assert!(data_dir.join("logs").is_dir());
         assert!(!PathBuf::from(format!("{}.ran", config.display())).exists());
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+
+    /// A plugin's first start is not a restart; being started again is.
+    #[tokio::test]
+    async fn a_first_start_is_not_counted_as_a_restart() {
+        if let hc_sandbox::Support::Unsupported(why) = hc_sandbox::probe() {
+            eprintln!("SKIPPED: this machine cannot contain a process: {why}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, config, data_dir) = fake_plugin(dir.path());
+        let plugins = Arc::new(RwLock::new(HashMap::from([(
+            "plugin.test".to_string(),
+            contained_record(&binary, &config),
+        )])));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary,
+                config: config.clone(),
+                enabled: true,
+                data_dir: data_dir.clone(),
+                ..PluginProcess::default()
+            },
+            cmd_rx,
+            Arc::clone(&plugins),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+        let ran = data_dir.join("ran");
+        wait_until("the plugin did not run", || ran.exists()).await;
+        {
+            let map = plugins.read().await;
+            assert_eq!(map["plugin.test"].restart_count, 0);
+            assert_eq!(map["plugin.test"].last_restart, None);
+        }
+
+        std::fs::remove_file(&ran).unwrap();
+        cmd_tx.send(PluginCommand::Restart).await.unwrap();
+        wait_until("the plugin did not run again", || ran.exists()).await;
+        {
+            let map = plugins.read().await;
+            assert_eq!(map["plugin.test"].restart_count, 1);
+            assert!(map["plugin.test"].last_restart.is_some());
+        }
 
         shutdown_tx.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(10), task).await;

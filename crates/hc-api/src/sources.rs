@@ -2243,7 +2243,20 @@ impl Sources {
                 let managed = inner.managed.as_deref();
                 let installable = installable(p, managed);
                 if installable.is_empty() && p.withdrawn.is_none() {
-                    hidden.push(hide("no_build", no_build_reason(p)));
+                    // Nothing left because the source took every version
+                    // back is not "nothing for this computer".
+                    hidden.push(match all_withdrawn(p) {
+                        Some(w) => hide(
+                            "all_withdrawn",
+                            format!(
+                                "{} withdrew every version of {}{}",
+                                rec.name,
+                                p.plugin.name,
+                                withdrawn_words(w)
+                            ),
+                        ),
+                        None => hide("no_build", no_build_reason(p)),
+                    });
                     continue;
                 }
                 entries.push(entry(rec, p, &installable, core, managed));
@@ -2499,12 +2512,26 @@ impl Sources {
                     None => match newest(offered.iter().collect()) {
                         Some(pv) => pv,
                         None => {
+                            if let Some(w) = all_withdrawn(p) {
+                                return Err(Problem::new(
+                                    409,
+                                    WITHDRAWN,
+                                    format!(
+                                        "{} withdrew every version of {}{}",
+                                        rec.name,
+                                        p.plugin.name,
+                                        withdrawn_words(w)
+                                    ),
+                                    "It is not installed. Look for another plugin that does \
+                                     the same",
+                                ));
+                            }
                             return Err(Problem::new(
                                 422,
                                 "no_build",
                                 format!("{} in {}.", no_build_reason(p), rec.name),
                                 "Ask its author for one",
-                            ))
+                            ));
                         }
                     },
                 }
@@ -2775,6 +2802,42 @@ fn installable<'a>(p: &'a SourcePlugin, managed: Option<&Managed>) -> Vec<&'a Pl
             r.native || !r.runtimes.is_empty()
         })
         .collect()
+}
+
+/// The newest version's withdrawal, when its source took back every version
+/// it lists of a plugin (and not the plugin as a whole).
+fn all_withdrawn(p: &SourcePlugin) -> Option<&Withdrawn> {
+    let versions = &p.plugin.versions;
+    if versions.is_empty()
+        || !versions
+            .iter()
+            .all(|v| p.withdrawn_versions.contains_key(&v.version))
+    {
+        return None;
+    }
+    versions
+        .iter()
+        .map(|v| v.version.as_str())
+        .reduce(|a, b| {
+            if compare_versions(b, a) == std::cmp::Ordering::Greater {
+                b
+            } else {
+                a
+            }
+        })
+        .and_then(|v| p.withdrawn_versions.get(v))
+}
+
+/// " on 2027-01-03: It bricks dimmers", as much of it as the source gave.
+fn withdrawn_words(w: &Withdrawn) -> String {
+    let mut s = String::new();
+    if !w.date.is_empty() {
+        s.push_str(&format!(" on {}", w.date));
+    }
+    if !w.reason.is_empty() {
+        s.push_str(&format!(": {}", w.reason));
+    }
+    s
 }
 
 /// Why a source's plugin has nothing that can be installed here, in words.
