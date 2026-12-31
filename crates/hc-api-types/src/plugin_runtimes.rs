@@ -283,8 +283,8 @@ pub struct ContainmentReports {
     pub plugins: Vec<ContainmentReport>,
 }
 
-/// What a plugin from a store may have beyond its own folder on its runtime,
-/// as the store's signed index listed it.
+/// What a plugin from a source may have beyond its own folder on its runtime,
+/// as the source's signed index listed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacedAsks {
     #[serde(default)]
@@ -293,7 +293,7 @@ pub struct PlacedAsks {
     pub devices: Vec<String>,
 }
 
-/// Whether an entry point is one a package from a store may name: a module
+/// Whether an entry point is one a package from a source may name: a module
 /// (`hc_foo.main`) or a file in the package (`dist/index.js`), and never an
 /// option, an absolute path or a way out of the package.
 pub fn entrypoint_ok(entry: &str) -> bool {
@@ -312,7 +312,7 @@ pub fn entrypoint_ok(entry: &str) -> bool {
 }
 
 /// Whether a file a package carries is safe to unpack on a runtime: a link
-/// in a package from a store must point inside the package. `path` is the
+/// in a package from a source must point inside the package. `path` is the
 /// link's own place in the package and `target` what it points at.
 pub fn link_stays_inside(path: &std::path::Path, target: &std::path::Path) -> bool {
     use std::path::Component;

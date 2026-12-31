@@ -3562,13 +3562,13 @@ paths:
           required: false
           description: "`dark` asks for the icon for dark themes; the usual one is given when there is none."
           schema: { type: string, enum: [light, dark] }
-        - name: store
+        - name: source
           in: query
           required: false
           description: |
-            The store that lists the plugin (the entry's `store.id`). Absent
-            or `homecore`: homeCore's own registry. A store's icon goes the
-            same way: fetched by homeCore from beside the store's index,
+            The source that lists the plugin (the entry's `source.id`). Absent
+            or `homecore`: homeCore's own registry. A source's icon goes the
+            same way: fetched by homeCore from beside the source's index,
             held to the size and sha256 in the signed index, checked, cached.
             Since 0.3.26.
           schema: { type: string }
@@ -3674,45 +3674,45 @@ paths:
         publisher keeps the choice an admin made with `PATCH /plugins/{id}`.
         Packages from the registry are not contained.
 
-        **From another store** (core 0.3.26): `{id, store}` installs the
-        plugin `id` from the store `store` (`GET /stores`). It needs
+        **From another source** (core 0.3.26): `{id, source}` installs the
+        plugin `id` from the source `source` (`GET /sources`). It needs
         `accept_risk: true`; without it the answer is 409
         `risk_not_accepted` with `risk`: the `statement` to show the person
-        installing, and the plugin's `store`, `publisher`, `source`,
-        `license`, `repo` and `asks`. The store's index is read fresh and
+        installing, and the plugin's `source`, `publisher`, `source_code`,
+        `license`, `repo` and `asks`. The source's index is read fresh and
         checked against its pinned key first. Refused, each with a `code`:
-        `no_such_store` (404), `store_off`, `official_id` (homeCore's own
-        registry has that id), `other_store` (a store added earlier has it),
+        `no_such_source` (404), `source_off`, `official_id` (homeCore's own
+        registry has that id), `other_source` (a source added earlier has it),
         `withdrawn` (the plugin or the version was withdrawn; `error` gives
         the reason), `other_publisher` (it would install over a plugin from
-        another store or publisher; `replace_publisher` is not honored for a
-        store's plugin) all 409; `not_listed` (404, or 422 for a version),
+        another source or publisher; `replace_publisher` is not honored for a
+        source's plugin) all 409; `not_listed` (404, or 422 for a version),
         `no_build` and `needs_newer_core` (422); `official_unreadable`,
-        `download_failed`, and the store's own problem (`bad_signature`,
+        `download_failed`, and the source's own problem (`bad_signature`,
         `key_changed`, `rolled_back`, `unreachable`, `bad_index`) 502. A
-        store's plugin is installed contained, may ask for no more than the
-        index listed for that version, and is pinned to its store and
+        source's plugin is installed contained, may ask for no more than the
+        index listed for that version, and is pinned to its source and
         publisher (`publisher`, such as `community:dana/hc-shelly`): the
-        answer carries `store` and `publisher`.
+        answer carries `source` and `publisher`.
 
-        A store's plugin runs on homeCore's own computer when the version
+        A source's plugin runs on homeCore's own computer when the version
         has a package for it, else **on a plugin runtime** (a `runtime`
         build for an interpreter homeCore's own registry has). homeCore
-        downloads the package from the store's allowed hosts, checks it
+        downloads the package from the source's allowed hosts, checks it
         against the signed index and reads it before anything is placed;
         the runtime is handed those bytes and never an address. Its icons
         are fetched and kept in homeCore at install, so `GET
-        /plugins/{id}/icon` shows them whether or not the store can be
+        /plugins/{id}/icon` shows them whether or not the source can be
         reached later (`warning` says when an icon was left out). The answer
         is then 202 with `placed_on`, `runtime` (`{id, name, kind}`),
-        `plugin_id`, `version`, `interpreter`, `engines`, `store`,
+        `plugin_id`, `version`, `interpreter`, `engines`, `source`,
         `publisher`, `contained: true` and `asks`. Its `risk_not_accepted`
         answer names the runtime (`risk.runs_on`). More codes there:
         `no_runtime` (422; `needs` lists the runtime kinds, none of which is
         added and connected on a matching platform), `choose_runtime` (409;
         `runtimes` lists the ids, send `runtime_id`), `runtime_too_old`
         (409; the runtime's host is older than `needs_host_version`, 0.2.13,
-        the first that holds a store's plugin to these rules, or has never
+        the first that holds a source's plugin to these rules, or has never
         said its version; `runtime` is `{id, name, kind, host_version}` and
         `error` says how to update it), `runs_elsewhere` (409;
         installed on homeCore and this version only runs on a runtime, or
@@ -3720,7 +3720,7 @@ paths:
         the index listed: another plugin, version, runtime, series or
         architecture, a `binary` of its own, an entry point outside itself,
         more asked than listed, something to build, or a file outside
-        itself), `topics` and `no_engine` (409), `store_error` (500).
+        itself), `topics` and `no_engine` (409), `source_error` (500).
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3734,10 +3734,10 @@ paths:
                 id:
                   type: string
                   description: The registry id, e.g. `plugin.hue`. This or `path`.
-                store:
+                source:
                   type: string
                   description: |
-                    Install `id` from this store (its id in `GET /stores`)
+                    Install `id` from this source (its id in `GET /sources`)
                     and not from homeCore's own registry. Needs
                     `accept_risk`. Since 0.3.26.
                 accept_risk:
@@ -3745,7 +3745,7 @@ paths:
                   default: false
                   description: |
                     The person installing was shown the risk statement of a
-                    plugin from another store and agreed. Since 0.3.26.
+                    plugin from another source and agreed. Since 0.3.26.
                 path:
                   type: string
                   description: A local artifact to install instead of a registry one.
@@ -3902,16 +3902,16 @@ paths:
   /registry/plugins:
     get:
       operationId: browseRegistry
-      summary: The Catalog, from homeCore's registry and every store
+      summary: The Catalog, from homeCore's registry and every source
       description: |
         The plugins this house can install: homeCore's own registry first,
-        then each store an admin added (`GET /stores`), in the order they
-        were added. Every entry says which store it is from.
+        then each source an admin added (`GET /sources`), in the order they
+        were added. Every entry says which source it is from.
 
-        A store's entry carries, beside the registry's fields: `store`
+        A source's entry carries, beside the registry's fields: `source`
         (`{id, name, kind}`; kind is `official`, `community` or `other`),
         `reviewed` (true only for homeCore's own), `publisher` (what an
-        install is pinned to), `author`, `repo`, `source` (`open` or
+        install is pinned to), `author`, `repo`, `source_code` (`open` or
         `closed`), `license`, `contact`, `listed`, `asks` (`{devices,
         listen}` of the newest version), `withdrawn` (`{reason, date}` or
         null) and `withdrawn_versions`. `versions` holds only the versions
@@ -3922,24 +3922,24 @@ paths:
         engines}]}`. An entry that needs a runtime nobody has added is still
         listed; installing it answers `no_runtime`.
 
-        `hidden` lists what a store offers and the Catalog does not show,
-        each `{id, name, store, code, reason}`: `official_id` (homeCore's own
-        registry has a plugin with that id, which wins), `other_store` (a
-        store added earlier has it; the first added wins) and `no_build` (no
+        `hidden` lists what a source offers and the Catalog does not show,
+        each `{id, name, source, code, reason}`: `official_id` (homeCore's own
+        registry has a plugin with that id, which wins), `other_source` (a
+        source added earlier has it; the first added wins) and `no_build` (no
         version for this computer, nor for a plugin runtime on an
         interpreter homeCore has).
 
-        `stores` names each source with its `status` (`ok`, `off`,
+        `sources` names each source with its `status` (`ok`, `off`,
         `problem`, `stale`, `not_read`) and `problem` (`{code, message,
         remedy}`). A source that can't be read is named there and the others
-        are listed all the same; with no store added, an unreadable registry
+        are listed all the same; with no source added, an unreadable registry
         is 502 as before.
 
         `platform` is the computer homeCore itself runs on (`{os, arch}`, as
         an artifact's `os` and `arch` say them), for choosing which package's
         size to show.
 
-        `store`, `reviewed`, `hidden`, `stores` and `platform` since core
+        `source`, `reviewed`, `hidden`, `sources` and `platform` since core
         0.3.26.
       tags: [plugins]
       security:
@@ -3957,12 +3957,12 @@ paths:
                     type: array
                     items:
                       type: object
-                      description: "`{id, name, description, category, versions: [{version, min_core, asks?, artifacts: [{os, arch, runtime, abi, url, sha256, size, key_id}]}], icon?, icon_dark?, has_icon, has_icon_dark, store: {id, name, kind}, reviewed}`, and for a store's plugin the fields above. `icon` and `icon_dark` are the index's `{path, sha256, size, type}`; `has_icon` and `has_icon_dark` (0.3.25) say whether `GET /plugins/catalog/{id}/icon` has a picture to give (with `store` for a store's plugin)."
+                      description: "`{id, name, description, category, versions: [{version, min_core, asks?, artifacts: [{os, arch, runtime, abi, url, sha256, size, key_id}]}], icon?, icon_dark?, has_icon, has_icon_dark, source: {id, name, kind}, reviewed}`, and for a source's plugin the fields above. `icon` and `icon_dark` are the index's `{path, sha256, size, type}`; `has_icon` and `has_icon_dark` (0.3.25) say whether `GET /plugins/catalog/{id}/icon` has a picture to give (with `source` for a source's plugin)."
                       additionalProperties: true
                   hidden:
                     type: array
                     items: { type: object, additionalProperties: true }
-                  stores:
+                  sources:
                     type: array
                     items: { type: object, additionalProperties: true }
                   platform:
@@ -3972,9 +3972,9 @@ paths:
                       os: { type: string, example: linux }
                       arch: { type: string, example: x86_64 }
         "502":
-          description: The registry couldn't be fetched or verified, and no other store is added
+          description: The registry couldn't be fetched or verified, and no other source is added
         "503":
-          description: No registry is configured and no store is added
+          description: No registry is configured and no source is added
 
   /registry/plugins/{id}:
     get:
@@ -3985,10 +3985,10 @@ paths:
         - bearerAuth: []
       parameters:
         - $ref: "#/components/parameters/PluginId"
-        - name: store
+        - name: source
           in: query
           required: false
-          description: The store to look in (`store.id`). Absent, the entry the Catalog shows. Since 0.3.26.
+          description: The source to look in (`source.id`). Absent, the entry the Catalog shows. Since 0.3.26.
           schema: { type: string }
       responses:
         "200":
@@ -4001,20 +4001,20 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
-  /stores:
+  /sources:
     get:
       operationId: listStores
-      summary: The plugin stores of this homeCore
+      summary: The plugin sources of this homeCore
       description: |
         homeCore's own registry (`homecore`, always there, not removable),
-        then every store an admin added or `homecore.toml` declares
-        (`[[stores]]`), each with how it is doing.
+        then every source an admin added or `homecore.toml` declares
+        (`[[sources]]`), each with how it is doing.
 
-        A store is a signed list of plugins at an https address, in the
-        registry's format with a `store` block. homeCore does not review
-        what a store lists. A store is pinned to the key an admin confirmed
+        A source is a signed list of plugins at an https address, in the
+        registry's format with a `source` block. homeCore does not review
+        what a source lists. A source is pinned to the key an admin confirmed
         when adding it: only a list signed with that key is used. Each
-        store: `id`, `name`, `kind` (`official`, `community`, `other`),
+        source: `id`, `name`, `kind` (`official`, `community`, `other`),
         `url`, `description`, `rules`, `contact`, `key_id`, `fingerprint`
         (sha256 of the key, hex) and `fingerprint_short`, `enabled`,
         `declared` (written in `homecore.toml`; changed there),
@@ -4023,14 +4023,14 @@ paths:
         by themselves), `status` and `problem`.
 
         `problem.code`: `unreachable`, `bad_signature`, `key_changed` (the
-        store signs with another key; `new_key` carries its fingerprint, to
-        confirm with `PATCH`), `bad_index`, `wrong_store`, `rolled_back`
+        source signs with another key; `new_key` carries its fingerprint, to
+        confirm with `PATCH`), `bad_index`, `wrong_source`, `rolled_back`
         (the list is older than the last one accepted), `stale` (no list
         accepted for three days, or the list says it was made more than
-        sixty days ago). A store with a problem keeps showing its last good
+        sixty days ago). A source with a problem keeps showing its last good
         list.
 
-        `suggested` offers homeCore's community store while it is not added.
+        `suggested` offers homeCore's community plugins source while it is not added.
 
         Admin only. Added in core 0.3.26.
       tags: [plugins]
@@ -4038,14 +4038,14 @@ paths:
         - bearerAuth: []
       responses:
         "200":
-          description: The stores
+          description: The sources
           content:
             application/json:
               schema:
                 type: object
-                required: [stores, suggested]
+                required: [sources, suggested]
                 properties:
-                  stores:
+                  sources:
                     type: array
                     items: { type: object, additionalProperties: true }
                   suggested:
@@ -4055,13 +4055,13 @@ paths:
           $ref: "#/components/responses/Forbidden"
     post:
       operationId: addStore
-      summary: Add a store, pinned to the key that was confirmed
+      summary: Add a source, pinned to the key that was confirmed
       description: |
-        Reads the store again and adds it only if its key still has the
-        `fingerprint` the admin was shown by `POST /stores/preview`. The
+        Reads the source again and adds it only if its key still has the
+        `fingerprint` the admin was shown by `POST /sources/preview`. The
         key is then pinned. 409 `key_not_confirmed` when it differs, 409
-        `already_added`, 422 `bad_url`, 502 when the store can't be read or
-        its list is not signed by its key. Audited (`store.added`).
+        `already_added`, 422 `bad_url`, 502 when the source can't be read or
+        its list is not signed by its key. Audited (`source.added`).
 
         Admin only. Added in core 0.3.26.
       tags: [plugins]
@@ -4075,35 +4075,35 @@ paths:
               type: object
               required: [url, fingerprint]
               properties:
-                url: { type: string, description: "The store's https address, or that of its `index.json`." }
+                url: { type: string, description: "The source's https address, or that of its `index.json`." }
                 fingerprint: { type: string, description: The fingerprint the admin confirmed. }
       responses:
         "201":
-          description: The store, as `GET /stores` lists it
+          description: The source, as `GET /sources` lists it
           content:
             application/json:
               schema: { type: object, additionalProperties: true }
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          description: The key is not the one confirmed, or the store is already added
+          description: The key is not the one confirmed, or the source is already added
         "422":
-          description: Not a store address
+          description: Not a source address
         "502":
-          description: The store could not be read or checked
+          description: The source could not be read or checked
 
-  /stores/preview:
+  /sources/preview:
     post:
       operationId: previewStore
-      summary: Look at a store before adding it
+      summary: Look at a source before adding it
       description: |
         Reads the list at `url`, its signature and the key published beside
-        it (`pubkey.txt`), checks them, and says what the store is:
+        it (`pubkey.txt`), checks them, and says what the source is:
         `{url, id, name, kind, description, rules, contact, key_id,
         fingerprint, fingerprint_short, plugins, skipped, statement}`.
         Nothing is added. The address must be https; the list is 4 MiB at
         most. Show the admin the fingerprint and the statement, then
-        `POST /stores` with that fingerprint. Audited (`store.previewed`).
+        `POST /sources` with that fingerprint. Audited (`source.previewed`).
 
         Admin only. Added in core 0.3.26.
       tags: [plugins]
@@ -4120,7 +4120,7 @@ paths:
                 url: { type: string }
       responses:
         "200":
-          description: What the store is
+          description: What the source is
           content:
             application/json:
               schema: { type: object, additionalProperties: true }
@@ -4129,21 +4129,21 @@ paths:
         "409":
           description: Already added
         "422":
-          description: Not a store address
+          description: Not a source address
         "502":
-          description: The store could not be read or checked
+          description: The source could not be read or checked
 
-  /stores/{id}:
+  /sources/{id}:
     patch:
       operationId: updateStore
-      summary: Turn a store on or off, or confirm its new key
+      summary: Turn a source on or off, or confirm its new key
       description: |
-        `enabled: false` stops listing and installing from the store; what
+        `enabled: false` stops listing and installing from the source; what
         is installed keeps running, gets no updates and says so
-        (`store_gone` notice). `accept_key` pins the key the store now signs
+        (`source_gone` notice). `accept_key` pins the key the source now signs
         with, after an admin confirmed its fingerprint (`new_key` in
-        `GET /stores`); 409 `key_not_confirmed` when the store's key is
-        another. 409 for homeCore's own store (`official`) and for one
+        `GET /sources`); 409 `key_not_confirmed` when the source's key is
+        another. 409 for homeCore's own source (`official`) and for one
         written in `homecore.toml` (`declared`). Audited.
 
         Admin only. Added in core 0.3.26.
@@ -4166,7 +4166,7 @@ paths:
                 accept_key: { type: string, description: The fingerprint of the new key. }
       responses:
         "200":
-          description: The store
+          description: The source
           content:
             application/json:
               schema: { type: object, additionalProperties: true }
@@ -4175,18 +4175,18 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Not a store that can be changed here, or the key is not the one confirmed
+          description: Not a source that can be changed here, or the key is not the one confirmed
         "422":
           description: Nothing to change was sent
     delete:
       operationId: removeStore
-      summary: Remove a store
+      summary: Remove a source
       description: |
         Plugins installed from it stay installed and running; they get no
-        updates and say so. `plugins_kept` names them. The store's id is
-        kept for its key: another store cannot take it. 409 for homeCore's
-        own store and for one written in `homecore.toml`. Audited
-        (`store.removed`).
+        updates and say so. `plugins_kept` names them. The source's id is
+        kept for its key: another source cannot take it. 409 for homeCore's
+        own source and for one written in `homecore.toml`. Audited
+        (`source.removed`).
 
         Admin only. Added in core 0.3.26.
       tags: [plugins]
@@ -4208,18 +4208,18 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Not a store that can be removed here
+          description: Not a source that can be removed here
 
-  /stores/{id}/refresh:
+  /sources/{id}/refresh:
     post:
       operationId: refreshStore
-      summary: Read a store's list now
+      summary: Read a source's list now
       description: |
-        Answers with the store as `GET /stores` lists it, `problem`
+        Answers with the source as `GET /sources` lists it, `problem`
         included when the list was refused. `accept_changed: true` takes
         the list as it is now even where it went back (a plugin or a version
-        gone): an admin's word that the store took it away on purpose.
-        Audited (`store.refreshed`).
+        gone): an admin's word that the source took it away on purpose.
+        Audited (`source.refreshed`).
 
         Admin only. Added in core 0.3.26.
       tags: [plugins]
@@ -4240,7 +4240,7 @@ paths:
                 accept_changed: { type: boolean, default: false }
       responses:
         "200":
-          description: The store
+          description: The source
           content:
             application/json:
               schema: { type: object, additionalProperties: true }
@@ -8106,16 +8106,16 @@ paths:
                         contained:
                           type: boolean
                           description: Whether to keep it to its own folder.
-                        store:
+                        source:
                           type: boolean
                           description: |
-                            From a store, not homeCore's registry. The runtime
+                            From a source, not homeCore's registry. The runtime
                             then unpacks it strictly, runs it only on the
                             interpreter named here, and allows it `asks` and
                             nothing its own package says. Since core 0.3.26.
                         asks:
                           type: [object, "null"]
-                          description: What a store's plugin may have beyond its folder, from the store's signed index.
+                          description: What a source's plugin may have beyond its folder, from the source's signed index.
                           properties:
                             listen: { type: array, items: { type: integer } }
                             devices: { type: array, items: { type: string } }
@@ -13480,14 +13480,14 @@ components:
             The package it runs: its own id, or for a copy the package it is
             a copy of (`plugin.zwave` for `plugin.zwave-2`). Updates are
             matched on this. Since 0.3.2.
-        store:
+        source:
           type: [string, "null"]
           description: |
-            The store it was installed from (its id in `GET /stores`), when
+            The source it was installed from (its id in `GET /sources`), when
             that is not homeCore's own registry. Also in `GET /plugins/status`.
-            A plugin whose store withdrew it carries a `withdrawn` notice
-            with the store's reason; one whose store was removed or turned
-            off a `store_gone` notice. Neither is stopped or removed. Since
+            A plugin whose source withdrew it carries a `withdrawn` notice
+            with the source's reason; one whose source was removed or turned
+            off a `source_gone` notice. Neither is stopped or removed. Since
             0.3.25.
         display_name:
           type: [string, "null"]
@@ -13546,7 +13546,7 @@ components:
             it off or on with `PATCH /plugins/{id}`. A contained plugin that
             cannot be contained on this machine is not started and carries a
             `cannot_contain` notice. For a plugin on a plugin runtime this is
-            its placement's setting (off by default, on for a store's
+            its placement's setting (off by default, on for a source's
             plugin) and the runtime enforces it and reports back:
             `containment` is what the runtime last said is in force, `null`
             until it has, and a `cannot_contain` notice says the runtime

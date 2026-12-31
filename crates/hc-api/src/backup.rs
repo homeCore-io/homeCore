@@ -21,7 +21,7 @@
 //!   layout the house it came from had, and goes back to wherever the plugin
 //!   keeps its settings on the house it is restored to.
 //!   `config/plugins/containment.json` (which plugins run contained) too,
-//!   and `config/plugins/stores.json` (the plugin stores an admin added, the
+//!   and `config/plugins/sources.json` (the plugin sources an admin added, the
 //!   key each is pinned to and how far its list had got).
 //! - `plugin-data/<plugin_id>/…` — what an installed plugin keeps in its own
 //!   data folder (`plugins/<id>/data/`): its device list and the files it
@@ -724,12 +724,12 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
             }
             own.push(format!("{id}.toml"));
         }
-        // The plugin stores an admin added, with the key each is pinned to
+        // The plugin sources an admin added, with the key each is pinned to
         // and how far its list had got.
         add_file_opt(
             &mut zip,
-            &store.dir().join(crate::stores::STORES_FILE),
-            &format!("{CENTRAL_PLUGINS}{}", crate::stores::STORES_FILE),
+            &store.dir().join(crate::sources::SOURCES_FILE),
+            &format!("{CENTRAL_PLUGINS}{}", crate::sources::SOURCES_FILE),
             opts,
         )?;
         // Which plugins run contained, kept apart from the list.
@@ -887,7 +887,7 @@ fn beside_name_ok(name: &str) -> bool {
         && !name.ends_with(".toml")
         && !name.starts_with("managed.toml")
         && name != crate::managed_plugins::CONTAINMENT_FILE
-        && name != crate::stores::STORES_FILE
+        && name != crate::sources::SOURCES_FILE
         && name != crate::plugin_layout::BACKED_UP
 }
 
@@ -1705,7 +1705,7 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
             let file = name_str.strip_prefix(CENTRAL_PLUGINS)?;
             let store = paths.plugins_store.as_ref()?;
             if file == crate::managed_plugins::CONTAINMENT_FILE
-                || file == crate::stores::STORES_FILE
+                || file == crate::sources::SOURCES_FILE
             {
                 return Some(store.dir().join(file));
             }
@@ -4016,9 +4016,13 @@ mod tests {
         fs::write(hue_data.join("config/thumbs/2.png"), b"cache").unwrap();
         fs::create_dir_all(hue_data.join("scenes/thumbs")).unwrap();
         fs::write(hue_data.join("scenes/thumbs/3.png"), b"not a cache there").unwrap();
-        // The plugin stores an admin added, and the key each is pinned to.
-        let stores = br#"{"stores":[{"id":"community","url":"https://store.example.net/index.json","key":"a2V5"}]}"#;
-        fs::write(house.store().dir().join(crate::stores::STORES_FILE), stores).unwrap();
+        // The plugin sources an admin added, and the key each is pinned to.
+        let sources = br#"{"sources":[{"id":"community","url":"https://source.example.net/index.json","key":"a2V5"}]}"#;
+        fs::write(
+            house.store().dir().join(crate::sources::SOURCES_FILE),
+            sources,
+        )
+        .unwrap();
         let mut src = make_paths(&house.home, vec![]);
         src.plugins_store = Some(house.store());
         let bytes = build_zip(&src).unwrap();
@@ -4029,7 +4033,7 @@ mod tests {
             "config/plugins/plugin.byhand.toml",
             "config/plugins/managed.toml",
             "config/plugins/containment.json",
-            "config/plugins/stores.json",
+            "config/plugins/sources.json",
             "plugin-data/plugin.weather/config/.weather-places.json",
             "plugin-data/plugin.weather/config/.published-device-ids.plugin.weather.json",
             "plugin-data/plugin.weather/saved/deep/thing.bin",
@@ -4113,8 +4117,8 @@ mod tests {
         assert_eq!(fs::read(weather.join("notes.json")).unwrap(), b"{}");
         assert!(home.join("config/plugins/containment.json").is_file());
         assert_eq!(
-            fs::read(home.join("config/plugins/stores.json")).unwrap(),
-            stores
+            fs::read(home.join("config/plugins/sources.json")).unwrap(),
+            sources
         );
         assert!(home
             .join("config/plugins/.published-device-ids.plugin.byhand.json")

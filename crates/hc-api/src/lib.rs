@@ -64,8 +64,8 @@ pub mod registry;
 pub mod room_lights_handlers;
 pub mod rotation_handlers;
 pub mod rule_file_store;
-pub mod store_runtime;
-pub mod stores;
+pub mod source_runtime;
+pub mod sources;
 pub mod streaming;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -230,7 +230,7 @@ pub const CANNOT_CONTAIN: &str = "cannot_contain";
 /// Whether a notice on a running plugin is one homeCore itself put there,
 /// which the plugin's own report of itself must not wipe.
 fn core_notice(code: &str) -> bool {
-    code == plugin_layout::NOT_MOVED || code == stores::WITHDRAWN || code == stores::STORE_GONE
+    code == plugin_layout::NOT_MOVED || code == sources::WITHDRAWN || code == sources::SOURCE_GONE
 }
 
 /// The volatile half of a [`PluginRecord`] — everything a live view needs to
@@ -494,8 +494,8 @@ pub struct AppState {
     /// Client for the remote signed plugin registry. `None` when `[registry]`
     /// isn't configured (browse/registry-install then return 503).
     pub registry: Option<Arc<registry::RegistryClient>>,
-    /// The other plugin stores an admin added, and their pinned keys.
-    pub stores: Option<Arc<stores::Stores>>,
+    /// The other plugin sources an admin added, and their pinned keys.
+    pub sources: Option<Arc<sources::Sources>>,
     /// Policy for who may enroll as a plugin runtime. Carried on state rather
     /// than read per-request so the gate cannot drift from what the
     /// Configuration screen shows. The records themselves live in `store`.
@@ -1087,7 +1087,7 @@ impl AppState {
             mqtt_takeover: None,
             plugin_spawn: None,
             registry: None,
-            stores: None,
+            sources: None,
             management_rpc: None,
             log_level_handle: None,
             homecore_version: env!("CARGO_PKG_VERSION"),
@@ -1397,8 +1397,8 @@ impl AppState {
         self
     }
 
-    pub fn with_stores(mut self, stores: Arc<stores::Stores>) -> Self {
-        self.stores = Some(stores);
+    pub fn with_sources(mut self, sources: Arc<sources::Sources>) -> Self {
+        self.sources = Some(sources);
         self
     }
 
@@ -1870,13 +1870,16 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/plugin-runtimes/{id}/reset",
             post(plugin_runtime_handlers::reset_runtime),
         )
-        .route("/stores", get(stores::list_stores).post(stores::add_store))
-        .route("/stores/preview", post(stores::preview_store))
         .route(
-            "/stores/{id}",
-            patch(stores::patch_store).delete(stores::delete_store),
+            "/sources",
+            get(sources::list_sources).post(sources::add_source),
         )
-        .route("/stores/{id}/refresh", post(stores::refresh_store))
+        .route("/sources/preview", post(sources::preview_source))
+        .route(
+            "/sources/{id}",
+            patch(sources::patch_source).delete(sources::delete_source),
+        )
+        .route("/sources/{id}/refresh", post(sources::refresh_source))
         .route("/registry/plugins", get(handlers::browse_registry))
         .route("/registry/plugins/{id}", get(handlers::get_registry_plugin))
         .route(

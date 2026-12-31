@@ -5223,7 +5223,7 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
 }
 
 /// What a plugin placed on a plugin runtime says beside the rest: the
-/// runtime it runs on and, for one from a store, the store, who published it
+/// runtime it runs on and, for one from a source, the source, who published it
 /// and what it may have there beyond its own folder.
 fn with_placement(
     seen: &mut Value,
@@ -5243,8 +5243,8 @@ fn with_placement(
         .cloned()
         .unwrap_or_default();
     seen["runtime"] = json!({ "id": p.runtime_id, "name": name, "kind": kind });
-    if let Some(store) = crate::stores::store_of(&p.source) {
-        seen["store"] = json!(store);
+    if let Some(source) = crate::sources::source_id_of(&p.source) {
+        seen["source"] = json!(source);
         seen["publisher"] = json!(p.publisher);
         seen["asks"] = json!(p.asks);
     }
@@ -5267,10 +5267,10 @@ fn with_identity(
     seen["display_name"] = json!(mp.name_of(id));
     // Whether `GET /plugins/{id}/icon` has a picture to give.
     let record = mp.record(id);
-    // The store it was installed from, when it is not homeCore's own.
-    seen["store"] = json!(record
+    // The source it was installed from, when it is not homeCore's own.
+    seen["source"] = json!(record
         .as_ref()
-        .and_then(|r| crate::stores::store_of(&r.source).map(str::to_string)));
+        .and_then(|r| crate::sources::source_id_of(&r.source).map(str::to_string)));
     // The name its package had when installed, for when no Catalog lists it.
     seen["package_name"] = json!(record.as_ref().map(|r| r.name.clone()));
     seen["has_icon"] = json!(record.as_ref().is_some_and(|r| !r.icon.is_empty()));
@@ -5294,8 +5294,8 @@ fn with_identity(
 /// whether `GET /plugins/catalog/{id}/icon` has a picture to give.
 fn catalog_entry(p: &crate::registry::RegistryPlugin) -> Value {
     let mut entry = json!(p);
-    entry["store"] = json!({
-        "id": crate::stores::OFFICIAL_ID,
+    entry["source"] = json!({
+        "id": crate::sources::OFFICIAL_ID,
         "name": "homeCore",
         "kind": "official",
     });
@@ -5590,16 +5590,16 @@ pub async fn get_plugin_file(
 pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
     let hosted_contained = crate::plugin_runtime_handlers::contained_hosted(&s);
-    // The store each was installed from, when not homeCore's own: a list
-    // needs it to offer an update only from that store.
-    let stores: HashMap<String, String> = s
+    // The source each was installed from, when not homeCore's own: a list
+    // needs it to offer an update only from that source.
+    let sources: HashMap<String, String> = s
         .managed_plugins
         .as_ref()
         .map(|mp| {
             mp.records()
                 .into_iter()
                 .filter_map(|r| {
-                    crate::stores::store_of(&r.source)
+                    crate::sources::source_id_of(&r.source)
                         .map(str::to_string)
                         .map(|st| (r.id, st))
                 })
@@ -5608,7 +5608,7 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
         .unwrap_or_default();
     // Its name and whether it has an icon, from what was installed: a list
     // shows both for a plugin no Catalog lists (an uploaded one, one whose
-    // store was removed) as its own page does.
+    // source was removed) as its own page does.
     let installed: HashMap<String, (Option<String>, String, bool, bool)> = s
         .managed_plugins
         .as_ref()
@@ -5625,7 +5625,7 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
                 .collect()
         })
         .unwrap_or_default();
-    // Where each placed plugin runs, and what a store's one may have there.
+    // Where each placed plugin runs, and what a source's one may have there.
     let runtimes = s.store.plugin_runtimes();
     let runtime_names: HashMap<String, (String, String)> = runtimes
         .list()
@@ -5646,8 +5646,8 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
             let mut seen = json!(crate::PluginStatus::from(
                 &crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained)
             ));
-            if let Some(store) = stores.get(&r.plugin_id) {
-                seen["store"] = json!(store);
+            if let Some(source) = sources.get(&r.plugin_id) {
+                seen["source"] = json!(source);
             }
             if let Some((name, package_name, icon, icon_dark)) = installed.get(&r.plugin_id) {
                 seen["display_name"] = json!(name);
@@ -6026,7 +6026,7 @@ pub async fn deregister_plugin(
     let unplaced = match s.store.plugin_runtimes().placement_of(&id) {
         Ok(Some(p)) => match s.store.plugin_runtimes().unplace(&p.runtime_id, &id) {
             Ok(gone) => {
-                crate::store_runtime::forget(&id);
+                crate::source_runtime::forget(&id);
                 if let Some(ctx) = &s.plugin_install {
                     crate::plugin_icon::forget_placed_icons(&ctx.plugins_dir, &id);
                 }
@@ -6155,11 +6155,11 @@ pub async fn deregister_plugin(
         .into_response()
 }
 
-/// The stores as the Catalog names them: enough to badge a card and to say
+/// The sources as the Catalog names them: enough to badge a card and to say
 /// what is wrong with one, for anyone who may see plugins.
-fn catalog_stores(s: &AppState, official_problem: Option<&str>) -> Vec<Value> {
+fn catalog_sources(s: &AppState, official_problem: Option<&str>) -> Vec<Value> {
     let mut out = vec![json!({
-        "id": crate::stores::OFFICIAL_ID,
+        "id": crate::sources::OFFICIAL_ID,
         "name": "homeCore",
         "kind": "official",
         "enabled": s.registry.is_some(),
@@ -6170,13 +6170,13 @@ fn catalog_stores(s: &AppState, official_problem: Option<&str>) -> Vec<Value> {
         },
         "problem": official_problem.map(|why| json!({
             "code": "unreachable",
-            "message": format!("homeCore's own store could not be read: {why}."),
+            "message": format!("homeCore's own source could not be read: {why}."),
             "remedy": "Its plugins are not listed until it can be; homeCore tries again when \
                        the Catalog is next opened",
         })),
     })];
-    if let Some(stores) = &s.stores {
-        out.extend(stores.list().into_iter().map(|v| {
+    if let Some(sources) = &s.sources {
+        out.extend(sources.list().into_iter().map(|v| {
             json!({
                 "id": v["id"], "name": v["name"], "kind": v["kind"],
                 "enabled": v["enabled"], "status": v["status"], "problem": v["problem"],
@@ -6186,12 +6186,12 @@ fn catalog_stores(s: &AppState, official_problem: Option<&str>) -> Vec<Value> {
     out
 }
 
-/// Every plugin on offer: homeCore's own registry first, then each store in
-/// the order it was added. A source that can't be read is named in `stores`
+/// Every plugin on offer: homeCore's own registry first, then each source in
+/// the order it was added. A source that can't be read is named in `sources`
 /// with what is wrong; the others are listed all the same.
 async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Response>> {
-    let stores = s.stores.clone().filter(|st| !st.is_empty());
-    if s.registry.is_none() && stores.is_none() {
+    let sources = s.sources.clone().filter(|st| !st.is_empty());
+    if s.registry.is_none() && sources.is_none() {
         return Err(Box::new(
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -6205,13 +6205,13 @@ async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Respo
     if let Some(reg) = &s.registry {
         match reg.index().await {
             Ok(idx) => {
-                if let Some(stores) = &stores {
-                    stores.note_official(&idx);
+                if let Some(sources) = &sources {
+                    sources.note_official(&idx);
                 }
                 plugins.extend(idx.plugins.iter().map(catalog_entry));
             }
-            // With no other store this is the whole Catalog failing, as before.
-            Err(e) if stores.is_none() => {
+            // With no other source this is the whole Catalog failing, as before.
+            Err(e) if sources.is_none() => {
                 return Err(Box::new(
                     (
                         StatusCode::BAD_GATEWAY,
@@ -6223,7 +6223,7 @@ async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Respo
             Err(e) => {
                 tracing::warn!(
                     "homeCore's own plugin registry could not be read for the Catalog ({e:#}); \
-                     the other stores are listed without it, and it is read again when the \
+                     the other sources are listed without it, and it is read again when the \
                      Catalog is next opened"
                 );
                 official_problem = Some(format!("{e:#}"));
@@ -6231,17 +6231,17 @@ async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Respo
         }
     }
     let mut hidden = Vec::new();
-    if let Some(stores) = &stores {
-        crate::stores::refresh_for_catalog(stores).await;
-        crate::stores::apply_notices(s).await;
-        let (entries, left_out) = stores.catalog(s.homecore_version);
+    if let Some(sources) = &sources {
+        crate::sources::refresh_for_catalog(sources).await;
+        crate::sources::apply_notices(s).await;
+        let (entries, left_out) = sources.catalog(s.homecore_version);
         plugins.extend(entries);
         hidden = left_out;
     }
     Ok(json!({
         "plugins": plugins,
         "hidden": hidden,
-        "stores": catalog_stores(s, official_problem.as_deref()),
+        "sources": catalog_sources(s, official_problem.as_deref()),
         // What this homeCore runs on: which of a version's packages it would
         // install, so the app shows that one's size.
         "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
@@ -6249,7 +6249,7 @@ async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Respo
 }
 
 /// `GET /api/v1/registry/plugins`: the Catalog. homeCore's own registry and
-/// every store an admin added, each entry saying which it is from.
+/// every source an admin added, each entry saying which it is from.
 pub async fn browse_registry(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     match merged_catalog(&s).await {
         Ok(catalog) => (StatusCode::OK, Json(catalog)).into_response(),
@@ -6258,10 +6258,10 @@ pub async fn browse_registry(State(s): State<AppState>, _: PluginsRead) -> impl 
 }
 
 #[derive(Deserialize, Default)]
-pub struct FromStore {
-    /// The store to look in. Absent: wherever the Catalog shows the plugin.
+pub struct FromSource {
+    /// The source to look in. Absent: wherever the Catalog shows the plugin.
     #[serde(default)]
-    pub store: Option<String>,
+    pub source: Option<String>,
 }
 
 /// `GET /api/v1/registry/plugins/:id`: one plugin of the Catalog.
@@ -6269,7 +6269,7 @@ pub async fn get_registry_plugin(
     State(s): State<AppState>,
     _: PluginsRead,
     Path(id): Path<String>,
-    Query(q): Query<FromStore>,
+    Query(q): Query<FromSource>,
 ) -> impl IntoResponse {
     let catalog = match merged_catalog(&s).await {
         Ok(c) => c,
@@ -6277,7 +6277,7 @@ pub async fn get_registry_plugin(
     };
     let found = catalog["plugins"].as_array().and_then(|list| {
         list.iter().find(|p| {
-            p["id"] == id.as_str() && q.store.as_deref().is_none_or(|st| p["store"]["id"] == st)
+            p["id"] == id.as_str() && q.source.as_deref().is_none_or(|st| p["source"]["id"] == st)
         })
     });
     match found {
@@ -6305,7 +6305,7 @@ struct InstalledPublishers {
     /// Core's install records: id → publisher (empty before publishers were kept).
     records: HashMap<String, String>,
     placed: HashSet<String>,
-    /// The publisher of each plugin placed from a store.
+    /// The publisher of each plugin placed from a source.
     placed_pins: HashMap<String, String>,
     /// Every placement, by plugin id, and each runtime's name and kind.
     placements: HashMap<String, hc_state::plugin_runtime_store::PlacementRecord>,
@@ -6426,7 +6426,7 @@ impl InstalledPublishers {
         match self.records.get(id) {
             Some(p) if p.is_empty() => Installed::Unpinned,
             Some(p) => Installed::Pinned(p.clone()),
-            // Placed from a store: pinned to that store and publisher, as
+            // Placed from a source: pinned to that source and publisher, as
             // one installed here is.
             None if self.placed_pins.contains_key(id) => {
                 Installed::Pinned(self.placed_pins[id].clone())
@@ -6495,15 +6495,15 @@ pub async fn install_plugin(
 
     // A package must come from the publisher of what it installs over, unless
     // the operator replaces the publisher on purpose.
-    // A plugin from another store (not homeCore's own registry).
-    let from_store: Option<String> = body
-        .get("store")
+    // A plugin from another source (not homeCore's own registry).
+    let from_source: Option<String> = body
+        .get("source")
         .and_then(Value::as_str)
-        .filter(|st| !st.is_empty() && *st != crate::stores::OFFICIAL_ID)
+        .filter(|st| !st.is_empty() && *st != crate::sources::OFFICIAL_ID)
         .map(str::to_string);
-    // Never for a store's plugin: its updates come from the same store and
+    // Never for a source's plugin: its updates come from the same source and
     // publisher, or not at all.
-    let replace_publisher = from_store.is_none()
+    let replace_publisher = from_source.is_none()
         && body
             .get("replace_publisher")
             .and_then(Value::as_bool)
@@ -6555,33 +6555,33 @@ pub async fn install_plugin(
     // A downloaded temp file must outlive the blocking install that reads it.
     let mut _download_guard: Option<tempfile::NamedTempFile> = None;
     let origin;
-    let archive_path = if let (Some(id), Some(store_id)) = (
+    let archive_path = if let (Some(id), Some(source_id)) = (
         body.get("id").and_then(Value::as_str),
-        from_store.as_deref(),
+        from_source.as_deref(),
     ) {
-        let Some(stores) = s.stores.clone() else {
+        let Some(sources) = s.sources.clone() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "plugin stores are not set up on this server" })),
+                Json(json!({ "error": "plugin sources are not set up on this server" })),
             )
                 .into_response();
         };
-        // homeCore's own ids are homeCore's: they are read before a store's
+        // homeCore's own ids are homeCore's: they are read before a source's
         // plugin is taken, and without them nothing is.
         if let Some(reg) = &s.registry {
             match reg.index().await {
-                Ok(idx) => stores.note_official(&idx),
+                Ok(idx) => sources.note_official(&idx),
                 Err(e) => {
                     tracing::warn!(
                         plugin_id = %id,
-                        store = %store_id,
-                        "Did not install {id} from the store {store_id}: homeCore's own                          registry could not be read ({e:#}), so it could not be checked that                          the id is not one of homeCore's own. Try again"
+                        source = %source_id,
+                        "Did not install {id} from the source {source_id}: homeCore's own                          registry could not be read ({e:#}), so it could not be checked that                          the id is not one of homeCore's own. Try again"
                     );
                     return (
                         StatusCode::BAD_GATEWAY,
                         Json(json!({
                             "error": format!(
-                                "homeCore's own store could not be read ({e:#}), so it could                                  not be checked that {id} is not one of its plugins; nothing                                  was installed. Try again"
+                                "homeCore's own source could not be read ({e:#}), so it could                                  not be checked that {id} is not one of its plugins; nothing                                  was installed. Try again"
                             ),
                             "code": "official_unreadable",
                         })),
@@ -6594,9 +6594,9 @@ pub async fn install_plugin(
             .get("accept_risk")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let found = match stores
+        let found = match sources
             .resolve(
-                store_id,
+                source_id,
                 id,
                 body.get("version").and_then(Value::as_str),
                 s.homecore_version,
@@ -6607,15 +6607,15 @@ pub async fn install_plugin(
             Err(p) => {
                 tracing::warn!(
                     plugin_id = %id,
-                    store = %store_id,
+                    source = %source_id,
                     code = %p.code,
-                    "Did not install {id} from the store {store_id}: {p}"
+                    "Did not install {id} from the source {source_id}: {p}"
                 );
                 return (p.status(), Json(p.body())).into_response();
             }
         };
         listed_single = found.single;
-        // What it would install over must have come from the same store and
+        // What it would install over must have come from the same source and
         // publisher. Another copy beside it is a new plugin, and may.
         if install_as != InstallAs::NewInstance {
             let over = match &install_as {
@@ -6630,16 +6630,16 @@ pub async fn install_plugin(
             ) {
                 tracing::warn!(
                     plugin_id = %over,
-                    store = %store_id,
-                    "Did not install {id} from {}: {over} is installed from {}, and an update                      must come from the same store and publisher. Remove {over} first to                      install this one",
-                    found.store_name,
+                    source = %source_id,
+                    "Did not install {id} from {}: {over} is installed from {}, and an update                      must come from the same source and publisher. Remove {over} first to                      install this one",
+                    found.source_name,
                     crate::plugin_install::describe_publisher(&c.installed)
                 );
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({
                         "error": format!(
-                            "{over} is installed from {}; this one is from {}. An update must                              come from the same store and publisher, so it was not installed.                              Remove {over} first to install this one",
+                            "{over} is installed from {}; this one is from {}. An update must                              come from the same source and publisher, so it was not installed.                              Remove {over} first to install this one",
                             crate::plugin_install::describe_publisher(&c.installed),
                             crate::plugin_install::describe_publisher(&c.offered)
                         ),
@@ -6659,11 +6659,11 @@ pub async fn install_plugin(
         // Where it runs: here, or on a plugin runtime when it is written in
         // another language. Decided before the person is asked to agree, so
         // what they agree to says where.
-        let on_core = match crate::store_runtime::install(
+        let on_core = match crate::source_runtime::install(
             &s,
             &mp,
             &ctx,
-            &stores,
+            &sources,
             &found,
             id,
             &instance,
@@ -6672,19 +6672,19 @@ pub async fn install_plugin(
         )
         .await
         {
-            crate::store_runtime::Outcome::OnCore(artifact) => artifact,
-            crate::store_runtime::Outcome::Answered(response) => return *response,
+            crate::source_runtime::Outcome::OnCore(artifact) => artifact,
+            crate::source_runtime::Outcome::Answered(response) => return *response,
         };
         let f = match found.client.download_artifact(&on_core).await {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(
                     plugin_id = %id,
-                    store = %store_id,
+                    source = %source_id,
                     url = %on_core.url,
-                    "Did not install {id} {} from {}: its package could not be had or is not                      the one the store's signed list names ({e:#}). Nothing was changed; try                      again",
+                    "Did not install {id} {} from {}: its package could not be had or is not                      the one the source's signed list names ({e:#}). Nothing was changed; try                      again",
                     found.version.version,
-                    found.store_name
+                    found.source_name
                 );
                 return (
                     StatusCode::BAD_GATEWAY,
@@ -7329,7 +7329,7 @@ pub async fn install_plugin(
             "reinstall": outcome.reinstall,
             "contained": record.contained,
             "asks": { "listen": record.listen, "devices": record.devices },
-            "store": crate::stores::store_of(&record.source),
+            "source": crate::sources::source_id_of(&record.source),
             "publisher": record.publisher,
             "activated": activated,
             "note": if activated {
@@ -8188,7 +8188,7 @@ pub async fn patch_plugin(
             // On a plugin runtime: the placement says, and its runtime has
             // not yet said what is in force under the new rule.
             if let Some(contained) = crate::plugin_runtime_handlers::placement_contained(&s, &id) {
-                let in_force = crate::store_runtime::report_of(&id)
+                let in_force = crate::source_runtime::report_of(&id)
                     .filter(|r| r.contained == contained)
                     .and_then(|r| r.in_force)
                     .map(|f| crate::Containment {

@@ -73,7 +73,7 @@ pub struct PluginVersion {
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
     /// What this version asks for beyond its own folder, when the index says
-    /// (a store of other people's plugins does, so the person installing is
+    /// (a source of other people's plugins does, so the person installing is
     /// told first). Its package may ask for no more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<crate::plugin_install::ListedAsks>,
@@ -487,7 +487,7 @@ fn http_client(
     }
 }
 
-/// The client small signed files (a store's index, its key) are read with.
+/// The client small signed files (a source's index, its key) are read with.
 pub(crate) fn small_http_client() -> reqwest::Client {
     http_client(CONNECT_WITHIN, std::time::Duration::from_secs(30))
 }

@@ -23,7 +23,7 @@ mod page;
 mod plugin;
 mod reconcile;
 #[cfg(test)]
-mod store_plugins;
+mod source_plugins;
 mod supervisor;
 
 use anyhow::{Context, Result};

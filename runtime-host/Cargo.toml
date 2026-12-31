@@ -39,6 +39,6 @@ nix          = { version = "0.29", features = ["signal"] }
 
 [dev-dependencies]
 tempfile = "3"
-# The end-to-end test installs a store's plugin from a real homeCore API.
+# The end-to-end test installs a source's plugin from a real homeCore API.
 hc-api   = { path = "../crates/hc-api", features = ["test-support"] }
 zip      = { version = "9", default-features = false, features = ["deflate"] }

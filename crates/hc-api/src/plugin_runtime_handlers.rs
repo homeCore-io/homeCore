@@ -111,7 +111,7 @@ pub fn as_seen_placed(
     // What is in force is what its runtime said, for a run under the rule
     // as it is now: nothing until it has said so.
     let said =
-        crate::store_runtime::report_of(&rec.plugin_id).filter(|r| r.contained == rec.contained);
+        crate::source_runtime::report_of(&rec.plugin_id).filter(|r| r.contained == rec.contained);
     rec.containment = said
         .as_ref()
         .and_then(|r| r.in_force)
@@ -123,7 +123,7 @@ pub fn as_seen_placed(
     rec.notices.retain(|n| n.code != crate::CANNOT_CONTAIN);
     if let Some(why) = said.as_ref().and_then(|r| r.refused.as_deref()) {
         rec.notices
-            .push(crate::store_runtime::cannot_contain_notice(why));
+            .push(crate::source_runtime::cannot_contain_notice(why));
     }
     rec
 }
@@ -821,7 +821,7 @@ pub fn place_on_runtime(
 
     // An update, or a move to another runtime, runs as it did before: an
     // admin's choice to contain it is not undone by either.
-    // A first placement from a store runs contained: it is not homeCore's own.
+    // A first placement from a source runs contained: it is not homeCore's own.
     let (contained, uncontained_by, uncontained_at) = match store(state).placement_of(plugin_id) {
         Ok(Some(before)) => (
             before.contained,
@@ -868,18 +868,18 @@ pub fn place_on_runtime(
         uncontained_at,
     })?;
     // What its runtime said of the run before no longer holds.
-    crate::store_runtime::forget(plugin_id);
+    crate::source_runtime::forget(plugin_id);
     nudge_runtime(state, runtime_id);
     Ok(())
 }
 
-/// Where a placement came from, when that is a store and not homeCore's own
+/// Where a placement came from, when that is a source and not homeCore's own
 /// registry.
 #[derive(Debug, Clone)]
 pub struct PlacedFrom {
-    /// `store:<id>`.
+    /// `source:<id>`.
     pub source: String,
-    /// `<store>:<publisher>`, as the store's signed index said.
+    /// `<source>:<publisher>`, as the source's signed index said.
     pub publisher: String,
     /// What that index said it asks for.
     pub asks: hc_state::plugin_runtime_store::PlacedAsks,
@@ -1050,12 +1050,12 @@ pub async fn list_placements(
                 // Whether the runtime keeps it to its own folder. A runtime
                 // older than containment ignores the key and runs it as before.
                 "contained": p.contained,
-                // From a store: the runtime then unpacks it strictly, runs
+                // From a source: the runtime then unpacks it strictly, runs
                 // it only on the interpreter named here, and gives it what
                 // `asks` lists and no more, whatever its package says. A
-                // runtime older than stores ignores both keys; homeCore
+                // runtime older than sources ignores both keys; homeCore
                 // checks the package itself before it serves it.
-                "store": !p.source.is_empty(),
+                "from_source": !p.source.is_empty(),
                 "asks": p.asks,
                 // What the runtime makes the plugin's environment from. The
                 // runtime fetches it from core, as it does the artifact.
@@ -1195,7 +1195,7 @@ pub async fn get_placement_artifact(
         return err(StatusCode::NOT_FOUND, "no such placement on this runtime");
     };
     if !placement.source.is_empty() {
-        return serve_store_package(&state, &rec, &placement).await;
+        return serve_source_package(&state, &rec, &placement).await;
     }
 
     // Re-resolve rather than trusting the URL recorded at placement time: this
@@ -1305,15 +1305,15 @@ pub async fn get_placement_artifact(
         .into_response()
 }
 
-/// Serve the package of a plugin placed from a store.
+/// Serve the package of a plugin placed from a source.
 ///
 /// The same boundary as a package from homeCore's own registry, with the
-/// store in the registry's place: homeCore finds the package again in the
-/// store's signed index by the sha256 it was placed with, downloads it from
+/// source in the registry's place: homeCore finds the package again in the
+/// source's signed index by the sha256 it was placed with, downloads it from
 /// a host that index allows, checks the sha256, and reads the package
-/// ([`crate::store_runtime::check_package`]) before a byte goes to the
+/// ([`crate::source_runtime::check_package`]) before a byte goes to the
 /// runtime. The runtime is given bytes and a sha256, never an address.
-async fn serve_store_package(
+async fn serve_source_package(
     state: &AppState,
     rec: &RuntimeRecord,
     placement: &hc_state::plugin_runtime_store::PlacementRecord,
@@ -1328,14 +1328,14 @@ async fn serve_store_package(
         );
         err(code, why)
     };
-    let Some(stores) = state.stores.clone() else {
+    let Some(sources) = state.sources.clone() else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "plugin stores are not set up on this homeCore.".into(),
+            "plugin sources are not set up on this homeCore.".into(),
         );
     };
     // A runtime put back to an older image since the install gets nothing.
-    if let Some(why) = svc::too_old_for_stores(&rec.name, rec.host_version.as_deref()) {
+    if let Some(why) = svc::too_old_for_sources(&rec.name, rec.host_version.as_deref()) {
         return refuse(StatusCode::CONFLICT, format!("{why}."));
     }
     let (Some(arch), Some(interp)) = (rec.arch.as_deref(), placement.interpreter.as_ref()) else {
@@ -1345,7 +1345,7 @@ async fn serve_store_package(
                 .into(),
         );
     };
-    let (client, art, asks) = match stores
+    let (client, art, asks) = match sources
         .placed_package(
             &placement.source,
             placement.package(),
@@ -1374,7 +1374,7 @@ async fn serve_store_package(
     }
     // What the admin's install downloaded and checked, when it is still
     // here; else the same package, downloaded and checked again.
-    let file = match stores.checked(&art.sha256) {
+    let file = match sources.checked(&art.sha256) {
         Some(f) => f,
         None => {
             let counted = crate::install_progress::package_key(plugin_id);
@@ -1389,13 +1389,13 @@ async fn serve_store_package(
                     return refuse(
                         StatusCode::BAD_GATEWAY,
                         format!(
-                            "its package could not be had from the store, or is not the one \
-                             the store's signed list names ({e:#})."
+                            "its package could not be had from the source, or is not the one \
+                             the source's signed list names ({e:#})."
                         ),
                     )
                 }
             };
-            let want = crate::store_runtime::Expect {
+            let want = crate::source_runtime::Expect {
                 package: placement.package(),
                 version: &placement.version,
                 kind: &art.runtime,
@@ -1403,7 +1403,7 @@ async fn serve_store_package(
                 arch: &art.arch,
                 asks: &asks,
             };
-            if let Err(why) = crate::store_runtime::check_package(f.path(), &want) {
+            if let Err(why) = crate::source_runtime::check_package(f.path(), &want) {
                 return refuse(
                     StatusCode::CONFLICT,
                     format!("its package is refused: {why}."),
@@ -1474,7 +1474,7 @@ pub async fn report_containment(
     let placed: std::collections::HashSet<String> =
         match store(&state).placements_for(&rec.runtime_id) {
             Ok(list) => list.into_iter().map(|p| p.plugin_id).collect(),
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("source: {e}")),
         };
     for r in &said.plugins {
         if !placed.contains(&r.plugin_id) {
@@ -1486,7 +1486,7 @@ pub async fn report_containment(
             );
             continue;
         }
-        let before = crate::store_runtime::report_of(&r.plugin_id);
+        let before = crate::source_runtime::report_of(&r.plugin_id);
         if before.as_ref() == Some(r) {
             continue;
         }
@@ -1513,7 +1513,7 @@ pub async fn report_containment(
             ),
         }
     }
-    crate::store_runtime::take_reports(&rec.runtime_id, &placed, said.plugins);
+    crate::source_runtime::take_reports(&rec.runtime_id, &placed, said.plugins);
     StatusCode::NO_CONTENT.into_response()
 }
 

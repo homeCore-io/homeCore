@@ -1,5 +1,5 @@
-//! A homeCore with a store and plugin runtimes, for tests: here, and in
-//! `hc-runtime-host`, whose end-to-end test installs a store's plugin onto a
+//! A homeCore with a source and plugin runtimes, for tests: here, and in
+//! `hc-runtime-host`, whose end-to-end test installs a source's plugin onto a
 //! real host against this (`--features test-support`).
 //!
 //! Everything is served from this machine on a port the system picks, and
@@ -8,7 +8,7 @@
 
 use crate::auth_middleware::{PluginsRead, PluginsWrite};
 use crate::registry::RegistryClient;
-use crate::stores::Stores;
+use crate::sources::Sources;
 use crate::AppState;
 use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
@@ -97,7 +97,7 @@ pub fn tar_zst(entries: &[Packed]) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-/// Files served from this machine: a store's index and its packages.
+/// Files served from this machine: a source's index and its packages.
 #[derive(Clone)]
 pub struct Served {
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -144,13 +144,13 @@ impl Served {
     }
 }
 
-/// A homeCore with one community store, its own registry, and plugin
+/// A homeCore with one community plugins source, its own registry, and plugin
 /// runtimes turned on.
 pub struct Lab {
     pub state: AppState,
     pub served: Served,
     pub root: PathBuf,
-    store_key: SigningKey,
+    source_key: SigningKey,
     added: Mutex<bool>,
 }
 
@@ -204,10 +204,10 @@ impl Lab {
         .with_plugin_install(Arc::new(ctx))
         .with_plugin_runtimes(hc_config::PluginRuntimesSection { enabled: true })
         .with_registry(registry)
-        .with_stores(Arc::new(Stores::open_with(
+        .with_sources(Arc::new(Sources::open_with(
             &config_plugins,
             &[],
-            crate::stores::Policy {
+            crate::sources::Policy {
                 loopback_http: true,
             },
         )));
@@ -215,7 +215,7 @@ impl Lab {
             state,
             served: Served::start().await,
             root: root.to_path_buf(),
-            store_key: throwaway_key(),
+            source_key: throwaway_key(),
             added: Mutex::new(false),
         }
     }
@@ -260,7 +260,7 @@ impl Lab {
         })
     }
 
-    /// Serve a package and give its listing in the store's index.
+    /// Serve a package and give its listing in the source's index.
     pub fn package(&self, name: &str, bytes: &[u8], more: Value) -> Value {
         let path = format!("/releases/{name}");
         self.served.put(&path, bytes);
@@ -276,7 +276,7 @@ impl Lab {
         art
     }
 
-    /// One plugin's listing, as the community store writes one.
+    /// One plugin's listing, as the community plugins source writes one.
     pub fn listing(id: &str, name: &str, versions: Vec<Value>) -> Value {
         json!({
             "id": id, "name": name,
@@ -301,14 +301,14 @@ impl Lab {
         })
     }
 
-    /// Publish the store's index, signed; the first time, add the store.
+    /// Publish the source's index, signed; the first time, add the source.
     /// `more` is merged into the index beside `plugins`.
     pub async fn publish_with(&self, plugins: Vec<Value>, more: Value) {
         let mut index = json!({
             "schema": "1",
-            "store": {
+            "source": {
                 "id": "community", "name": "Community plugins",
-                "url": "https://store.homecore.io", "key_id": "community-1",
+                "url": "https://plugins.homecore.io", "key_id": "community-1",
             },
             "plugins": plugins,
         });
@@ -319,28 +319,28 @@ impl Lab {
         self.served.put("/s/index.json", &bytes);
         self.served.put(
             "/s/index.json.sig",
-            b64(&self.store_key.sign(&bytes).to_bytes()).as_bytes(),
+            b64(&self.source_key.sign(&bytes).to_bytes()).as_bytes(),
         );
         self.served.put(
             "/s/pubkey.txt",
-            b64(self.store_key.verifying_key().as_bytes()).as_bytes(),
+            b64(self.source_key.verifying_key().as_bytes()).as_bytes(),
         );
-        let stores = self.state.stores.clone().unwrap();
+        let sources = self.state.sources.clone().unwrap();
         let first = !std::mem::replace(&mut *self.added.lock().unwrap(), true);
         if first {
             let url = format!("{}/s/index.json", self.served.base);
-            let p = stores.preview(&url).await.expect("the store's preview");
-            stores
+            let p = sources.preview(&url).await.expect("the source's preview");
+            sources
                 .add(&url, &p.fingerprint, "kim")
                 .await
                 .expect("added");
         } else {
-            stores
+            sources
                 .refresh("community", false)
                 .await
                 .expect("read again");
         }
-        crate::stores::apply_notices(&self.state).await;
+        crate::sources::apply_notices(&self.state).await;
     }
 
     pub async fn publish(&self, plugins: Vec<Value>) {
@@ -381,7 +381,7 @@ impl Lab {
             move |r| {
                 r.abi = platform;
                 r.arch = Some(arch);
-                r.host_version = Some(crate::plugin_runtimes::STORE_MIN_HOST_VERSION.into());
+                r.host_version = Some(crate::plugin_runtimes::SOURCE_MIN_HOST_VERSION.into());
             },
         )
         .unwrap()
@@ -464,7 +464,7 @@ impl Lab {
             AxPath(id.to_string()),
             axum::extract::Query(crate::plugin_icon::IconQuery {
                 theme: theme.map(str::to_string),
-                store: None,
+                source: None,
             }),
             axum::http::HeaderMap::new(),
         )

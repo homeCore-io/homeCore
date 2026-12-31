@@ -34,12 +34,12 @@ pub const JUSTIFIED_OMISSIONS: &[&str] = &[
     // The MQTT branches a plugin owns: from its package for an installed
     // one, written by hand here only for a plugin listed by hand.
     "plugins[].topics",
-    // Owned by Settings › Plugins › Stores, which checks a store's key
-    // before adding it. Written here only to add a store by hand.
-    "stores[].name",
-    "stores[].url",
-    "stores[].public_key",
-    "stores[].enabled",
+    // Owned by Settings › Plugins › Sources, which checks a source's key
+    // before adding it. Written here only to add a source by hand.
+    "sources[].name",
+    "sources[].url",
+    "sources[].public_key",
+    "sources[].enabled",
     // Owned by the Notifications screen: `[[notify.channels]]` is an
     // array-of-tables whose shape depends on the channel type, and core's
     // `PUT /system/config` has a dedicated `array_of_tables` mode for it.

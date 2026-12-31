@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 pub struct PluginConfigStore {
     dir: PathBuf,
     /// The install root (`{base}/plugins`), under which an installed plugin
-    /// keeps its own folder. `None` for a store of the shared folder alone.
+    /// keeps its own folder. `None` for a source of the shared folder alone.
     plugins_dir: Option<PathBuf>,
 }
 
@@ -96,13 +96,13 @@ impl PluginConfigStore {
         Self::new(base.join("config").join("plugins")).with_plugin_folders(base.join("plugins"))
     }
 
-    /// The install root this store looks for plugin folders under.
+    /// The install root this source looks for plugin folders under.
     pub fn plugins_dir(&self) -> Option<&Path> {
         self.plugins_dir.as_deref()
     }
 
     /// The settings file in a plugin's own folder, whether or not it is
-    /// there. `None` for a store of the shared folder alone.
+    /// there. `None` for a source of the shared folder alone.
     pub fn own_path_for(&self, plugin_id: &str) -> Option<PathBuf> {
         // An id is a folder name here: never one that leads elsewhere.
         if plugin_id.is_empty() || plugin_id.starts_with('.') {
@@ -128,7 +128,7 @@ impl PluginConfigStore {
     pub fn write_own(&self, plugin_id: &str, raw: &str) -> Result<PathBuf> {
         let path = self
             .own_path_for(plugin_id)
-            .context("this store has no plugin folders to write into")?;
+            .context("this source has no plugin folders to write into")?;
         write_atomic(&path, raw.as_bytes()).with_context(|| format!("write {}", path.display()))?;
         Ok(path)
     }

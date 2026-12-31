@@ -1,7 +1,7 @@
-//! A store's plugin on a plugin runtime: every refusal, and the whole road
+//! A source's plugin on a plugin runtime: every refusal, and the whole road
 //! from the Catalog to what `GET /plugins` says. The road's other half, a
 //! real host installing and running it, is `hc-runtime-host`'s
-//! `store_plugins` test.
+//! `source_plugins` test.
 
 use super::*;
 use crate::test_support::{tar_zst, Lab, Packed};
@@ -98,7 +98,7 @@ fn a_package_that_is_another_plugin_or_version_is_refused() {
     let w = want("node", NODE_ABI, &asks);
     let other = refused(&node_package("plugin.other", "1.0.0", ""), &w);
     assert!(
-        other.contains("the store listed it as plugin.thing 1.0.0"),
+        other.contains("the source listed it as plugin.thing 1.0.0"),
         "{other}"
     );
     let older = refused(&node_package("plugin.thing", "0.9.0", ""), &w);
@@ -409,15 +409,15 @@ fn a_listed_build_says_plainly_where_it_runs() {
         .collect();
     let index = json!({
         "schema": "1",
-        "store": {
+        "source": {
             "id": "community", "name": "Community plugins",
-            "url": "https://store.homecore.io", "key_id": "community-1",
+            "url": "https://plugins.homecore.io", "key_id": "community-1",
         },
         "plugins": plugins,
     });
-    let parsed = crate::stores::parse_index(
+    let parsed = crate::sources::parse_index(
         &serde_json::to_vec(&index).unwrap(),
-        crate::stores::Policy {
+        crate::sources::Policy {
             loopback_http: true,
         },
         "http://127.0.0.1:9/index.json",
@@ -475,7 +475,7 @@ fn thing(catalog: &Value) -> Option<&Value> {
 }
 
 fn install_body(more: Value) -> Value {
-    let mut body = json!({ "id": "plugin.thing", "store": "community", "accept_risk": true });
+    let mut body = json!({ "id": "plugin.thing", "source": "community", "accept_risk": true });
     for (k, v) in more.as_object().cloned().unwrap_or_default() {
         body[k] = v;
     }
@@ -483,7 +483,7 @@ fn install_body(more: Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_node_plugin_from_a_store_is_placed_on_the_node_runtime_contained() {
+async fn a_node_plugin_from_a_source_is_placed_on_the_node_runtime_contained() {
     let dir = tempfile::tempdir().unwrap();
     let lab = lab(dir.path()).await;
     let rt = lab
@@ -515,7 +515,7 @@ async fn a_node_plugin_from_a_store_is_placed_on_the_node_runtime_contained() {
 
     // Before agreeing: what is agreed to names the runtime.
     let (status, risk) = lab
-        .install(json!({ "id": "plugin.thing", "store": "community" }))
+        .install(json!({ "id": "plugin.thing", "source": "community" }))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{risk}");
     assert_eq!(risk["code"], "risk_not_accepted");
@@ -540,7 +540,7 @@ async fn a_node_plugin_from_a_store_is_placed_on_the_node_runtime_contained() {
     assert_eq!(status, StatusCode::ACCEPTED, "{placed}");
     assert_eq!(placed["placed_on"], rt);
     assert_eq!(placed["runtime"]["name"], "Node upstairs");
-    assert_eq!(placed["store"], "community");
+    assert_eq!(placed["source"], "community");
     assert_eq!(placed["publisher"], "community:kim/hc-thing");
     assert_eq!(placed["contained"], true);
     // homeCore's own newest interpreter of the series the build names.
@@ -548,7 +548,7 @@ async fn a_node_plugin_from_a_store_is_placed_on_the_node_runtime_contained() {
 
     let p = lab.placement("plugin.thing").expect("placed");
     assert_eq!(p.runtime_id, rt);
-    assert_eq!(p.source, "store:community");
+    assert_eq!(p.source, "source:community");
     assert_eq!(p.publisher, "community:kim/hc-thing");
     assert!(p.contained, "contained by default");
     assert_eq!(p.asks.as_ref().unwrap().listen, vec![8123]);
@@ -573,7 +573,7 @@ async fn a_node_plugin_from_a_store_is_placed_on_the_node_runtime_contained() {
     let one = seen(&lab.plugins().await);
     assert_eq!(one["contained"], true);
     assert_eq!(one["containment"], Value::Null);
-    assert_eq!(one["store"], "community");
+    assert_eq!(one["source"], "community");
     assert_eq!(
         one["runtime"],
         json!({ "id": rt, "name": "Node upstairs", "kind": "node" })
@@ -733,8 +733,8 @@ async fn a_build_for_an_interpreter_homecore_does_not_have_is_no_build() {
         &bytes,
         json!({ "os": "linux", "arch": ARCH, "runtime": "node", "abi": "node99-glibc_2_28" }),
     );
-    // The store lists a Node 99 of its own. homeCore's interpreters are its
-    // own registry's and no one else's: the store's is not read.
+    // The source lists a Node 99 of its own. homeCore's interpreters are its
+    // own registry's and no one else's: the source's is not read.
     let its_own = json!({
         "interpreters": [{
             "kind": "node", "version": "99.0.0", "abi": "node99", "os": "linux", "arch": ARCH,
@@ -863,7 +863,7 @@ async fn a_package_that_is_not_what_was_listed_is_not_placed() {
 }
 
 #[tokio::test]
-async fn an_update_comes_from_the_same_store_and_publisher_and_keeps_the_switch() {
+async fn an_update_comes_from_the_same_source_and_publisher_and_keeps_the_switch() {
     let dir = tempfile::tempdir().unwrap();
     let lab = lab(dir.path()).await;
     lab.runtime_said("Node", "node", "glibc_2_28", ARCH).await;
@@ -886,7 +886,7 @@ async fn an_update_comes_from_the_same_store_and_publisher_and_keeps_the_switch(
     assert_eq!(said["code"], "other_publisher");
     assert_eq!(lab.placement("plugin.thing").unwrap().version, "1.0.0");
 
-    // `replace_publisher` does not open it for a store's plugin.
+    // `replace_publisher` does not open it for a source's plugin.
     let (status, said) = lab
         .install(install_body(json!({ "replace_publisher": true })))
         .await;
@@ -951,10 +951,10 @@ async fn a_plugin_on_a_runtime_is_not_installed_on_homecore_as_well() {
     assert_eq!(placed.version, "1.0.0");
 }
 
-/// A host from before the strict rules would unpack a store's package as it
+/// A host from before the strict rules would unpack a source's package as it
 /// does homeCore's own and hold it to what the package says of itself.
 #[tokio::test]
-async fn a_store_s_plugin_is_not_placed_on_a_runtime_host_that_is_too_old() {
+async fn a_source_s_plugin_is_not_placed_on_a_runtime_host_that_is_too_old() {
     let dir = tempfile::tempdir().unwrap();
     let lab = lab(dir.path()).await;
     let node = lab
@@ -1015,9 +1015,9 @@ fn icon_ref(path: &str, bytes: &str) -> Value {
 
 /// A plugin on a runtime has no program here to keep an icon beside. Its
 /// icons are kept in homeCore when it is installed, so they are shown when
-/// its store is off, removed or cannot be reached.
+/// its source is off, removed or cannot be reached.
 #[tokio::test]
-async fn a_placed_plugin_s_icons_are_kept_at_install_and_shown_without_its_store() {
+async fn a_placed_plugin_s_icons_are_kept_at_install_and_shown_without_its_source() {
     let dir = tempfile::tempdir().unwrap();
     let lab = lab(dir.path()).await;
     lab.runtime_said("Node", "node", "glibc_2_28", ARCH).await;
@@ -1050,10 +1050,10 @@ async fn a_placed_plugin_s_icons_are_kept_at_install_and_shown_without_its_store
         ICON_DARK
     );
 
-    // The store is turned off and the cache is lost: the icons are still
-    // shown, from what was kept, and the store is not asked.
+    // The source is turned off and the cache is lost: the icons are still
+    // shown, from what was kept, and the source is not asked.
     lab.state
-        .stores
+        .sources
         .clone()
         .unwrap()
         .set_enabled("community", false)
@@ -1151,7 +1151,7 @@ async fn fetch(lab: &Lab, runtime: &str, secret: &str) -> (StatusCode, Vec<u8>) 
 }
 
 #[tokio::test]
-async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_it() {
+async fn a_runtime_is_handed_the_checked_package_while_its_source_stands_behind_it() {
     let dir = tempfile::tempdir().unwrap();
     let lab = lab(dir.path()).await;
     let key = lab.add_runtime("Node", "node").await;
@@ -1171,7 +1171,7 @@ async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_i
     let (status, placed) = lab.install(install_body(json!({}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{placed}");
     let good = node_package("plugin.thing", "1.0.0", "");
-    let stores = lab.state.stores.clone().unwrap();
+    let sources = lab.state.sources.clone().unwrap();
 
     // The bytes the install checked, with no second download.
     let (status, bytes) = fetch(&lab, &key.runtime_id, &key.secret).await;
@@ -1181,7 +1181,7 @@ async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_i
     // Another runtime's key gets nothing.
     let (status, _) = fetch(&lab, &key.runtime_id, "hc_sk_someone_else").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // Put back to an image from before the rules for a store's plugin, the
+    // Put back to an image from before the rules for a source's plugin, the
     // runtime is not handed it.
     lab.runtime_is_version(&key.runtime_id, Some("0.2.12"));
     let (status, said) = fetch(&lab, &key.runtime_id, &key.secret).await;
@@ -1194,7 +1194,7 @@ async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_i
     lab.runtime_is_version(&key.runtime_id, Some("0.2.13"));
 
     // Later (the kept copy gone): downloaded and checked again.
-    stores.drop_checked();
+    sources.drop_checked();
     let (status, bytes) = fetch(&lab, &key.runtime_id, &key.secret).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, good);
@@ -1214,7 +1214,7 @@ async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_i
     );
     lab.served.put(path, &good);
 
-    // The store's list now names another package for that version.
+    // The source's list now names another package for that version.
     let other = lab.package(
         "plugin.thing-1.0.0-rebuilt.tar.zst",
         &node_package("plugin.thing", "1.0.0", "# rebuilt\n"),
@@ -1245,7 +1245,7 @@ async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_i
         .as_array()
         .unwrap()
         .iter()
-        .find(|n| n["code"] == crate::stores::WITHDRAWN)
+        .find(|n| n["code"] == crate::sources::WITHDRAWN)
         .unwrap_or_else(|| panic!("a withdrawn notice on the placed plugin: {one}"));
     assert!(notice["message"]
         .as_str()
@@ -1253,9 +1253,9 @@ async fn a_runtime_is_handed_the_checked_package_while_its_store_stands_behind_i
         .contains("it leaked passwords"));
     assert!(lab.placement("plugin.thing").is_some(), "left where it is");
 
-    // The store turned off: nothing from it is handed to a runtime.
+    // The source turned off: nothing from it is handed to a runtime.
     publish_thing(&lab, vec![v1]).await;
-    stores.set_enabled("community", false).expect("turned off");
+    sources.set_enabled("community", false).expect("turned off");
     let (status, said) = fetch(&lab, &key.runtime_id, &key.secret).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(String::from_utf8_lossy(&said).contains("is turned off"));

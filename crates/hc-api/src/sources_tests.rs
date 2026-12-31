@@ -1,4 +1,4 @@
-//! Stores: every refusal, and a whole install from a store served on this
+//! Sources: every refusal, and a whole install from a source served on this
 //! machine. Every key here is made in the test.
 
 use super::*;
@@ -29,7 +29,7 @@ fn plain_http_is_only_for_a_trial_and_only_this_machine() {
         "http://10.0.0.5/index.json",
         "http://127.0.0.2/index.json",
         "http://[::1]/index.json",
-        "http://store.example.net/index.json",
+        "http://source.example.net/index.json",
     ] {
         let why = check_url(elsewhere, trial, None).unwrap_err();
         assert!(why.contains("not https"), "{elsewhere}: {why}");
@@ -76,7 +76,7 @@ fn admin() -> AuthUser {
     AuthUser(claims(hc_auth::Role::Admin))
 }
 
-/// A store served from this machine: files by path, changed at will.
+/// A source served from this machine: files by path, changed at will.
 #[derive(Clone)]
 struct Served {
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -158,14 +158,14 @@ fn archive(id: &str, version: &str, more: &str) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-/// An index as homeCore's community store writes it (its README, "The
-/// index"): the registry's schema with a `store` block and fields beside.
+/// An index as homeCore's community plugins source writes it (its README, "The
+/// index"): the registry's schema with a `source` block and fields beside.
 fn community(plugins: Vec<Value>) -> Value {
     json!({
         "schema": "1",
-        "store": {
+        "source": {
             "id": "community", "name": "Community plugins",
-            "url": "https://store.homecore.io", "key_id": "community-1",
+            "url": "https://plugins.homecore.io", "key_id": "community-1",
         },
         "plugins": plugins,
     })
@@ -225,7 +225,7 @@ async fn state(root: &Path) -> AppState {
         root.join("config").join("plugins"),
     )))
     .with_plugin_install(Arc::new(ctx(root)))
-    .with_stores(Arc::new(Stores::open_with(
+    .with_sources(Arc::new(Sources::open_with(
         &root.join("config").join("plugins"),
         &[],
         TEST,
@@ -261,9 +261,12 @@ async fn json_of(res: Response) -> Value {
 }
 
 async fn add(s: &AppState, url: &str) -> Value {
-    let stores = s.stores.clone().unwrap();
-    let p = stores.preview(url).await.expect("the store's preview");
-    stores.add(url, &p.fingerprint, "kim").await.expect("added")
+    let sources = s.sources.clone().unwrap();
+    let p = sources.preview(url).await.expect("the source's preview");
+    sources
+        .add(url, &p.fingerprint, "kim")
+        .await
+        .expect("added")
 }
 
 async fn install(s: &AppState, body: Value) -> (StatusCode, Value) {
@@ -288,8 +291,8 @@ async fn catalog(s: &AppState) -> Value {
     json_of(res).await
 }
 
-fn rec_for(k: &SigningKey, url: &str) -> StoreRecord {
-    StoreRecord {
+fn rec_for(k: &SigningKey, url: &str) -> SourceRecord {
+    SourceRecord {
         id: "community".into(),
         url: url.into(),
         name: "Community plugins".into(),
@@ -315,7 +318,7 @@ fn signed(index: &Value, k: &SigningKey) -> (Vec<u8>, Vec<u8>) {
     (bytes, sig)
 }
 
-const AT: &str = "https://store.example.net/index.json";
+const AT: &str = "https://source.example.net/index.json";
 
 fn github(id: &str, v: &str) -> Value {
     json!({
@@ -328,26 +331,26 @@ fn github(id: &str, v: &str) -> Value {
 // ── Addresses ────────────────────────────────────────────────────────────
 
 #[test]
-fn a_store_address_is_https_and_nothing_else() {
+fn a_source_address_is_https_and_nothing_else() {
     let none = Policy::default();
     assert_eq!(
-        index_url("store.example.net", none).unwrap(),
-        "https://store.example.net/index.json"
+        index_url("source.example.net", none).unwrap(),
+        "https://source.example.net/index.json"
     );
     assert_eq!(
-        index_url(" https://store.example.net/x/ ", none).unwrap(),
-        "https://store.example.net/x/index.json"
+        index_url(" https://source.example.net/x/ ", none).unwrap(),
+        "https://source.example.net/x/index.json"
     );
     assert_eq!(
-        index_url("https://store.example.net/x/list.json", none).unwrap(),
-        "https://store.example.net/x/list.json"
+        index_url("https://source.example.net/x/list.json", none).unwrap(),
+        "https://source.example.net/x/list.json"
     );
     for (bad, why) in [
-        ("http://store.example.net", "not https"),
+        ("http://source.example.net", "not https"),
         ("file:///etc/passwd", "not https"),
-        ("https://kim:secret@store.example.net", "carries a login"),
-        ("https://store.example.net/?x=1", "? or a #"),
-        ("https://store.example.net/a b", "space"),
+        ("https://kim:secret@source.example.net", "carries a login"),
+        ("https://source.example.net/?x=1", "? or a #"),
+        ("https://source.example.net/a b", "space"),
         ("", "empty"),
         // Plain http to this machine is for tests only.
         ("http://127.0.0.1:9/index.json", "not https"),
@@ -372,32 +375,32 @@ fn a_fingerprint_is_the_hash_of_the_key() {
 }
 
 #[test]
-fn a_pin_names_the_store_and_the_publisher() {
+fn a_pin_names_the_source_and_the_publisher() {
     assert_eq!(
         pin("community", "community:dana/hc-shelly"),
         "community:dana/hc-shelly"
     );
     assert_eq!(pin("sam", "sam@example.net"), "sam:sam@example.net");
-    // Another store saying it is the community's publisher is still itself.
+    // Another source saying it is the community's publisher is still itself.
     assert_eq!(
         pin("sam", "community:dana/hc-shelly"),
         "sam:community:dana/hc-shelly"
     );
     assert_eq!(pin("sam", ""), "sam:sam");
-    assert_eq!(store_of(&source_of("sam")), Some("sam"));
-    assert_eq!(store_of("registry"), None);
-    assert_eq!(store_of("local"), None);
+    assert_eq!(source_id_of(&record_source("sam")), Some("sam"));
+    assert_eq!(source_id_of("registry"), None);
+    assert_eq!(source_id_of("local"), None);
 }
 
 #[test]
-fn a_store_cannot_borrow_homecore_s_name() {
+fn a_source_cannot_borrow_homecore_s_name() {
     assert_eq!(shown_name("Sam's plugins", AT), "Sam's plugins");
-    for name in ["homeCore", "Home-Core 0fficial", "The OFFICIAL store", ""] {
-        assert_eq!(shown_name(name, AT), "store.example.net", "{name}");
+    for name in ["homeCore", "Home-Core 0fficial", "The OFFICIAL source", ""] {
+        assert_eq!(shown_name(name, AT), "source.example.net", "{name}");
     }
     assert_eq!(
-        shown_name("homeCore community store", COMMUNITY_URL),
-        "homeCore community store"
+        shown_name("homeCore community plugins", COMMUNITY_URL),
+        "homeCore community plugins"
     );
 }
 
@@ -407,26 +410,26 @@ fn a_store_cannot_borrow_homecore_s_name() {
 fn an_index_that_is_not_one_is_refused() {
     let good = community(vec![]);
     assert!(parse_index(&serde_json::to_vec(&good).unwrap(), TEST, AT).is_ok());
-    let mut no_store = good.clone();
-    no_store.as_object_mut().unwrap().remove("store");
+    let mut no_source = good.clone();
+    no_source.as_object_mut().unwrap().remove("source");
     let mut schema = good.clone();
     schema["schema"] = json!("2");
     let mut bad_id = good.clone();
-    bad_id["store"]["id"] = json!("../etc");
+    bad_id["source"]["id"] = json!("../etc");
     let mut bad_name = good.clone();
-    bad_name["store"]["name"] = json!("x\ny");
+    bad_name["source"]["name"] = json!("x\ny");
     let mut many = good.clone();
     many["plugins"] = json!(vec![json!({}); PLUGINS_MAX + 1]);
     let mut hosts = good.clone();
-    hosts["store"]["artifact_hosts"] = json!(["EVIL host"]);
+    hosts["source"]["artifact_hosts"] = json!(["EVIL host"]);
     let mut no_list = good.clone();
     no_list["plugins"] = json!("none");
     for (index, why) in [
-        (no_store, "no store block"),
+        (no_source, "no source block"),
         (schema, "schema"),
-        (bad_id, "store's id"),
-        (bad_name, "store's name"),
-        (many, "a store may list"),
+        (bad_id, "source's id"),
+        (bad_name, "source's name"),
+        (many, "a source may list"),
         (hosts, "package hosts"),
         (no_list, "no list of plugins"),
     ] {
@@ -570,7 +573,7 @@ fn a_bad_entry_is_left_out_by_itself() {
 }
 
 #[test]
-fn packages_are_only_on_the_hosts_the_store_allows() {
+fn packages_are_only_on_the_hosts_the_source_allows() {
     let on = |url: &str| {
         let mut l = listing(
             "plugin.a",
@@ -580,10 +583,10 @@ fn packages_are_only_on_the_hosts_the_store_allows() {
         l["versions"][0]["artifacts"][0]["url"] = json!(url);
         l
     };
-    // With no list: github.com and the store's own host.
+    // With no list: github.com and the source's own host.
     let idx = |index: Value| parse_index(&serde_json::to_vec(&index).unwrap(), TEST, AT).unwrap();
     assert_eq!(
-        idx(community(vec![on("https://store.example.net/p.tar.zst")]))
+        idx(community(vec![on("https://source.example.net/p.tar.zst")]))
             .plugins
             .len(),
         1
@@ -596,7 +599,7 @@ fn packages_are_only_on_the_hosts_the_store_allows() {
     );
     // With one: those hosts, and no others.
     let mut own = community(vec![on("https://cdn.example.net/p.tar.zst")]);
-    own["store"]["artifact_hosts"] = json!(["cdn.example.net"]);
+    own["source"]["artifact_hosts"] = json!(["cdn.example.net"]);
     assert_eq!(idx(own.clone()).plugins.len(), 1);
     own["plugins"] = json!([on(
         "https://github.com/dana/hc-x/releases/download/v1/p.tar.zst"
@@ -632,13 +635,13 @@ fn an_index_must_be_signed_by_the_pinned_key() {
         let p = verify_index(&rec, b, s, TEST, false).expect_err(why);
         assert_eq!((p.code.as_str(), p.status), ("bad_signature", 502), "{why}");
     }
-    // Signed, but by a store that says it is another one.
+    // Signed, but by a source that says it is another one.
     let mut renamed = index.clone();
-    renamed["store"]["id"] = json!("elsewhere");
+    renamed["source"]["id"] = json!("elsewhere");
     let (b, s) = signed(&renamed, &k);
     assert_eq!(
         verify_index(&rec, &b, &s, TEST, false).unwrap_err().code,
-        "wrong_store"
+        "wrong_source"
     );
 }
 
@@ -680,7 +683,7 @@ fn an_older_index_is_refused() {
         let p = verify_index(&rec, &b, &s, TEST, false).expect_err(why);
         assert_eq!(p.code, "rolled_back", "{why}");
         assert!(p.message.contains(why), "{}", p.message);
-        // An admin can take the store's list as it is now.
+        // An admin can take the source's list as it is now.
         assert!(verify_index(&rec, &b, &s, TEST, true).is_ok());
     }
     // An entry homeCore leaves out still counts as listed.
@@ -689,10 +692,10 @@ fn an_older_index_is_refused() {
     let (b, s) = signed(&community(vec![l("plugin.a", "0.2.0"), odd]), &k);
     assert!(verify_index(&rec, &b, &s, TEST, false).is_ok());
 
-    // A store that numbers its lists: the number never goes down, or away.
+    // A source that numbers its lists: the number never goes down, or away.
     rec.serial = Some(7);
     let mut numbered = newer.clone();
-    numbered["store"]["serial"] = json!(6);
+    numbered["source"]["serial"] = json!(6);
     let (b, s) = signed(&numbered, &k);
     let p = verify_index(&rec, &b, &s, TEST, false).unwrap_err();
     assert!(
@@ -703,7 +706,7 @@ fn an_older_index_is_refused() {
     let (b, s) = signed(&newer, &k);
     let p = verify_index(&rec, &b, &s, TEST, false).unwrap_err();
     assert!(p.message.contains("carries no serial"), "{}", p.message);
-    numbered["store"]["serial"] = json!(8);
+    numbered["source"]["serial"] = json!(8);
     let (b, s) = signed(&numbered, &k);
     assert!(verify_index(&rec, &b, &s, TEST, false).is_ok());
 }
@@ -711,43 +714,43 @@ fn an_older_index_is_refused() {
 // ── Adding, pinning, removing ────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_store_is_added_by_confirming_its_key() {
+async fn a_source_is_added_by_confirming_its_key() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
-    let stores = s.stores.clone().unwrap();
+    let sources = s.sources.clone().unwrap();
     let web = Served::start().await;
     let k = key(9);
     let mut index = community(vec![]);
-    index["store"]["description"] = json!("Plugins by their authors.");
-    index["store"]["rules"] = json!("https://store.example.net/rules");
+    index["source"]["description"] = json!("Plugins by their authors.");
+    index["source"]["rules"] = json!("https://source.example.net/rules");
     web.publish("c", &index, &k);
 
-    let p = stores.preview(&web.url("c")).await.unwrap();
+    let p = sources.preview(&web.url("c")).await.unwrap();
     assert_eq!(p.fingerprint, fingerprint(&public(&k)).unwrap());
     assert_eq!(
         (p.name.as_str(), p.id.as_str(), p.kind.as_str()),
         ("Community plugins", "community", "other")
     );
-    assert_eq!(p.rules, "https://store.example.net/rules");
+    assert_eq!(p.rules, "https://source.example.net/rules");
     assert!(p.statement.contains("has not looked at what is in it"));
     // Looking adds nothing.
-    assert!(stores.is_empty());
+    assert!(sources.is_empty());
 
     // Not the key that was shown: refused.
     let wrong = fingerprint(&public(&key(10))).unwrap();
-    let e = stores.add(&web.url("c"), &wrong, "kim").await.unwrap_err();
+    let e = sources.add(&web.url("c"), &wrong, "kim").await.unwrap_err();
     assert_eq!((e.code.as_str(), e.status), ("key_not_confirmed", 409));
-    assert!(stores.is_empty());
+    assert!(sources.is_empty());
     // The key changed between looking and adding: refused the same way.
     web.publish("c", &index, &key(10));
-    let e = stores
+    let e = sources
         .add(&web.url("c"), &p.fingerprint, "kim")
         .await
         .unwrap_err();
     assert_eq!(e.code, "key_not_confirmed");
     web.publish("c", &index, &k);
 
-    let v = stores
+    let v = sources
         .add(&web.url("c"), &p.fingerprint, "kim")
         .await
         .unwrap();
@@ -757,78 +760,78 @@ async fn a_store_is_added_by_confirming_its_key() {
     );
     assert_eq!(v["added_by"], "kim");
     assert_eq!(v["fingerprint"], p.fingerprint.as_str());
-    let e = stores.preview(&web.url("c")).await.unwrap_err();
+    let e = sources.preview(&web.url("c")).await.unwrap_err();
     assert_eq!(e.code, "already_added");
 
     // Kept across a restart, key and all.
-    let again = Stores::open_with(&dir.path().join("config/plugins"), &[], TEST);
+    let again = Sources::open_with(&dir.path().join("config/plugins"), &[], TEST);
     assert_eq!(again.record("community").unwrap().key, public(&k));
-    // Its list too: a store that can't be reached at start still has its
+    // Its list too: a source that can't be reached at start still has its
     // plugins listed, from the list last accepted.
-    let listed = |s: &Stores| {
+    let listed = |s: &Sources| {
         s.list()
             .into_iter()
             .find(|v| v["id"] == "community")
             .map(|v| v["plugins"].clone())
             .unwrap()
     };
-    assert_eq!(listed(&stores), json!(0));
+    assert_eq!(listed(&sources), json!(0));
     assert_eq!(listed(&again), json!(0));
     // A kept list that was changed on disk is not used.
     let kept = dir
         .path()
-        .join("config/plugins/store-lists/community.index.json");
+        .join("config/plugins/source-lists/community.index.json");
     let mut bytes = std::fs::read(&kept).unwrap();
     bytes.push(b' ');
     std::fs::write(&kept, bytes).unwrap();
-    let tampered = Stores::open_with(&dir.path().join("config/plugins"), &[], TEST);
+    let tampered = Sources::open_with(&dir.path().join("config/plugins"), &[], TEST);
     assert_eq!(listed(&tampered), Value::Null);
-    // Removing the store removes its kept list.
-    stores.remove("community").unwrap();
+    // Removing the source removes its kept list.
+    sources.remove("community").unwrap();
     assert!(!kept.exists());
 }
 
 #[tokio::test]
-async fn what_is_not_a_store_is_not_added() {
+async fn what_is_not_a_source_is_not_added() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
-    let stores = s.stores.clone().unwrap();
+    let sources = s.sources.clone().unwrap();
     let web = Served::start().await;
     let k = key(9);
 
     // Nothing there.
     assert_eq!(
-        stores.preview(&web.url("none")).await.unwrap_err().code,
+        sources.preview(&web.url("none")).await.unwrap_err().code,
         "unreachable"
     );
     // A list with no key beside it, and one whose key is not a key.
     web.publish("a", &community(vec![]), &k);
     web.files.lock().unwrap().remove("/a/pubkey.txt");
     assert_eq!(
-        stores.preview(&web.url("a")).await.unwrap_err().code,
+        sources.preview(&web.url("a")).await.unwrap_err().code,
         "unreachable"
     );
     web.put("/a/pubkey.txt", b"PLACEHOLDER: run scripts/gen-key.sh");
     assert_eq!(
-        stores.preview(&web.url("a")).await.unwrap_err().code,
+        sources.preview(&web.url("a")).await.unwrap_err().code,
         "bad_key"
     );
     // Signed by another key than the one beside it.
     web.publish("b", &community(vec![]), &k);
     web.put("/b/pubkey.txt", public(&key(11)).as_bytes());
     assert_eq!(
-        stores.preview(&web.url("b")).await.unwrap_err().code,
+        sources.preview(&web.url("b")).await.unwrap_err().code,
         "bad_signature"
     );
     // Larger than a list may be: given up on, not read to the end.
     web.publish("c", &community(vec![]), &k);
     web.put("/c/index.json", &vec![b' '; INDEX_MAX as usize + 1]);
-    let e = stores.preview(&web.url("c")).await.unwrap_err();
+    let e = sources.preview(&web.url("c")).await.unwrap_err();
     assert_eq!(e.code, "unreachable");
     assert!(e.message.contains("larger than"), "{}", e.message);
     web.publish("d", &community(vec![]), &k);
     web.put("/d/pubkey.txt", &vec![b'A'; KEY_MAX as usize + 1]);
-    assert!(stores
+    assert!(sources
         .preview(&web.url("d"))
         .await
         .unwrap_err()
@@ -836,21 +839,21 @@ async fn what_is_not_a_store_is_not_added() {
         .contains("larger than"));
     // Not https.
     assert_eq!(
-        stores
-            .preview("http://store.example.net")
+        sources
+            .preview("http://source.example.net")
             .await
             .unwrap_err()
             .code,
         "bad_url"
     );
-    assert!(stores.is_empty());
+    assert!(sources.is_empty());
 }
 
 #[tokio::test]
 async fn a_new_key_is_refused_until_an_admin_confirms_it() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
-    let stores = s.stores.clone().unwrap();
+    let sources = s.sources.clone().unwrap();
     let web = Served::start().await;
     let (old, new) = (key(9), key(12));
     let l = listing(
@@ -865,11 +868,11 @@ async fn a_new_key_is_refused_until_an_admin_confirms_it() {
     web.publish("c", &community(vec![l.clone()]), &old);
     add(&s, &web.url("c")).await;
 
-    // The store signs with another key, and publishes it.
+    // The source signs with another key, and publishes it.
     web.publish("c", &community(vec![l.clone()]), &new);
-    let e = stores.refresh("community", false).await.unwrap_err();
+    let e = sources.refresh("community", false).await.unwrap_err();
     assert_eq!(e.code, "key_changed");
-    let v = stores.view_of("community").unwrap();
+    let v = sources.view_of("community").unwrap();
     assert_eq!(
         (v["status"].as_str(), v["problem"]["code"].as_str()),
         (Some("problem"), Some("key_changed"))
@@ -877,10 +880,10 @@ async fn a_new_key_is_refused_until_an_admin_confirms_it() {
     let new_fp = fingerprint(&public(&new)).unwrap();
     assert_eq!(v["new_key"]["fingerprint"], new_fp.as_str());
     // Still pinned to the old one, and nothing is installed meanwhile.
-    assert_eq!(stores.record("community").unwrap().key, public(&old));
+    assert_eq!(sources.record("community").unwrap().key, public(&old));
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
@@ -888,96 +891,96 @@ async fn a_new_key_is_refused_until_an_admin_confirms_it() {
         (StatusCode::BAD_GATEWAY, Some("key_changed"))
     );
 
-    // A list signed by a key the store does not publish is just a bad list.
+    // A list signed by a key the source does not publish is just a bad list.
     web.put("/c/pubkey.txt", public(&old).as_bytes());
     assert_eq!(
-        stores.refresh("community", false).await.unwrap_err().code,
+        sources.refresh("community", false).await.unwrap_err().code,
         "bad_signature"
     );
     web.publish("c", &community(vec![l]), &new);
 
     // Confirming some other key changes nothing.
-    let e = stores
+    let e = sources
         .accept_key("community", &fingerprint(&public(&old)).unwrap())
         .await
         .unwrap_err();
     assert_eq!(e.code, "key_not_confirmed");
-    assert_eq!(stores.record("community").unwrap().key, public(&old));
+    assert_eq!(sources.record("community").unwrap().key, public(&old));
 
-    let v = stores.accept_key("community", &new_fp).await.unwrap();
+    let v = sources.accept_key("community", &new_fp).await.unwrap();
     assert_eq!(
         (v["status"].as_str(), v["fingerprint"].as_str()),
         (Some("ok"), Some(new_fp.as_str()))
     );
     assert!(v["new_key"].is_null());
-    assert_eq!(stores.record("community").unwrap().key, public(&new));
+    assert_eq!(sources.record("community").unwrap().key, public(&new));
 }
 
 #[tokio::test]
-async fn a_removed_store_s_id_goes_only_to_the_same_key() {
+async fn a_removed_source_s_id_goes_only_to_the_same_key() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
-    let stores = s.stores.clone().unwrap();
+    let sources = s.sources.clone().unwrap();
     let web = Served::start().await;
     web.publish("a", &community(vec![]), &key(9));
     web.publish("b", &community(vec![]), &key(13));
     assert_eq!(add(&s, &web.url("a")).await["id"], "community");
-    // A second store that calls itself the same gets another id.
+    // A second source that calls itself the same gets another id.
     assert_eq!(add(&s, &web.url("b")).await["id"], "community-2");
-    stores.remove("community").unwrap();
-    stores.remove("community-2").unwrap();
-    assert!(stores.is_empty());
+    sources.remove("community").unwrap();
+    sources.remove("community-2").unwrap();
+    assert!(sources.is_empty());
     assert_eq!(
-        stores.remove("community").unwrap_err().code,
-        "no_such_store"
+        sources.remove("community").unwrap_err().code,
+        "no_such_source"
     );
 
-    // Another store cannot take the removed one's id, and with it the
+    // Another source cannot take the removed one's id, and with it the
     // plugins pinned to it.
     web.publish("c", &community(vec![]), &key(14));
     assert_eq!(add(&s, &web.url("c")).await["id"], "community-3");
-    // The same store, added again, is itself again.
+    // The same source, added again, is itself again.
     assert_eq!(add(&s, &web.url("a")).await["id"], "community");
 
-    // One of homeCore's own words is never a store's id.
+    // One of homeCore's own words is never a source's id.
     let mut own = community(vec![]);
-    own["store"]["id"] = json!("homecore");
+    own["source"]["id"] = json!("homecore");
     web.publish("d", &own, &key(15));
-    assert_eq!(add(&s, &web.url("d")).await["id"], "store");
+    assert_eq!(add(&s, &web.url("d")).await["id"], "source");
 }
 
 #[tokio::test]
-async fn a_store_in_homecore_toml_is_changed_there() {
+async fn a_source_in_homecore_toml_is_changed_there() {
     let dir = tempfile::tempdir().unwrap();
     let web = Served::start().await;
     let k = key(9);
     web.publish("c", &community(vec![]), &k);
     let at = dir.path().join("config/plugins");
     let declared = vec![
-        DeclaredStore {
+        DeclaredSource {
             url: web.url("c"),
             name: Some("Sam's plugins".into()),
             public_key: public(&k),
             enabled: true,
         },
         // Left out, each with its reason logged.
-        DeclaredStore {
-            url: "http://store.example.net".into(),
+        DeclaredSource {
+            url: "http://source.example.net".into(),
             name: None,
             public_key: public(&k),
             enabled: true,
         },
-        DeclaredStore {
-            url: "https://store.example.net".into(),
+        DeclaredSource {
+            url: "https://source.example.net".into(),
             name: None,
             public_key: "not a key".into(),
             enabled: true,
         },
     ];
-    let stores = Stores::open_with(&at, &declared, TEST);
-    assert_eq!(stores.ids(), ["sam-s-plugins"]);
-    stores.refresh("sam-s-plugins", false).await.unwrap();
-    let v = stores.view_of("sam-s-plugins").unwrap();
+    let sources = Sources::open_with(&at, &declared, TEST);
+    assert_eq!(sources.ids(), ["sam-s-plugins"]);
+    sources.refresh("sam-s-plugins", false).await.unwrap();
+    let v = sources.view_of("sam-s-plugins").unwrap();
     assert_eq!(
         (
             v["declared"].as_bool(),
@@ -987,50 +990,56 @@ async fn a_store_in_homecore_toml_is_changed_there() {
         (Some(true), Some(false), Some("ok"))
     );
     assert_eq!(v["name"], "Sam's plugins");
-    assert_eq!(stores.remove("sam-s-plugins").unwrap_err().code, "declared");
     assert_eq!(
-        stores.set_enabled("sam-s-plugins", false).unwrap_err().code,
+        sources.remove("sam-s-plugins").unwrap_err().code,
         "declared"
     );
-    assert_eq!(stores.ids(), ["sam-s-plugins"]);
+    assert_eq!(
+        sources
+            .set_enabled("sam-s-plugins", false)
+            .unwrap_err()
+            .code,
+        "declared"
+    );
+    assert_eq!(sources.ids(), ["sam-s-plugins"]);
 
     // Still there at the next start; gone once it is out of the file.
     assert_eq!(
-        Stores::open_with(&at, &declared[..1], TEST).ids(),
+        Sources::open_with(&at, &declared[..1], TEST).ids(),
         ["sam-s-plugins"]
     );
-    assert!(Stores::open_with(&at, &[], TEST).is_empty());
+    assert!(Sources::open_with(&at, &[], TEST).is_empty());
 }
 
 #[tokio::test]
-async fn a_damaged_stores_file_is_set_aside() {
+async fn a_damaged_sources_file_is_set_aside() {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("config/plugins");
     std::fs::create_dir_all(&at).unwrap();
-    std::fs::write(at.join(STORES_FILE), b"{ not json").unwrap();
-    let stores = Stores::open_with(&at, &[], TEST);
-    assert!(stores.is_empty());
-    assert!(at.join("stores.json.unreadable").is_file());
+    std::fs::write(at.join(SOURCES_FILE), b"{ not json").unwrap();
+    let sources = Sources::open_with(&at, &[], TEST);
+    assert!(sources.is_empty());
+    assert!(at.join("sources.json.unreadable").is_file());
 }
 
 #[tokio::test]
-async fn a_store_not_heard_from_for_days_says_so() {
+async fn a_source_not_heard_from_for_days_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
-    let stores = s.stores.clone().unwrap();
+    let sources = s.sources.clone().unwrap();
     let web = Served::start().await;
     let k = key(9);
     web.publish("c", &community(vec![]), &k);
     add(&s, &web.url("c")).await;
-    assert_eq!(stores.view_of("community").unwrap()["status"], "ok");
+    assert_eq!(sources.view_of("community").unwrap()["status"], "ok");
 
-    // The store goes away: said at once, and the last good list stays.
+    // The source goes away: said at once, and the last good list stays.
     web.files.lock().unwrap().clear();
     assert_eq!(
-        stores.refresh("community", false).await.unwrap_err().code,
+        sources.refresh("community", false).await.unwrap_err().code,
         "unreachable"
     );
-    let v = stores.view_of("community").unwrap();
+    let v = sources.view_of("community").unwrap();
     assert_eq!(
         (v["status"].as_str(), v["plugins"].as_u64()),
         (Some("problem"), Some(0))
@@ -1039,10 +1048,10 @@ async fn a_store_not_heard_from_for_days_says_so() {
     // Days later it is stale, whatever the last try said.
     let old = (chrono::Utc::now() - chrono::Duration::days(5)).to_rfc3339();
     {
-        let mut inner = stores.inner.lock().unwrap();
-        inner.saved.stores[0].accepted_at = old;
+        let mut inner = sources.inner.lock().unwrap();
+        inner.saved.sources[0].accepted_at = old;
     }
-    let v = stores.view_of("community").unwrap();
+    let v = sources.view_of("community").unwrap();
     assert_eq!(
         (v["status"].as_str(), v["problem"]["code"].as_str()),
         (Some("stale"), Some("stale"))
@@ -1057,11 +1066,11 @@ async fn a_store_not_heard_from_for_days_says_so() {
 
     // A list that says it was made long ago is stale too.
     let mut dated = community(vec![]);
-    dated["store"]["generated"] =
+    dated["source"]["generated"] =
         json!((chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339());
     web.publish("c", &dated, &k);
-    stores.refresh("community", false).await.unwrap();
-    let v = stores.view_of("community").unwrap();
+    sources.refresh("community", false).await.unwrap();
+    let v = sources.view_of("community").unwrap();
     assert_eq!(v["status"], "stale");
     assert!(
         v["problem"]["message"]
@@ -1075,7 +1084,7 @@ async fn a_store_not_heard_from_for_days_says_so() {
 // ── The Catalog ──────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn the_catalog_lists_every_store_and_says_which() {
+async fn the_catalog_lists_every_source_and_says_which() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path())
         .await
@@ -1137,21 +1146,21 @@ async fn the_catalog_lists_every_store_and_says_which() {
             vec![version("1.0.0", pkg("plugin.pool", "1.0.0"), no_asks())],
         ),
     ]);
-    second["store"] = json!({ "id": "sam", "name": "Sam's plugins", "key_id": "sam-1" });
+    second["source"] = json!({ "id": "sam", "name": "Sam's plugins", "key_id": "sam-1" });
     second["plugins"][1]["publisher"] = json!("sam@example.net");
     second["plugins"][1]["source"] = json!("closed");
     web.publish("b", &second, &key(13));
-    // A third store that is broken: the others are listed all the same.
+    // A third source that is broken: the others are listed all the same.
     let mut broken = community(vec![]);
-    broken["store"]["id"] = json!("broken");
+    broken["source"]["id"] = json!("broken");
     web.publish("x", &broken, &key(16));
     add(&s, &web.url("a")).await;
     add(&s, &web.url("b")).await;
     add(&s, &web.url("x")).await;
     web.put("/x/index.json", b"<html>gone</html>");
     {
-        let stores = s.stores.clone().unwrap();
-        let mut inner = stores.inner.lock().unwrap();
+        let sources = s.sources.clone().unwrap();
+        let mut inner = sources.inner.lock().unwrap();
         inner.live.get_mut("broken").unwrap().checked = None;
     }
 
@@ -1163,7 +1172,7 @@ async fn the_catalog_lists_every_store_and_says_which() {
         .map(|p| {
             (
                 p["id"].as_str().unwrap(),
-                p["store"]["id"].as_str().unwrap(),
+                p["source"]["id"].as_str().unwrap(),
             )
         })
         .collect();
@@ -1190,14 +1199,14 @@ async fn the_catalog_lists_every_store_and_says_which() {
     let shelly = by("plugin.shelly");
     assert_eq!(shelly["reviewed"], false);
     assert_eq!(
-        shelly["store"],
+        shelly["source"],
         json!({ "id": "community", "name": "Community plugins", "kind": "other" })
     );
     assert_eq!(shelly["publisher"], "community:dana/hc-shelly");
     assert_eq!(
         (
             shelly["author"].as_str(),
-            shelly["source"].as_str(),
+            shelly["source_code"].as_str(),
             shelly["license"].as_str()
         ),
         (Some("dana"), Some("open"), Some("MIT"))
@@ -1221,7 +1230,7 @@ async fn the_catalog_lists_every_store_and_says_which() {
     );
     let pool = by("plugin.pool");
     assert_eq!(
-        (pool["publisher"].as_str(), pool["source"].as_str()),
+        (pool["publisher"].as_str(), pool["source_code"].as_str()),
         (Some("sam:sam@example.net"), Some("closed"))
     );
 
@@ -1233,7 +1242,7 @@ async fn the_catalog_lists_every_store_and_says_which() {
         .map(|h| {
             (
                 h["id"].as_str().unwrap(),
-                h["store"]["id"].as_str().unwrap(),
+                h["source"]["id"].as_str().unwrap(),
                 h["code"].as_str().unwrap(),
             )
         })
@@ -1243,7 +1252,7 @@ async fn the_catalog_lists_every_store_and_says_which() {
         [
             ("plugin.taken", "community", "official_id"),
             ("plugin.elsewhere", "community", "no_build"),
-            ("plugin.both", "sam", "other_store"),
+            ("plugin.both", "sam", "other_source"),
         ]
     );
     assert!(c["hidden"][2]["reason"]
@@ -1251,15 +1260,15 @@ async fn the_catalog_lists_every_store_and_says_which() {
         .unwrap()
         .contains("Community plugins was added first"));
 
-    // Each store, and what is wrong with the broken one.
-    let stores: Vec<(&str, &str)> = c["stores"]
+    // Each source, and what is wrong with the broken one.
+    let sources: Vec<(&str, &str)> = c["sources"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| (v["id"].as_str().unwrap(), v["status"].as_str().unwrap()))
         .collect();
     assert_eq!(
-        stores,
+        sources,
         [
             ("homecore", "ok"),
             ("community", "ok"),
@@ -1267,30 +1276,33 @@ async fn the_catalog_lists_every_store_and_says_which() {
             ("broken", "problem")
         ]
     );
-    assert_eq!(c["stores"][3]["problem"]["code"], "bad_signature");
+    assert_eq!(c["sources"][3]["problem"]["code"], "bad_signature");
     // The key and the address are an admin's to see, not the Catalog's.
-    assert!(c["stores"][1].get("fingerprint").is_none());
+    assert!(c["sources"][1].get("fingerprint").is_none());
 
     // The hidden ones are not installed either.
-    for (id, store, code) in [
+    for (id, source, code) in [
         ("plugin.taken", "community", "official_id"),
-        ("plugin.both", "sam", "other_store"),
+        ("plugin.both", "sam", "other_source"),
         ("plugin.elsewhere", "community", "no_build"),
         ("plugin.none", "community", "not_listed"),
     ] {
-        let (status, body) =
-            install(&s, json!({ "id": id, "store": store, "accept_risk": true })).await;
+        let (status, body) = install(
+            &s,
+            json!({ "id": id, "source": source, "accept_risk": true }),
+        )
+        .await;
         assert!(status.is_client_error(), "{id}: {status}");
         assert_eq!(body["code"], code, "{id}: {body}");
     }
     // Nor a version with no package for this computer, or one not listed.
     for (v, code) in [("0.3.0", "no_build"), ("7.0.0", "not_listed")] {
-        let (_, body) = install(&s, json!({ "id": "plugin.shelly", "store": "community", "version": v, "accept_risk": true })).await;
+        let (_, body) = install(&s, json!({ "id": "plugin.shelly", "source": "community", "version": v, "accept_risk": true })).await;
         assert_eq!(body["code"], code, "{v}: {body}");
     }
 
-    // A store's icon goes the registry's way: checked against the signed list.
-    let icon = |store: &'static str| {
+    // A source's icon goes the registry's way: checked against the signed list.
+    let icon = |source: &'static str| {
         let s = s.clone();
         async move {
             crate::plugin_icon::get_catalog_icon(
@@ -1299,7 +1311,7 @@ async fn the_catalog_lists_every_store_and_says_which() {
                 UrlPath("plugin.shelly".to_string()),
                 axum::extract::Query(crate::plugin_icon::IconQuery {
                     theme: None,
-                    store: Some(store.to_string()),
+                    source: Some(source.to_string()),
                 }),
                 HeaderMap::new(),
             )
@@ -1319,21 +1331,21 @@ async fn the_catalog_lists_every_store_and_says_which() {
         .join(crate::registry::sha256_hex(SVG.as_bytes()))
         .is_file());
 
-    // One plugin, from the store that shows it.
+    // One plugin, from the source that shows it.
     let one = crate::handlers::get_registry_plugin(
         State(s.clone()),
         PluginsRead(claims(hc_auth::Role::Admin)),
         UrlPath("plugin.both".to_string()),
-        axum::extract::Query(crate::handlers::FromStore {
-            store: Some("sam".into()),
+        axum::extract::Query(crate::handlers::FromSource {
+            source: Some("sam".into()),
         }),
     )
     .await
     .into_response();
     assert_eq!(one.status(), StatusCode::NOT_FOUND);
 
-    // A store turned off lists nothing.
-    s.stores
+    // A source turned off lists nothing.
+    s.sources
         .clone()
         .unwrap()
         .set_enabled("community", false)
@@ -1343,20 +1355,20 @@ async fn the_catalog_lists_every_store_and_says_which() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|p| p["store"]["id"] != "community"));
+        .all(|p| p["source"]["id"] != "community"));
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.shelly", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.shelly", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
         (status, body["code"].as_str()),
-        (StatusCode::CONFLICT, Some("store_off"))
+        (StatusCode::CONFLICT, Some("source_off"))
     );
 }
 
 #[tokio::test]
-async fn a_store_s_icon_that_is_not_the_listed_one_is_not_shown() {
+async fn a_source_s_icon_that_is_not_the_listed_one_is_not_shown() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
     let web = Served::start().await;
@@ -1382,7 +1394,7 @@ async fn a_store_s_icon_that_is_not_the_listed_one_is_not_shown() {
         UrlPath("plugin.shelly".to_string()),
         axum::extract::Query(crate::plugin_icon::IconQuery {
             theme: None,
-            store: Some("community".into()),
+            source: Some("community".into()),
         }),
         HeaderMap::new(),
     )
@@ -1392,11 +1404,11 @@ async fn a_store_s_icon_that_is_not_the_listed_one_is_not_shown() {
 
 // ── Installing ───────────────────────────────────────────────────────────
 
-/// The whole way: a store in the community store's format, served on this
+/// The whole way: a source in the community plugins source's format, served on this
 /// machine and signed with a key made here, added by its fingerprint; the
 /// template plugin installed from it, contained, pinned to its publisher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_template_plugin_installs_from_a_community_store() {
+async fn the_template_plugin_installs_from_a_community_source() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path())
         .await
@@ -1416,14 +1428,14 @@ async fn the_template_plugin_installs_from_a_community_store() {
         web.package("plugin.template", "0.1.0", ""),
         no_asks(),
     );
-    web.publish("store", &index(vec![v1.clone()]), &k);
+    web.publish("source", &index(vec![v1.clone()]), &k);
 
     // Added through the API, by the fingerprint the admin was shown.
-    let res = preview_store(
+    let res = preview_source(
         State(s.clone()),
         admin(),
-        Json(StoreAddress {
-            url: web.url("store"),
+        Json(SourceAddress {
+            url: web.url("source"),
             fingerprint: String::new(),
         }),
     )
@@ -1435,11 +1447,11 @@ async fn the_template_plugin_installs_from_a_community_store() {
         fingerprint(&public(&k)).unwrap().as_str()
     );
     assert_eq!(shown["plugins"], 1);
-    let res = add_store(
+    let res = add_source(
         State(s.clone()),
         admin(),
-        Json(StoreAddress {
-            url: web.url("store"),
+        Json(SourceAddress {
+            url: web.url("source"),
             fingerprint: shown["fingerprint"].as_str().unwrap().into(),
         }),
     )
@@ -1455,13 +1467,16 @@ async fn the_template_plugin_installs_from_a_community_store() {
         .find(|p| p["id"] == "plugin.template")
         .unwrap();
     assert_eq!(
-        (entry["store"]["id"].as_str(), entry["reviewed"].as_bool()),
+        (entry["source"]["id"].as_str(), entry["reviewed"].as_bool()),
         (Some("community"), Some(false))
     );
 
     // Without the risk accepted: refused, with what to show.
-    let (status, body) =
-        install(&s, json!({ "id": "plugin.template", "store": "community" })).await;
+    let (status, body) = install(
+        &s,
+        json!({ "id": "plugin.template", "source": "community" }),
+    )
+    .await;
     assert_eq!(
         (status, body["code"].as_str()),
         (StatusCode::CONFLICT, Some("risk_not_accepted"))
@@ -1485,7 +1500,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
     assert_eq!(
         (
             risk["publisher"].as_str(),
-            risk["source"].as_str(),
+            risk["source_code"].as_str(),
             risk["license"].as_str()
         ),
         (
@@ -1498,7 +1513,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
     assert!(mp.record("plugin.template").is_none());
     let (status, _) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": false }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": false }),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1506,7 +1521,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
     // Accepted: installed, contained, pinned.
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1517,7 +1532,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
     assert_eq!(
         (
             body["contained"].as_bool(),
-            body["store"].as_str(),
+            body["source"].as_str(),
             body["publisher"].as_str()
         ),
         (
@@ -1530,23 +1545,23 @@ async fn the_template_plugin_installs_from_a_community_store() {
     let rec = mp.record("plugin.template").unwrap();
     assert_eq!(
         (rec.source.as_str(), rec.publisher.as_str(), rec.contained),
-        ("store:community", "community:dana/hc-template", true)
+        ("source:community", "community:dana/hc-template", true)
     );
     assert!(dir
         .path()
         .join("plugins/plugin.template/0.1.0/hc-plugin-template")
         .is_file());
 
-    // An update from the same store and publisher goes in.
+    // An update from the same source and publisher goes in.
     let v2 = version(
         "0.2.0",
         web.package("plugin.template", "0.2.0", "listen = [8123]\n"),
         json!({ "devices": [], "listen": [8123] }),
     );
-    web.publish("store", &index(vec![v1.clone(), v2.clone()]), &k);
+    web.publish("source", &index(vec![v1.clone(), v2.clone()]), &k);
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
@@ -1577,7 +1592,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
     // A package that is another plugin's: refused.
     let v5 = version("0.5.0", web.package("plugin.hue", "0.5.0", ""), no_asks());
     web.publish(
-        "store",
+        "source",
         &index(vec![
             v1.clone(),
             v2.clone(),
@@ -1592,7 +1607,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
         ("0.4.0", "sha256 mismatch"),
         ("0.5.0", "plugin.hue"),
     ] {
-        let (status, body) = install(&s, json!({ "id": "plugin.template", "store": "community", "version": v, "accept_risk": true })).await;
+        let (status, body) = install(&s, json!({ "id": "plugin.template", "source": "community", "version": v, "accept_risk": true })).await;
         assert!(!status.is_success(), "{v}: {status}");
         assert!(body["error"].as_str().unwrap().contains(why), "{v}: {body}");
         assert_eq!(
@@ -1602,7 +1617,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
         );
     }
 
-    // The same id from another store: not an update, refused.
+    // The same id from another source: not an update, refused.
     let other = throwaway_key();
     let mut theirs = community(vec![listing(
         "plugin.template",
@@ -1613,14 +1628,14 @@ async fn the_template_plugin_installs_from_a_community_store() {
             no_asks(),
         )],
     )]);
-    theirs["store"] = json!({ "id": "mallory", "name": "Mallory's plugins" });
+    theirs["source"] = json!({ "id": "mallory", "name": "Mallory's plugins" });
     web.publish("m", &theirs, &other);
     add(&s, &web.url("m")).await;
-    stores_put_first(&s, "mallory");
+    sources_put_first(&s, "mallory");
     for body in [
-        json!({ "id": "plugin.template", "store": "mallory", "accept_risk": true }),
-        json!({ "id": "plugin.template", "store": "mallory", "accept_risk": true, "replace_publisher": true }),
-        json!({ "id": "plugin.template", "store": "mallory", "accept_risk": true, "instance": "plugin.template" }),
+        json!({ "id": "plugin.template", "source": "mallory", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "mallory", "accept_risk": true, "replace_publisher": true }),
+        json!({ "id": "plugin.template", "source": "mallory", "accept_risk": true, "instance": "plugin.template" }),
     ] {
         let (status, got) = install(&s, body.clone()).await;
         assert_eq!(
@@ -1632,7 +1647,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
             got["error"]
                 .as_str()
                 .unwrap()
-                .contains("same store and publisher"),
+                .contains("same source and publisher"),
             "{got}"
         );
     }
@@ -1641,15 +1656,15 @@ async fn the_template_plugin_installs_from_a_community_store() {
         (rec.version.as_str(), rec.publisher.as_str()),
         ("0.2.0", "community:dana/hc-template")
     );
-    stores_put_first(&s, "community");
+    sources_put_first(&s, "community");
 
-    // The same store naming another publisher for it: refused too.
+    // The same source naming another publisher for it: refused too.
     let mut moved = index(vec![v1.clone(), v2.clone(), v3, v4, v5]);
     moved["plugins"][0]["publisher"] = json!("community:mallory/hc-template");
-    web.publish("store", &moved, &k);
+    web.publish("source", &moved, &k);
     let (status, got) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
@@ -1670,7 +1685,7 @@ async fn the_template_plugin_installs_from_a_community_store() {
         .iter()
         .find(|p| p["plugin_id"] == "plugin.template")
         .unwrap();
-    assert_eq!(mine["store"], "community");
+    assert_eq!(mine["source"], "community");
     let res = crate::handlers::list_plugin_status(
         State(s.clone()),
         PluginsRead(claims(hc_auth::Role::Admin)),
@@ -1678,16 +1693,16 @@ async fn the_template_plugin_installs_from_a_community_store() {
     .await
     .into_response();
     let list = json_of(res).await;
-    assert_eq!(list[0]["store"], "community");
+    assert_eq!(list[0]["source"], "community");
 }
 
-/// Tests reorder stores to stand for "added first".
-fn stores_put_first(s: &AppState, id: &str) {
-    let stores = s.stores.clone().unwrap();
-    let mut inner = stores.inner.lock().unwrap();
-    let at = inner.saved.stores.iter().position(|r| r.id == id).unwrap();
-    let rec = inner.saved.stores.remove(at);
-    inner.saved.stores.insert(0, rec);
+/// Tests reorder sources to stand for "added first".
+fn sources_put_first(s: &AppState, id: &str) {
+    let sources = s.sources.clone().unwrap();
+    let mut inner = sources.inner.lock().unwrap();
+    let at = inner.saved.sources.iter().position(|r| r.id == id).unwrap();
+    let rec = inner.saved.sources.remove(at);
+    inner.saved.sources.insert(0, rec);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1712,11 +1727,11 @@ async fn installing_needs_homecore_s_own_ids() {
     );
     add(&s, &web.url("a")).await;
     // homeCore's own registry cannot be read: its ids are not known, so
-    // nothing is taken from another store.
+    // nothing is taken from another source.
     std::fs::write(dir.path().join("registry/index.json"), b"{}").unwrap();
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
@@ -1729,9 +1744,9 @@ async fn installing_needs_homecore_s_own_ids() {
         .unwrap()
         .record("plugin.template")
         .is_none());
-    // The Catalog still lists the store.
+    // The Catalog still lists the source.
     let c = catalog(&s).await;
-    assert_eq!(c["stores"][0]["status"], "problem");
+    assert_eq!(c["sources"][0]["status"], "problem");
     assert_eq!(c["plugins"][0]["id"], "plugin.template");
 }
 
@@ -1739,7 +1754,7 @@ async fn installing_needs_homecore_s_own_ids() {
 async fn a_withdrawn_plugin_is_said_and_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
-    let stores = s.stores.clone().unwrap();
+    let sources = s.sources.clone().unwrap();
     let mp = s.managed_plugins.clone().unwrap();
     let web = Served::start().await;
     let k = key(9);
@@ -1764,7 +1779,7 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
     };
     web.publish("a", &index(&|_| {}), &k);
     add(&s, &web.url("a")).await;
-    let (status, _) = install(&s, json!({ "id": "plugin.template", "store": "community", "version": "0.1.0", "accept_risk": true })).await;
+    let (status, _) = install(&s, json!({ "id": "plugin.template", "source": "community", "version": "0.1.0", "accept_risk": true })).await;
     assert_eq!(status, StatusCode::OK);
     let notices = || async {
         apply_notices(&s).await;
@@ -1772,14 +1787,14 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
     };
     assert!(notices().await.is_empty());
 
-    // The store withdraws the version installed here, as its withdraw.py
+    // The source withdraws the version installed here, as its withdraw.py
     // writes it: no packages left, the reason beside.
     let withdraw_v1 = |l: &mut Value| {
         l["versions"][0]["withdrawn"] = json!({ "reason": "It bricks dimmers on firmware 1.4.", "date": "2027-01-03", "artifacts": l["versions"][0]["artifacts"].clone() });
         l["versions"][0]["artifacts"] = json!([]);
     };
     web.publish("a", &index(&withdraw_v1), &k);
-    stores.refresh("community", false).await.unwrap();
+    sources.refresh("community", false).await.unwrap();
     let got = notices().await;
     assert_eq!(got.len(), 1);
     assert_eq!(
@@ -1806,7 +1821,7 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
     let rec = mp.record("plugin.template").unwrap();
     assert_eq!((rec.version.as_str(), rec.enabled), ("0.1.0", true));
     // Not installed anew; the version that is not withdrawn is.
-    let (status, body) = install(&s, json!({ "id": "plugin.template", "store": "community", "version": "0.1.0", "accept_risk": true })).await;
+    let (status, body) = install(&s, json!({ "id": "plugin.template", "source": "community", "version": "0.1.0", "accept_risk": true })).await;
     assert_eq!(
         (status, body["code"].as_str()),
         (StatusCode::CONFLICT, Some(WITHDRAWN))
@@ -1825,7 +1840,7 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
         "2027-01-03"
     );
     // A plugin's own report of itself does not wipe the notice.
-    assert!(crate::core_notice(WITHDRAWN) && crate::core_notice(STORE_GONE));
+    assert!(crate::core_notice(WITHDRAWN) && crate::core_notice(SOURCE_GONE));
 
     // The whole plugin withdrawn: said, listed as withdrawn, not installed.
     web.publish(
@@ -1835,7 +1850,7 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
         }),
         &k,
     );
-    stores.refresh("community", false).await.unwrap();
+    sources.refresh("community", false).await.unwrap();
     let got = notices().await;
     assert_eq!(got.len(), 1);
     assert!(
@@ -1850,7 +1865,7 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
     assert_eq!(c["plugins"][0]["versions"], json!([]));
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
@@ -1861,40 +1876,40 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
 
     // Put back: the notice goes.
     web.publish("a", &index(&|_| {}), &k);
-    stores.refresh("community", false).await.unwrap();
+    sources.refresh("community", false).await.unwrap();
     assert!(notices().await.is_empty());
 
-    // The store turned off, then removed: the plugin stays and says it no
+    // The source turned off, then removed: the plugin stays and says it no
     // longer updates.
-    stores.set_enabled("community", false).unwrap();
+    sources.set_enabled("community", false).unwrap();
     let got = notices().await;
-    assert_eq!((got.len(), got[0].code.as_str()), (1, STORE_GONE));
+    assert_eq!((got.len(), got[0].code.as_str()), (1, SOURCE_GONE));
     assert!(got[0].message.contains("is turned off"));
-    let res = delete_store(State(s.clone()), admin(), UrlPath("community".into())).await;
+    let res = delete_source(State(s.clone()), admin(), UrlPath("community".into())).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
         json_of(res).await["plugins_kept"],
         json!(["plugin.template"])
     );
     let got = notices().await;
-    assert_eq!((got.len(), got[0].code.as_str()), (1, STORE_GONE));
+    assert_eq!((got.len(), got[0].code.as_str()), (1, SOURCE_GONE));
     assert!(got[0].message.contains("was removed from homeCore"));
     assert!(mp.record("plugin.template").is_some());
     let (status, body) = install(
         &s,
-        json!({ "id": "plugin.template", "store": "community", "accept_risk": true }),
+        json!({ "id": "plugin.template", "source": "community", "accept_risk": true }),
     )
     .await;
     assert_eq!(
         (status, body["code"].as_str()),
-        (StatusCode::NOT_FOUND, Some("no_such_store"))
+        (StatusCode::NOT_FOUND, Some("no_such_source"))
     );
 }
 
 // ── The API ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn stores_are_an_admin_s_and_every_change_is_audited() {
+async fn sources_are_an_admin_s_and_every_change_is_audited() {
     let dir = tempfile::tempdir().unwrap();
     let s = state(dir.path()).await;
     let web = Served::start().await;
@@ -1902,7 +1917,7 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     web.publish("a", &community(vec![]), &k);
     let fp = fingerprint(&public(&k)).unwrap();
     let addr = |fingerprint: &str| {
-        Json(StoreAddress {
+        Json(SourceAddress {
             url: web.url("a"),
             fingerprint: fingerprint.into(),
         })
@@ -1911,50 +1926,50 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     for role in [hc_auth::Role::User, hc_auth::Role::ReadOnly] {
         let user = || AuthUser(claims(role));
         let all = [
-            list_stores(State(s.clone()), user()).await,
-            preview_store(State(s.clone()), user(), addr("")).await,
-            add_store(State(s.clone()), user(), addr(&fp)).await,
-            patch_store(
+            list_sources(State(s.clone()), user()).await,
+            preview_source(State(s.clone()), user(), addr("")).await,
+            add_source(State(s.clone()), user(), addr(&fp)).await,
+            patch_source(
                 State(s.clone()),
                 user(),
                 UrlPath("community".into()),
-                Json(StorePatch {
+                Json(SourcePatch {
                     enabled: Some(false),
                     accept_key: None,
                 }),
             )
             .await,
-            delete_store(State(s.clone()), user(), UrlPath("community".into())).await,
-            refresh_store(State(s.clone()), user(), UrlPath("community".into()), None).await,
+            delete_source(State(s.clone()), user(), UrlPath("community".into())).await,
+            refresh_source(State(s.clone()), user(), UrlPath("community".into()), None).await,
         ];
         for res in all {
             assert_eq!(res.status(), StatusCode::FORBIDDEN, "{role:?}");
         }
     }
-    assert!(s.stores.clone().unwrap().is_empty());
+    assert!(s.sources.clone().unwrap().is_empty());
 
-    // homeCore's own, and the community store on offer.
-    let list = json_of(list_stores(State(s.clone()), admin()).await).await;
-    assert_eq!(list["stores"].as_array().unwrap().len(), 1);
+    // homeCore's own, and the community plugins source on offer.
+    let list = json_of(list_sources(State(s.clone()), admin()).await).await;
+    assert_eq!(list["sources"].as_array().unwrap().len(), 1);
     assert_eq!(
         (
-            list["stores"][0]["id"].as_str(),
-            list["stores"][0]["removable"].as_bool()
+            list["sources"][0]["id"].as_str(),
+            list["sources"][0]["removable"].as_bool()
         ),
         (Some("homecore"), Some(false))
     );
     assert_eq!(list["suggested"][0]["url"], COMMUNITY_URL);
 
-    // No fingerprint, no store.
-    let res = add_store(State(s.clone()), admin(), addr("")).await;
+    // No fingerprint, no source.
+    let res = add_source(State(s.clone()), admin(), addr("")).await;
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
-        add_store(State(s.clone()), admin(), addr(&fp))
+        add_source(State(s.clone()), admin(), addr(&fp))
             .await
             .status(),
         StatusCode::CREATED
     );
-    let res = add_store(State(s.clone()), admin(), addr(&fp)).await;
+    let res = add_source(State(s.clone()), admin(), addr(&fp)).await;
     assert_eq!(
         (
             res.status(),
@@ -1964,7 +1979,7 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     );
 
     // homeCore's own cannot be removed or turned off.
-    let res = delete_store(State(s.clone()), admin(), UrlPath("homecore".into())).await;
+    let res = delete_source(State(s.clone()), admin(), UrlPath("homecore".into())).await;
     assert_eq!(
         (
             res.status(),
@@ -1972,11 +1987,11 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
         ),
         (StatusCode::CONFLICT, Some("official".into()))
     );
-    let res = patch_store(
+    let res = patch_source(
         State(s.clone()),
         admin(),
         UrlPath("homecore".into()),
-        Json(StorePatch {
+        Json(SourcePatch {
             enabled: Some(false),
             accept_key: None,
         }),
@@ -1984,44 +1999,44 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     .await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
 
-    let res = patch_store(
+    let res = patch_source(
         State(s.clone()),
         admin(),
         UrlPath("community".into()),
-        Json(StorePatch {
+        Json(SourcePatch {
             enabled: Some(false),
             accept_key: None,
         }),
     )
     .await;
     assert_eq!(json_of(res).await["status"], "off");
-    let res = patch_store(
+    let res = patch_source(
         State(s.clone()),
         admin(),
         UrlPath("community".into()),
-        Json(StorePatch {
+        Json(SourcePatch {
             enabled: Some(true),
             accept_key: None,
         }),
     )
     .await;
     assert_eq!(json_of(res).await["status"], "ok");
-    let res = patch_store(
+    let res = patch_source(
         State(s.clone()),
         admin(),
         UrlPath("community".into()),
-        Json(StorePatch {
+        Json(SourcePatch {
             enabled: None,
             accept_key: None,
         }),
     )
     .await;
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let res = patch_store(
+    let res = patch_source(
         State(s.clone()),
         admin(),
         UrlPath("nope".into()),
-        Json(StorePatch {
+        Json(SourcePatch {
             enabled: Some(true),
             accept_key: None,
         }),
@@ -2029,13 +2044,13 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     .await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-    // A refresh answers with the store, and what is wrong with it.
+    // A refresh answers with the source, and what is wrong with it.
     web.put("/a/index.json", b"{}");
-    let res = refresh_store(State(s.clone()), admin(), UrlPath("community".into()), None).await;
+    let res = refresh_source(State(s.clone()), admin(), UrlPath("community".into()), None).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(json_of(res).await["problem"]["code"], "bad_signature");
     assert_eq!(
-        delete_store(State(s.clone()), admin(), UrlPath("community".into()))
+        delete_source(State(s.clone()), admin(), UrlPath("community".into()))
             .await
             .status(),
         StatusCode::OK
@@ -2051,7 +2066,7 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
         .unwrap();
     let mut seen: Vec<(String, bool)> = events
         .iter()
-        .filter(|e| e.event_type.starts_with("store."))
+        .filter(|e| e.event_type.starts_with("source."))
         .map(|e| {
             (
                 e.event_type.clone(),
@@ -2062,13 +2077,13 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     seen.sort();
     seen.dedup();
     for wanted in [
-        ("store.added", true),
-        ("store.added", false),
-        ("store.turned_off", true),
-        ("store.turned_on", true),
-        ("store.turned_on", false),
-        ("store.refreshed", false),
-        ("store.removed", true),
+        ("source.added", true),
+        ("source.added", false),
+        ("source.turned_off", true),
+        ("source.turned_on", true),
+        ("source.turned_on", false),
+        ("source.refreshed", false),
+        ("source.removed", true),
     ] {
         assert!(
             seen.contains(&(wanted.0.to_string(), wanted.1)),
@@ -2077,10 +2092,10 @@ async fn stores_are_an_admin_s_and_every_change_is_audited() {
     }
 }
 
-/// The community store's address is good only with the key homeCore knows;
-/// any other store publishes its own.
+/// The community plugins source's address is good only with the key homeCore knows;
+/// any other source publishes its own.
 #[test]
-fn the_community_store_is_known_by_its_key() {
+fn the_community_source_is_known_by_its_key() {
     assert!(fingerprint(COMMUNITY_KEY).is_ok());
     assert!(known_key(COMMUNITY_URL, COMMUNITY_KEY).is_ok());
     let other = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

@@ -367,7 +367,7 @@ pub fn installed_icon_path(
 // A plugin on a plugin runtime has no program on this computer to keep an
 // icon beside. Its icons are fetched from where it was listed when it is
 // installed, checked against the signed list, and kept in its own folder
-// here, so they are shown whether or not the store can be reached later.
+// here, so they are shown whether or not the source can be reached later.
 
 /// The folder a placed plugin's icons are kept in: its own, under `plugins/`.
 fn placed_icon_dir(plugins_dir: &Path, plugin_id: &str) -> Option<PathBuf> {
@@ -413,7 +413,7 @@ pub fn forget_placed_icons(plugins_dir: &Path, plugin_id: &str) {
     }
 }
 
-/// Fetch the icons a store (or the registry) lists for a plugin placed on a
+/// Fetch the icons a source (or the registry) lists for a plugin placed on a
 /// runtime, checked against the signed list, and keep them in the plugin's
 /// folder here. Why an icon was left out, if one was: it never stops an
 /// install.
@@ -477,10 +477,10 @@ pub async fn keep_placed_icons(
 pub struct IconQuery {
     #[serde(default)]
     pub theme: Option<String>,
-    /// For a Catalog icon: the store that lists the plugin. Absent means
+    /// For a Catalog icon: the source that lists the plugin. Absent means
     /// homeCore's own registry.
     #[serde(default)]
-    pub store: Option<String>,
+    pub source: Option<String>,
 }
 
 impl IconQuery {
@@ -588,21 +588,21 @@ pub async fn get_catalog_icon(
     Query(q): Query<IconQuery>,
     asked: HeaderMap,
 ) -> Response {
-    // A store's plugin: its icon comes from that store, by the same path.
-    if let Some(store) = q
-        .store
+    // A source's plugin: its icon comes from that source, by the same path.
+    if let Some(source) = q
+        .source
         .as_deref()
-        .filter(|st| !st.is_empty() && *st != crate::stores::OFFICIAL_ID)
+        .filter(|st| !st.is_empty() && *st != crate::sources::OFFICIAL_ID)
     {
         let Some((client, light, dark)) = s
-            .stores
+            .sources
             .as_ref()
-            .and_then(|stores| stores.icons_of(store, &id))
+            .and_then(|sources| sources.icons_of(source, &id))
         else {
-            return no_icon("that store lists no such plugin");
+            return no_icon("that source lists no such plugin");
         };
         let Some(icon) = dark.filter(|_| q.dark()).or(light) else {
-            return no_icon("the store lists no icon for that plugin");
+            return no_icon("the source lists no icon for that plugin");
         };
         let cache_dir = s
             .plugin_install
@@ -1087,7 +1087,7 @@ mod tests {
             UrlPath(id.to_string()),
             Query(IconQuery {
                 theme: theme.map(str::to_string),
-                store: None,
+                source: None,
             }),
             asked,
         )
@@ -1101,7 +1101,7 @@ mod tests {
             UrlPath(id.to_string()),
             Query(IconQuery {
                 theme: theme.map(str::to_string),
-                store: None,
+                source: None,
             }),
             HeaderMap::new(),
         )

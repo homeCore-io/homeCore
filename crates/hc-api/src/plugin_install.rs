@@ -134,7 +134,7 @@ pub fn check_asks(listen: &[u16], devices: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// What a store's index said a version asks for beyond its own folder: what
+/// What a source's index said a version asks for beyond its own folder: what
 /// the person installing was shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListedAsks {
@@ -144,7 +144,7 @@ pub struct ListedAsks {
     pub listen: Vec<u16>,
 }
 
-/// Refuse a package that asks for a port or a device its store's index did
+/// Refuse a package that asks for a port or a device its source's index did
 /// not list: what was agreed to is what the index said.
 pub fn check_asks_listed(listed: &ListedAsks, listen: &[u16], devices: &[String]) -> Result<()> {
     let ports: Vec<String> = listen
@@ -306,16 +306,16 @@ pub fn describe_publisher(p: &str) -> String {
         "declared" => "homecore.toml (by hand)".into(),
         "runtime" => "homeCore, on a plugin runtime".into(),
         "runtime-host" => "homeCore (a plugin runtime)".into(),
-        // A store's plugin: `<store id>:<who the store says published it>`.
+        // A source's plugin: `<source id>:<who the source says published it>`.
         pinned if pinned.contains(':') => {
-            let (store, who) = pinned.split_once(':').unwrap_or((pinned, ""));
-            // The community store names a publisher by its repo:
+            let (source, who) = pinned.split_once(':').unwrap_or((pinned, ""));
+            // The community plugins source names a publisher by its repo:
             // `community:dana/hc-shelly`. The repo is what a person knows.
             let who = who.strip_prefix("community:").unwrap_or(who);
-            if who.is_empty() || who == store {
-                format!("the store `{store}`")
+            if who.is_empty() || who == source {
+                format!("the source `{source}`")
             } else {
-                format!("{who}, listed by the store `{store}`")
+                format!("{who}, listed by the source `{source}`")
             }
         }
         key => format!("homeCore (registry key `{key}`)"),
@@ -1178,7 +1178,7 @@ mod tests {
         assert!(got.record.listen.is_empty() && got.record.devices.is_empty());
     }
 
-    /// A store's index says what a version asks for, and the person
+    /// A source's index says what a version asks for, and the person
     /// installing agrees to that. A package asking for a port or a device
     /// the index did not list is refused, and nothing of it is written.
     #[test]
@@ -1191,10 +1191,12 @@ mod tests {
              listen = [8123]\ndevices = [\"/dev/ttyUSB0\"]\n",
         );
         let listed = |listen: &[u16], devices: &[&str]| {
-            InstallOrigin::registry("plugin.shelly", "store-1").with_listed_asks(Some(ListedAsks {
-                listen: listen.to_vec(),
-                devices: devices.iter().map(|d| d.to_string()).collect(),
-            }))
+            InstallOrigin::registry("plugin.shelly", "source-1").with_listed_asks(Some(
+                ListedAsks {
+                    listen: listen.to_vec(),
+                    devices: devices.iter().map(|d| d.to_string()).collect(),
+                },
+            ))
         };
         for (origin, named) in [
             (listed(&[], &[]), "port 8123, /dev/ttyUSB0"),
@@ -1221,7 +1223,7 @@ mod tests {
         assert_eq!(got.record.listen, vec![8123]);
         // An index that says nothing about asks (homeCore's own registry
         // today) limits nothing.
-        let unlisted = InstallOrigin::registry("plugin.shelly", "store-1");
+        let unlisted = InstallOrigin::registry("plugin.shelly", "source-1");
         assert!(install_from_archive(&archive, &ctx, &unlisted, &admit_any).is_ok());
         // What an index entry looks like.
         let asks: ListedAsks =

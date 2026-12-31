@@ -211,7 +211,7 @@ fn what_a_plugin_does_at_start_works_contained() {
     let certs: usize = got("certificates").parse().unwrap();
     eprintln!("certificates loaded while contained: {certs}");
     if certs == 0 {
-        // A machine with no certificate store has none to load; one that
+        // A machine with no certificate source has none to load; one that
         // has them and could not read them is the failure.
         assert_eq!(got("certificate_errors"), "0", "{results}");
         eprintln!("NOTE: this machine has no system certificates to load");

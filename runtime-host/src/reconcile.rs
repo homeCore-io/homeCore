@@ -510,7 +510,7 @@ impl Reconciler {
                 key: &key,
                 interpreter: interpreter.as_deref(),
                 engines: &engines,
-                store: d.store.then_some(install::StoreRules {
+                source: d.from_source.then_some(install::SourceRules {
                     asks: &asks,
                     probe: self.probe,
                 }),
@@ -642,11 +642,11 @@ impl Reconciler {
     }
 }
 
-/// What a store's plugin may have beyond its own folder is what homeCore
-/// says, from the store's signed index, whatever its package says. One from
+/// What a source's plugin may have beyond its own folder is what homeCore
+/// says, from the source's signed index, whatever its package says. One from
 /// homeCore's own registry says for itself.
 fn held_to_asks(d: &Desired, mut installed: Installed) -> Installed {
-    if d.store {
+    if d.from_source {
         let asks = d.asks.clone().unwrap_or_default();
         installed.listen = asks.listen;
         installed.devices = asks.devices;
@@ -755,15 +755,15 @@ mod tests {
             interpreter: None,
             engines: Vec::new(),
             contained: false,
-            store: false,
+            from_source: false,
             asks: None,
         }
     }
 
-    /// A package can say anything of itself. For a store's plugin the
+    /// A package can say anything of itself. For a source's plugin the
     /// runtime goes by what homeCore sent.
     #[tokio::test]
-    async fn a_store_s_plugin_gets_what_homecore_lists_not_what_its_package_says() {
+    async fn a_source_s_plugin_gets_what_homecore_lists_not_what_its_package_says() {
         let root = tempfile::tempdir().unwrap();
         preinstall(root.path(), "plugin.t", "0.1.0").await;
         let on_disk = || {
@@ -772,21 +772,21 @@ mod tests {
             i.devices = vec!["/dev/sda".into()];
             i
         };
-        let from_store = Desired {
-            store: true,
+        let from_source = Desired {
+            from_source: true,
             asks: Some(hc_api_types::plugin_runtimes::PlacedAsks {
                 listen: vec![8123],
                 devices: vec![],
             }),
             ..desired("plugin.t", "0.1.0", "a = 1")
         };
-        let held = held_to_asks(&from_store, on_disk());
+        let held = held_to_asks(&from_source, on_disk());
         assert_eq!(held.listen, vec![8123]);
         assert!(held.devices.is_empty());
         // homeCore sent no list: it gets nothing beyond its folder.
         let unlisted = Desired {
             asks: None,
-            ..from_store
+            ..from_source
         };
         let held = held_to_asks(&unlisted, on_disk());
         assert!(held.listen.is_empty() && held.devices.is_empty());
@@ -1164,7 +1164,7 @@ mod tests {
                 key: &key,
                 interpreter: None,
                 engines: &[("zigbee2mqtt".to_string(), engine.clone())],
-                store: None,
+                source: None,
             },
             &bytes,
             "a = 1",
@@ -1224,7 +1224,7 @@ mod tests {
                     &install::interpreter_dir(root.path(), "python", "3.13.17").unwrap(),
                 ),
                 engines: &[],
-                store: None,
+                source: None,
             },
             &artifact("plugin.t", "0.1.0"),
             "a = 1",

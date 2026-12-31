@@ -42,13 +42,13 @@ pub struct Desired {
     /// short environment. Absent from cores before containment: then not.
     #[serde(default)]
     pub contained: bool,
-    /// From a store, not homeCore's own registry. Its package is then
+    /// From a source, not homeCore's own registry. Its package is then
     /// unpacked strictly, it runs only on the interpreter named here, and it
     /// gets what `asks` lists and no more.
     #[serde(default)]
-    pub store: bool,
+    pub from_source: bool,
     /// What homeCore says it may have beyond its own folder, from the
-    /// store's signed index. None: what its package says (homeCore's own).
+    /// source's signed index. None: what its package says (homeCore's own).
     #[serde(default)]
     pub asks: Option<hc_api_types::plugin_runtimes::PlacedAsks>,
 }
@@ -206,7 +206,7 @@ impl CoreClient {
                 self.no_containment.store(true, Ordering::Relaxed);
                 tracing::info!(
                     "homeCore did not take how the plugins here are contained ({}): it is older \
-                     than plugin stores, or no longer knows this runtime. Plugins run as placed all the same; it is not told \
+                     than plugin sources, or no longer knows this runtime. Plugins run as placed all the same; it is not told \
                      again until this runtime restarts",
                     r.status()
                 );

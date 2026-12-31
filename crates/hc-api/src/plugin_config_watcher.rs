@@ -93,7 +93,7 @@ fn watch_own_folders(
 }
 
 impl PluginConfigWatcher {
-    /// Start watching `store.dir()` and each installed plugin's own settings
+    /// Start watching `source.dir()` and each installed plugin's own settings
     /// folder, those of plugins installed later included. On a genuine content change, send
     /// `PluginCommand::Restart` on that plugin's channel in `commands`.
     ///

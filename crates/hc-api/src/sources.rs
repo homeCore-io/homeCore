@@ -1,31 +1,31 @@
-//! Plugin **stores**: other places the Catalog finds plugins, beside
+//! Plugin **sources**: other places the Catalog finds plugins, beside
 //! homeCore's own registry.
 //!
-//! A store is a signed index at an https address, in the registry's format
-//! with a `store` block and a few fields beside each plugin (who published
+//! A source is a signed index at an https address, in the registry's format
+//! with a `source` block and a few fields beside each plugin (who published
 //! it, open or closed source, what it asks for, whether it was withdrawn).
 //! It holds no packages: those stay where the index says, and each is checked
 //! against the sha256 the signed index lists.
 //!
 //! What this module keeps true:
 //!
-//! - **The key is pinned.** An admin adds a store by address, is shown the
+//! - **The key is pinned.** An admin adds a source by address, is shown the
 //!   fingerprint of its key and confirms it. From then on only an index
-//!   signed by that key is accepted. A store that starts signing with
+//!   signed by that key is accepted. A source that starts signing with
 //!   another key is refused, and says so, until an admin confirms the new
-//!   key ([`Stores::accept_key`]).
+//!   key ([`Sources::accept_key`]).
 //! - **An index is hostile input.** It is capped in size, every id, version
 //!   and address in it is checked, and an entry that fails is left out by
 //!   itself ([`parse_index`]).
 //! - **No going back.** An index older than the last one accepted is refused
 //!   ([`rollback`]).
-//! - **A failing store fails alone.** Its problem is kept, logged and shown;
+//! - **A failing source fails alone.** Its problem is kept, logged and shown;
 //!   the Catalog still lists everything else.
-//! - **homeCore's own ids are homeCore's.** A store's plugin with an id the
-//!   registry lists is hidden, with the reason; so is one an earlier store
-//!   already lists ([`Stores::catalog`]).
+//! - **homeCore's own ids are homeCore's.** A source's plugin with an id the
+//!   registry lists is hidden, with the reason; so is one an earlier source
+//!   already lists ([`Sources::catalog`]).
 //!
-//! The list and the pins are kept in `config/plugins/stores.json`, beside
+//! The list and the pins are kept in `config/plugins/sources.json`, beside
 //! the list of installed plugins, and travel with a backup.
 
 use crate::plugin_install::{InstallOrigin, ListedAsks};
@@ -42,22 +42,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The file the stores and their pins are kept in, in the central plugin
+/// The file the sources and their pins are kept in, in the central plugin
 /// config folder.
-pub const STORES_FILE: &str = "stores.json";
-/// The id homeCore's own registry is listed under. No store can take it.
+pub const SOURCES_FILE: &str = "sources.json";
+/// The id homeCore's own registry is listed under. No source can take it.
 pub const OFFICIAL_ID: &str = "homecore";
-/// Where homeCore's community store is. It is offered, never added by itself.
-pub const COMMUNITY_URL: &str = "https://store.homecore.io/index.json";
-/// The key homeCore's community store signs its list with. A list at that
-/// address signed with any other is not the community store, whatever key is
-/// published beside it. A new key for the store arrives with a homeCore update.
+/// Where homeCore's community plugins source is. It is offered, never added by itself.
+pub const COMMUNITY_URL: &str = "https://plugins.homecore.io/index.json";
+/// The key homeCore's community plugins source signs its list with. A list at that
+/// address signed with any other is not the community plugins source, whatever key is
+/// published beside it. A new key for the source arrives with a homeCore update.
 pub const COMMUNITY_KEY: &str = "cpf7jPoYaNLmtnlfvAiJqYrfwiNX4wQfXHQFuFMIyMY=";
 
-/// Notice on an installed plugin its store has withdrawn.
+/// Notice on an installed plugin its source has withdrawn.
 pub const WITHDRAWN: &str = "withdrawn";
-/// Notice on an installed plugin whose store was removed or turned off.
-pub const STORE_GONE: &str = "store_gone";
+/// Notice on an installed plugin whose source was removed or turned off.
+pub const SOURCE_GONE: &str = "source_gone";
 
 const INDEX_MAX: u64 = 4 * 1024 * 1024;
 const SIG_MAX: u64 = 1024;
@@ -69,17 +69,17 @@ const ARTIFACT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const HOSTS_MAX: usize = 16;
 const URL_MAX: usize = 600;
 
-/// How long a store's index is used before it is read again for the Catalog.
+/// How long a source's index is used before it is read again for the Catalog.
 const FRESH_FOR: Duration = Duration::from_secs(10 * 60);
-/// How often every store is read with nobody asking, so a withdrawal is
+/// How often every source is read with nobody asking, so a withdrawal is
 /// noticed on a house nobody is looking at.
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
-/// A store that has given no index homeCore accepts for this long is stale.
+/// A source that has given no index homeCore accepts for this long is stale.
 const STALE_AFTER_HOURS: i64 = 72;
-/// A store whose index says when it was made, and that was this long ago.
+/// A source whose index says when it was made, and that was this long ago.
 const QUIET_AFTER_DAYS: i64 = 60;
 
-/// Ids a store cannot be listed under.
+/// Ids a source cannot be listed under.
 const RESERVED_IDS: [&str; 8] = [
     OFFICIAL_ID,
     "registry",
@@ -91,7 +91,7 @@ const RESERVED_IDS: [&str; 8] = [
     "runtime-host",
 ];
 
-/// What is wrong, why, and what to do about it. Logged, kept on the store
+/// What is wrong, why, and what to do about it. Logged, kept on the source
 /// and given to the app as it is.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Problem {
@@ -139,17 +139,17 @@ impl std::fmt::Display for Problem {
 /// What may be fetched. Always https, but for a trial on this machine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Policy {
-    /// Tests and trials serve a store from this machine over plain http.
+    /// Tests and trials serve a source from this machine over plain http.
     pub(crate) loopback_http: bool,
 }
 
-/// The variable that lets a store be `http://127.0.0.1` ([`Policy::from_env`]).
-pub const TRIAL_HTTP_ENV: &str = "HOMECORE_TRIAL_STORE_HTTP_ON_LOOPBACK";
+/// The variable that lets a source be `http://127.0.0.1` ([`Policy::from_env`]).
+pub const TRIAL_HTTP_ENV: &str = "HOMECORE_TRIAL_SOURCE_HTTP_ON_LOOPBACK";
 
 impl Policy {
     /// https only, unless homeCore was started with [`TRIAL_HTTP_ENV`] set
-    /// to `1`: then a store, its packages and its icons may also be plain
-    /// http on `127.0.0.1`, and nowhere else. For trying a store being built
+    /// to `1`: then a source, its packages and its icons may also be plain
+    /// http on `127.0.0.1`, and nowhere else. For trying a source being built
     /// on the machine homeCore runs on; off unless asked for, and said in
     /// the log when on.
     pub fn from_env() -> Self {
@@ -168,9 +168,9 @@ impl Policy {
     }
 }
 
-/// The `store` block of an index: the store about itself.
+/// The `source` block of an index: the source about itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct StoreBlock {
+pub struct SourceBlock {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -179,25 +179,25 @@ pub struct StoreBlock {
     pub url: String,
     #[serde(default)]
     pub description: String,
-    /// A link to the store's rules.
+    /// A link to the source's rules.
     #[serde(default)]
     pub rules: String,
     #[serde(default)]
     pub contact: String,
     #[serde(default)]
     pub key_id: String,
-    /// The hosts packages may be on. Absent: `github.com` and the store's own.
+    /// The hosts packages may be on. Absent: `github.com` and the source's own.
     #[serde(default)]
     pub artifact_hosts: Option<Vec<String>>,
-    /// A number that only goes up, when the store keeps one.
+    /// A number that only goes up, when the source keeps one.
     #[serde(default)]
     pub serial: Option<u64>,
-    /// When the index was made, when the store says.
+    /// When the index was made, when the source says.
     #[serde(default)]
     pub generated: Option<String>,
 }
 
-/// A plugin or a version its store took back.
+/// A plugin or a version its source took back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Withdrawn {
     #[serde(default)]
@@ -234,14 +234,14 @@ struct VersionExtras {
     withdrawn: Option<Withdrawn>,
 }
 
-/// One plugin as a store lists it, checked.
+/// One plugin as a source lists it, checked.
 #[derive(Debug, Clone)]
-pub struct StorePlugin {
+pub struct SourcePlugin {
     pub plugin: RegistryPlugin,
     pub repo: String,
     pub publisher: String,
-    /// `open` or `closed`.
-    pub source: String,
+    /// `open` or `closed`: whether its code can be read.
+    pub code: String,
     pub license: String,
     pub contact: String,
     pub listed: String,
@@ -249,11 +249,11 @@ pub struct StorePlugin {
     pub withdrawn_versions: BTreeMap<String, Withdrawn>,
 }
 
-/// A store's index, verified and checked.
+/// A source's index, verified and checked.
 #[derive(Debug, Clone, Default)]
-pub struct StoreIndex {
-    pub store: StoreBlock,
-    pub plugins: Vec<StorePlugin>,
+pub struct SourceIndex {
+    pub source: SourceBlock,
+    pub plugins: Vec<SourcePlugin>,
     /// Entries left out, and why: `(id, reason)`.
     pub skipped: Vec<(String, String)>,
     /// The newest version listed of every plugin, entries left out included:
@@ -261,8 +261,8 @@ pub struct StoreIndex {
     pub high: BTreeMap<String, String>,
 }
 
-impl StoreIndex {
-    pub fn plugin(&self, id: &str) -> Option<&StorePlugin> {
+impl SourceIndex {
+    pub fn plugin(&self, id: &str) -> Option<&SourcePlugin> {
         self.plugins.iter().find(|p| p.plugin.id == id)
     }
 }
@@ -292,7 +292,7 @@ fn slug_ok(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// A plugin id a store may list: `plugin.` and a short name. Never one that
+/// A plugin id a source may list: `plugin.` and a short name. Never one that
 /// reads as a copy of another plugin (`plugin.zwave-2`), which is how
 /// homeCore names second copies.
 pub fn plugin_id_ok(id: &str) -> Result<(), String> {
@@ -387,7 +387,7 @@ pub fn check_url(url: &str, policy: Policy, hosts: Option<&[String]>) -> Result<
     if let Some(hosts) = hosts {
         if !hosts.contains(&host) {
             return Err(format!(
-                "it is on {host}, and this store's packages may only be on {}",
+                "it is on {host}, and this source's packages may only be on {}",
                 hosts.join(", ")
             ));
         }
@@ -395,16 +395,16 @@ pub fn check_url(url: &str, policy: Policy, hosts: Option<&[String]>) -> Result<
     Ok(host)
 }
 
-/// The index address for what an admin typed: `store.example.net` and
-/// `https://store.example.net/` both mean `https://store.example.net/index.json`.
+/// The index address for what an admin typed: `source.example.net` and
+/// `https://source.example.net/` both mean `https://source.example.net/index.json`.
 pub fn index_url(typed: &str, policy: Policy) -> Result<String, Problem> {
     let typed = typed.trim();
     let bad = |why: String| {
         Problem::new(
             422,
             "bad_url",
-            format!("That is not a store address homeCore can use: {why}."),
-            "Type the address the store gives, starting with https://",
+            format!("That is not a source address homeCore can use: {why}."),
+            "Type the address the source gives, starting with https://",
         )
     };
     if typed.is_empty() {
@@ -438,7 +438,7 @@ fn beside(index_url: &str, name: &str) -> String {
     }
 }
 
-/// The fingerprint of a store's key: the sha256 of its 32 bytes, in hex.
+/// The fingerprint of a source's key: the sha256 of its 32 bytes, in hex.
 pub fn fingerprint(key_b64: &str) -> Result<String, String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -472,8 +472,8 @@ fn passes_off(name: &str) -> bool {
     flat.contains("homecore") || flat.contains("official")
 }
 
-/// Refuse a key published at the community store's address that is not the
-/// one homeCore knows: whoever answers there is then not the community store.
+/// Refuse a key published at the community plugins source's address that is not the
+/// one homeCore knows: whoever answers there is then not the community plugins source.
 fn known_key(url: &str, key: &str) -> Result<(), Problem> {
     if url != COMMUNITY_URL || key == COMMUNITY_KEY {
         return Ok(());
@@ -482,31 +482,31 @@ fn known_key(url: &str, key: &str) -> Result<(), Problem> {
         502,
         "bad_key",
         format!(
-            "The key published at {url} is not the homeCore community store's key, so its \
+            "The key published at {url} is not the key of homeCore community plugins, so its \
              list is not used."
         ),
-        "Update homeCore, which brings a new key if the store changed its own. If homeCore is \
-         up to date, something between this computer and the store is answering for it: \
+        "Update homeCore, which brings a new key if the source changed its own. If homeCore is \
+         up to date, something between this computer and the source is answering for it: \
          check the network and try again later",
     ))
 }
 
-/// `community` for homeCore's community store, `other` for any other.
+/// `community` for homeCore's community plugins source, `other` for any other.
 fn kind_of(url: &str) -> &'static str {
-    if url.starts_with("https://store.homecore.io/") {
+    if url.starts_with("https://plugins.homecore.io/") {
         "community"
     } else {
         "other"
     }
 }
 
-/// The name a store is shown by: its own, unless that borrows homeCore's
-/// and it is not homeCore's store; then its host.
+/// The name a source is shown by: its own, unless that borrows homeCore's
+/// and it is not homeCore's source; then its host.
 fn shown_name(name: &str, url: &str) -> String {
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| "store".into());
+        .unwrap_or_else(|| "source".into());
     let name = clean(name, 60);
     if name.is_empty() || (passes_off(&name) && kind_of(url) != "community") {
         host
@@ -515,41 +515,41 @@ fn shown_name(name: &str, url: &str) -> String {
     }
 }
 
-/// What an installed plugin is pinned to: the store and the publisher the
-/// store names, as one string. `community:dana/hc-shelly` from the store
-/// `community`; `sam:sam@example.net` from the store `sam`.
-pub fn pin(store_id: &str, publisher: &str) -> String {
-    let own = format!("{store_id}:");
+/// What an installed plugin is pinned to: the source and the publisher the
+/// source names, as one string. `community:dana/hc-shelly` from the source
+/// `community`; `sam:sam@example.net` from the source `sam`.
+pub fn pin(source_id: &str, publisher: &str) -> String {
+    let own = format!("{source_id}:");
     if publisher.starts_with(&own) && publisher.len() > own.len() {
         publisher.to_string()
     } else if publisher.is_empty() {
-        format!("{own}{store_id}")
+        format!("{own}{source_id}")
     } else {
         format!("{own}{publisher}")
     }
 }
 
-/// `source` on an installed plugin's record that came from the store `id`.
-pub fn source_of(store_id: &str) -> String {
-    format!("store:{store_id}")
+/// `source` on an installed plugin's record that came from the source `id`.
+pub fn record_source(source_id: &str) -> String {
+    format!("source:{source_id}")
 }
 
-/// The store an installed plugin came from, from its record's `source`.
-pub fn store_of(source: &str) -> Option<&str> {
-    source.strip_prefix("store:").filter(|s| !s.is_empty())
+/// The source an installed plugin came from, from its record's `source`.
+pub fn source_id_of(source: &str) -> Option<&str> {
+    source.strip_prefix("source:").filter(|s| !s.is_empty())
 }
 
-/// Parse and check a store's index. Its signature is checked by the caller,
+/// Parse and check a source's index. Its signature is checked by the caller,
 /// first. A plugin entry that is wrong is left out by itself and named in
 /// `skipped`; the index is refused only when it is not one at all.
-pub fn parse_index(bytes: &[u8], policy: Policy, from: &str) -> Result<StoreIndex, Problem> {
+pub fn parse_index(bytes: &[u8], policy: Policy, from: &str) -> Result<SourceIndex, Problem> {
     let bad = |why: String| {
         Problem::new(
             502,
             "bad_index",
-            format!("The store's list can't be used: {why}."),
-            "Nothing from this store is offered until it publishes a list homeCore can read; \
-             tell whoever runs the store",
+            format!("The source's list can't be used: {why}."),
+            "Nothing from this source is offered until it publishes a list homeCore can read; \
+             tell whoever runs the source",
         )
     };
     let root: Value =
@@ -557,28 +557,28 @@ pub fn parse_index(bytes: &[u8], policy: Policy, from: &str) -> Result<StoreInde
     if root.get("schema").and_then(Value::as_str) != Some("1") {
         return Err(bad("its schema is not \"1\"".into()));
     }
-    let store: StoreBlock = match root.get("store") {
+    let source: SourceBlock = match root.get("source") {
         Some(v) if v.is_object() => serde_json::from_value(v.clone())
-            .map_err(|e| bad(format!("its store block is wrong ({e})")))?,
+            .map_err(|e| bad(format!("its source block is wrong ({e})")))?,
         _ => {
             return Err(bad(
-                "it has no store block, so it does not say which store it is".into(),
+                "it has no source block, so it does not say which source it is".into(),
             ))
         }
     };
-    if !slug_ok(&store.id) {
+    if !slug_ok(&source.id) {
         return Err(bad(
-            "the store's id is not a short name of a-z, 0-9 and -".into()
+            "the source's id is not a short name of a-z, 0-9 and -".into()
         ));
     }
-    if !plain_line(&store.name, 2, 60) {
+    if !plain_line(&source.name, 2, 60) {
         return Err(bad(
-            "the store's name is not one line of 2 to 60 characters".into(),
+            "the source's name is not one line of 2 to 60 characters".into(),
         ));
     }
     let index_host = check_url(from, policy, None)
         .map_err(|e| bad(format!("the address it came from is not usable: {e}")))?;
-    let hosts: Vec<String> = match &store.artifact_hosts {
+    let hosts: Vec<String> = match &source.artifact_hosts {
         Some(list) => {
             if list.len() > HOSTS_MAX || !list.iter().all(|h| host_ok(h)) {
                 return Err(bad(format!(
@@ -595,13 +595,13 @@ pub fn parse_index(bytes: &[u8], policy: Policy, from: &str) -> Result<StoreInde
     };
     if entries.len() > PLUGINS_MAX {
         return Err(bad(format!(
-            "it lists {} plugins, and a store may list {PLUGINS_MAX}",
+            "it lists {} plugins, and a source may list {PLUGINS_MAX}",
             entries.len()
         )));
     }
 
-    let mut out = StoreIndex {
-        store,
+    let mut out = SourceIndex {
+        source,
         ..Default::default()
     };
     let mut seen: HashSet<String> = HashSet::new();
@@ -641,14 +641,14 @@ pub fn parse_index(bytes: &[u8], policy: Policy, from: &str) -> Result<StoreInde
         }
         if !seen.insert(plugin.id.clone()) {
             out.skipped
-                .push((named, "the store lists this id twice".into()));
+                .push((named, "the source lists this id twice".into()));
             continue;
         }
         let extras: PluginExtras = match serde_json::from_value(entry.clone()) {
             Ok(x) => x,
             Err(e) => {
                 out.skipped
-                    .push((named, format!("its store fields are wrong ({e})")));
+                    .push((named, format!("its source fields are wrong ({e})")));
                 continue;
             }
         };
@@ -727,7 +727,7 @@ fn check_plugin(
     x: PluginExtras,
     policy: Policy,
     hosts: &[String],
-) -> Result<StorePlugin, String> {
+) -> Result<SourcePlugin, String> {
     plugin_id_ok(&plugin.id)?;
     if plugin.name.is_empty() {
         plugin.name = plugin.id.clone();
@@ -824,7 +824,7 @@ fn check_plugin(
             }
         }
     }
-    let source = match x.source.as_str() {
+    let code = match x.source.as_str() {
         "open" => "open",
         "closed" | "" => "closed",
         other => {
@@ -873,11 +873,11 @@ fn check_plugin(
         .into_iter()
         .filter_map(|v| v.withdrawn.map(|w| (v.version, tidy(w))))
         .collect();
-    Ok(StorePlugin {
+    Ok(SourcePlugin {
         plugin,
         repo,
         publisher: x.publisher,
-        source: source.to_string(),
+        code: code.to_string(),
         license: x.license,
         contact,
         listed: clean(&x.listed, 32),
@@ -886,10 +886,10 @@ fn check_plugin(
     })
 }
 
-/// A store as homeCore keeps it: where it is, the key an admin confirmed,
+/// A source as homeCore keeps it: where it is, the key an admin confirmed,
 /// and how far its index has got.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoreRecord {
+pub struct SourceRecord {
     pub id: String,
     pub url: String,
     #[serde(default)]
@@ -900,7 +900,7 @@ pub struct StoreRecord {
     pub rules: String,
     #[serde(default)]
     pub contact: String,
-    /// The id the store's own index gives it. A later index must say the same.
+    /// The id the source's own index gives it. A later index must say the same.
     #[serde(default)]
     pub index_id: String,
     /// The pinned key: base64 of the 32 bytes.
@@ -940,27 +940,27 @@ struct Removed {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
     #[serde(default)]
-    stores: Vec<StoreRecord>,
-    /// Ids stores had here, and the key each had: an id goes back only to
-    /// the same key, so a plugin pinned to a removed store is never updated
-    /// by another store that took its name.
+    sources: Vec<SourceRecord>,
+    /// Ids sources had here, and the key each had: an id goes back only to
+    /// the same key, so a plugin pinned to a removed source is never updated
+    /// by another source that took its name.
     #[serde(default)]
     removed: Vec<Removed>,
 }
 
-/// A store written in `homecore.toml`.
+/// A source written in `homecore.toml`.
 #[derive(Debug, Clone)]
-pub struct DeclaredStore {
+pub struct DeclaredSource {
     pub url: String,
     pub name: Option<String>,
     pub public_key: String,
     pub enabled: bool,
 }
 
-/// Refuse an index older than the last one accepted from this store: a lower
+/// Refuse an index older than the last one accepted from this source: a lower
 /// `serial`, a plugin that is gone, or a plugin whose newest version went
-/// down. A store only ever adds; a withdrawn version stays listed.
-pub fn rollback(rec: &StoreRecord, idx: &StoreIndex) -> Result<(), Problem> {
+/// down. A source only ever adds; a withdrawn version stays listed.
+pub fn rollback(rec: &SourceRecord, idx: &SourceIndex) -> Result<(), Problem> {
     let older = |why: String| {
         Problem::new(
             502,
@@ -969,11 +969,11 @@ pub fn rollback(rec: &StoreRecord, idx: &StoreIndex) -> Result<(), Problem> {
                 "{} gave a list older than the one homeCore last accepted: {why}.",
                 rec.name
             ),
-            "The newer list is kept. If the store really took this back, an admin can accept \
-             its list as it is now in Settings, Plugins, Stores",
+            "The newer list is kept. If the source really took this back, an admin can accept \
+             its list as it is now in Settings, Plugins, Sources",
         )
     };
-    match (rec.serial, idx.store.serial) {
+    match (rec.serial, idx.source.serial) {
         (Some(had), Some(now)) if now < had => {
             return Err(older(format!("its serial is {now}, and it was {had}")))
         }
@@ -998,15 +998,15 @@ pub fn rollback(rec: &StoreRecord, idx: &StoreIndex) -> Result<(), Problem> {
     Ok(())
 }
 
-/// Check a store's index against its pinned key and what was accepted
+/// Check a source's index against its pinned key and what was accepted
 /// before, and parse it.
 pub fn verify_index(
-    rec: &StoreRecord,
+    rec: &SourceRecord,
     bytes: &[u8],
     sig_text: &[u8],
     policy: Policy,
     accept_changed: bool,
-) -> Result<StoreIndex, Problem> {
+) -> Result<SourceIndex, Problem> {
     use base64::Engine;
     let unsigned = |why: String| {
         Problem::new(
@@ -1016,8 +1016,8 @@ pub fn verify_index(
                 "{}'s list is not signed by the key an admin confirmed for it ({why}).",
                 rec.name
             ),
-            "Nothing new from this store is used. If it goes on, the store was changed or \
-             something sits between it and homeCore; ask whoever runs the store",
+            "Nothing new from this source is used. If it goes on, the source was changed or \
+             something sits between it and homeCore; ask whoever runs the source",
         )
     };
     let sig = base64::engine::general_purpose::STANDARD
@@ -1026,15 +1026,15 @@ pub fn verify_index(
     crate::registry::verify_detached(bytes, &sig, &rec.key)
         .map_err(|e| unsigned(format!("{e:#}")))?;
     let idx = parse_index(bytes, policy, &rec.url)?;
-    if !rec.index_id.is_empty() && idx.store.id != rec.index_id {
+    if !rec.index_id.is_empty() && idx.source.id != rec.index_id {
         return Err(Problem::new(
             502,
-            "wrong_store",
+            "wrong_source",
             format!(
-                "The list at {} now says it is the store `{}`, and it was `{}` when it was added.",
-                rec.url, idx.store.id, rec.index_id
+                "The list at {} now says it is the source `{}`, and it was `{}` when it was added.",
+                rec.url, idx.source.id, rec.index_id
             ),
-            "Nothing new from it is used. Remove the store and add it again if it was renamed \
+            "Nothing new from it is used. Remove the source and add it again if it was renamed \
              on purpose",
         ));
     }
@@ -1046,16 +1046,16 @@ pub fn verify_index(
 
 struct Live {
     client: Arc<RegistryClient>,
-    index: Option<Arc<StoreIndex>>,
+    index: Option<Arc<SourceIndex>>,
     checked: Option<Instant>,
     checked_at: String,
     problem: Option<Problem>,
-    /// A key the store now signs with, which is not the pinned one.
+    /// A key the source now signs with, which is not the pinned one.
     new_key: Option<String>,
 }
 
 impl Live {
-    fn new(rec: &StoreRecord) -> Self {
+    fn new(rec: &SourceRecord) -> Self {
         Self {
             client: Arc::new(RegistryClient::new(rec.url.clone(), rec.key.clone())),
             index: None,
@@ -1074,7 +1074,7 @@ struct Inner {
     /// The ids homeCore's own registry listed when last read.
     official_ids: Option<HashSet<String>>,
     /// The interpreters and engines homeCore's own registry listed when last
-    /// read: the only ones a plugin runtime is ever given, for a store's
+    /// read: the only ones a plugin runtime is ever given, for a source's
     /// plugin as for homeCore's own.
     managed: Option<Arc<Managed>>,
     /// Packages downloaded and checked while an admin installed them onto a
@@ -1084,11 +1084,11 @@ struct Inner {
     noted: HashMap<String, Vec<String>>,
 }
 
-/// An installed plugin, as a store's notices need it: wherever it runs.
+/// An installed plugin, as a source's notices need it: wherever it runs.
 #[derive(Debug, Clone)]
 pub struct Held {
     pub id: String,
-    /// `store:<id>` for one from a store.
+    /// `source:<id>` for one from a source.
     pub source: String,
     pub package: String,
     pub version: String,
@@ -1116,7 +1116,7 @@ impl Managed {
 /// How long a package checked at install is kept for its runtime to fetch.
 const CHECKED_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// Where one version of a store's plugin can run.
+/// Where one version of a source's plugin can run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Runs {
     /// On homeCore's own computer.
@@ -1170,7 +1170,7 @@ pub fn runs(v: &PluginVersion, managed: Option<&Managed>) -> Runs {
     }
 }
 
-/// What a store's address gave, before anything is added.
+/// What a source's address gave, before anything is added.
 #[derive(Debug, Clone, Serialize)]
 pub struct Preview {
     pub url: String,
@@ -1184,24 +1184,24 @@ pub struct Preview {
     pub fingerprint: String,
     pub fingerprint_short: String,
     pub plugins: usize,
-    /// Entries the store lists that homeCore would leave out.
+    /// Entries the source lists that homeCore would leave out.
     pub skipped: usize,
     pub statement: String,
     #[serde(skip)]
     key: String,
     #[serde(skip)]
-    index: StoreIndex,
-    /// The list and its signature as fetched, kept when the store is added.
+    index: SourceIndex,
+    /// The list and its signature as fetched, kept when the source is added.
     #[serde(skip)]
     raw: (Vec<u8>, Vec<u8>),
 }
 
-/// A plugin a store offers, checked and ready to download.
+/// A plugin a source offers, checked and ready to download.
 pub struct Resolved {
-    pub store_id: String,
-    pub store_name: String,
+    pub source_id: String,
+    pub source_name: String,
     /// `community` or `other`.
-    pub store_kind: &'static str,
+    pub source_kind: &'static str,
     /// The plugin's name, for messages.
     pub name: String,
     pub version: PluginVersion,
@@ -1210,8 +1210,8 @@ pub struct Resolved {
     pub native: Option<ArtifactRef>,
     /// Where the version can run.
     pub runs: Runs,
-    /// homeCore's own interpreters and engines, as last read. A store's
-    /// plugin is given one of these and never one a store names.
+    /// homeCore's own interpreters and engines, as last read. A source's
+    /// plugin is given one of these and never one a source names.
     pub managed: Option<Arc<Managed>>,
     pub origin: InstallOrigin,
     pub single: bool,
@@ -1233,17 +1233,17 @@ impl Resolved {
         let mut problem = Problem::new(
             409,
             "risk_not_accepted",
-            "Installing a plugin that is not from homeCore's own store needs accept_risk: true.",
+            "Installing a plugin that is not from homeCore's own source needs accept_risk: true.",
             "Show the person installing it the statement, and send accept_risk: true when \
              they agree",
         );
         problem.risk = Some(json!({
-            "statement": risk_statement(&self.name, &self.store_name, &self.asks, on),
-            "store": { "id": self.store_id, "name": self.store_name, "kind": self.store_kind },
+            "statement": risk_statement(&self.name, &self.source_name, &self.asks, on),
+            "source": { "id": self.source_id, "name": self.source_name, "kind": self.source_kind },
             "plugin": plugin_id,
             "version": self.version.version,
             "publisher": self.origin.publisher,
-            "source": self.code,
+            "source_code": self.code,
             "license": self.license,
             "repo": self.repo,
             "asks": self.asks,
@@ -1255,24 +1255,24 @@ impl Resolved {
     }
 }
 
-/// The stores of this homeCore.
-pub struct Stores {
+/// The sources of this homeCore.
+pub struct Sources {
     path: PathBuf,
     policy: Policy,
     http: reqwest::Client,
     inner: Mutex<Inner>,
 }
 
-impl Stores {
-    /// Open the stores kept in `dir` (the central plugin config folder), with
+impl Sources {
+    /// Open the sources kept in `dir` (the central plugin config folder), with
     /// the ones `homecore.toml` declares.
-    pub fn open(dir: &Path, declared: &[DeclaredStore]) -> Self {
+    pub fn open(dir: &Path, declared: &[DeclaredSource]) -> Self {
         Self::open_with(dir, declared, Policy::default())
     }
 
-    /// As [`Stores::open`], with what may be fetched given ([`Policy::from_env`]).
-    pub fn open_with(dir: &Path, declared: &[DeclaredStore], policy: Policy) -> Self {
-        let path = dir.join(STORES_FILE);
+    /// As [`Sources::open`], with what may be fetched given ([`Policy::from_env`]).
+    pub fn open_with(dir: &Path, declared: &[DeclaredSource], policy: Policy) -> Self {
+        let path = dir.join(SOURCES_FILE);
         let mut saved = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Saved>(&bytes) {
                 Ok(s) => s,
@@ -1282,10 +1282,10 @@ impl Stores {
                     tracing::error!(
                         file = %path.display(),
                         error = %e,
-                        "The list of plugin stores in {} can't be read ({e}), so homeCore starts \
-                         with no stores but its own; plugins installed from a store keep running \
-                         and get no updates. The file was {}. Add the stores again in Settings, \
-                         Plugins, Stores, or restore a backup",
+                        "The list of plugin sources in {} can't be read ({e}), so homeCore starts \
+                         with no sources but its own; plugins installed from a source keep running \
+                         and get no updates. The file was {}. Add the sources again in Settings, \
+                         Plugins, Sources, or restore a backup",
                         path.display(),
                         match moved {
                             Ok(()) => format!("kept as {}", aside.display()),
@@ -1300,8 +1300,8 @@ impl Stores {
                 tracing::error!(
                     file = %path.display(),
                     error = %e,
-                    "The list of plugin stores in {} can't be read ({e}), so homeCore starts \
-                     with no stores but its own; plugins installed from a store keep running \
+                    "The list of plugin sources in {} can't be read ({e}), so homeCore starts \
+                     with no sources but its own; plugins installed from a source keep running \
                      and get no updates. Fix the file's permissions and restart homeCore",
                     path.display()
                 );
@@ -1309,7 +1309,7 @@ impl Stores {
             }
         };
 
-        // homecore.toml's stores: there while they are written there, with
+        // homecore.toml's sources: there while they are written there, with
         // the key written there, and what was learned of them kept.
         let mut declared_urls: Vec<String> = Vec::new();
         for d in declared {
@@ -1318,7 +1318,7 @@ impl Stores {
                 Err(p) => {
                     tracing::error!(
                         url = %clean(&d.url, 200),
-                        "A store in homecore.toml ([[stores]] url = {:?}) is left out: {} {}",
+                        "A source in homecore.toml ([[sources]] url = {:?}) is left out: {} {}",
                         clean(&d.url, 200),
                         p.message,
                         p.remedy
@@ -1329,14 +1329,14 @@ impl Stores {
             if let Err(why) = fingerprint(&d.public_key) {
                 tracing::error!(
                     %url,
-                    "The store {url} in homecore.toml is left out: its public_key is not a key \
-                     ({why}). Put the base64 key the store publishes as pubkey.txt there and \
+                    "The source {url} in homecore.toml is left out: its public_key is not a key \
+                     ({why}). Put the base64 key the source publishes as pubkey.txt there and \
                      restart homeCore"
                 );
                 continue;
             }
             declared_urls.push(url.clone());
-            match saved.stores.iter_mut().find(|s| s.url == url) {
+            match saved.sources.iter_mut().find(|s| s.url == url) {
                 Some(rec) => {
                     if rec.key.trim() != d.public_key.trim() {
                         // A new key in the file is the admin's word: start over.
@@ -1355,7 +1355,7 @@ impl Stores {
                     let name = shown_name(d.name.as_deref().unwrap_or(""), &url);
                     let base = slug_of(&name);
                     let id = free_id(&saved, &base, "");
-                    saved.stores.push(StoreRecord {
+                    saved.sources.push(SourceRecord {
                         id,
                         url: url.clone(),
                         name,
@@ -1377,16 +1377,16 @@ impl Stores {
             }
         }
         // One taken out of the file is taken out here.
-        let gone: Vec<StoreRecord> = saved
-            .stores
+        let gone: Vec<SourceRecord> = saved
+            .sources
             .iter()
             .filter(|s| s.declared && !declared_urls.contains(&s.url))
             .cloned()
             .collect();
         for rec in gone {
             tracing::info!(
-                store = %rec.id,
-                "The store {} ({}) is no longer in homecore.toml, so it is removed; plugins \
+                source = %rec.id,
+                "The source {} ({}) is no longer in homecore.toml, so it is removed; plugins \
                  installed from it keep running and get no updates",
                 rec.name,
                 rec.url
@@ -1394,11 +1394,11 @@ impl Stores {
             forget(&mut saved, &rec.id);
         }
 
-        // Each store starts with the list last accepted from it, so a store
+        // Each source starts with the list last accepted from it, so a source
         // that cannot be reached at start still has its plugins listed and
         // its withdrawals said.
         let live = saved
-            .stores
+            .sources
             .iter()
             .map(|r| {
                 let mut live = Live::new(r);
@@ -1406,7 +1406,7 @@ impl Stores {
                 (r.id.clone(), live)
             })
             .collect();
-        let stores = Self {
+        let sources = Self {
             path,
             policy,
             http: crate::registry::small_http_client(),
@@ -1417,18 +1417,18 @@ impl Stores {
             }),
         };
         if !declared.is_empty() {
-            let inner = stores.inner.lock().unwrap();
-            if let Err(e) = stores.save(&inner.saved) {
+            let inner = sources.inner.lock().unwrap();
+            if let Err(e) = sources.save(&inner.saved) {
                 tracing::error!(
-                    file = %stores.path.display(),
+                    file = %sources.path.display(),
                     error = %e,
-                    "The stores from homecore.toml could not be written to {} ({e}); they are \
+                    "The sources from homecore.toml could not be written to {} ({e}); they are \
                      used for this run, and what is learned of them is lost at the next start",
-                    stores.path.display()
+                    sources.path.display()
                 );
             }
         }
-        stores
+        sources
     }
 
     fn save(&self, saved: &Saved) -> std::io::Result<()> {
@@ -1439,10 +1439,10 @@ impl Stores {
         crate::config_writer::write_atomic(&self.path, &bytes)
     }
 
-    /// Keep the list just accepted from a store beside the list of stores,
+    /// Keep the list just accepted from a source beside the list of sources,
     /// signature and all, for the next start ([`kept_list`]). Failing to is
     /// said and is not a reason to refuse the list.
-    fn keep_list(&self, rec: &StoreRecord, bytes: &[u8], sig: &[u8]) {
+    fn keep_list(&self, rec: &SourceRecord, bytes: &[u8], sig: &[u8]) {
         let (list, sig_at) = kept_paths(&self.path, &rec.id);
         let wrote = list
             .parent()
@@ -1451,11 +1451,11 @@ impl Stores {
             .and_then(|()| crate::config_writer::write_atomic(&list, bytes));
         if let Err(e) = wrote {
             tracing::warn!(
-                store = %rec.id,
+                source = %rec.id,
                 file = %list.display(),
                 error = %e,
                 "Could not keep {}'s list in {} ({e}). It is used for this run; after a \
-                 restart its plugins are listed again only once the store has been read. \
+                 restart its plugins are listed again only once the source has been read. \
                  Check the folder's permissions and free space",
                 rec.name,
                 list.display()
@@ -1463,7 +1463,7 @@ impl Stores {
         }
     }
 
-    /// Forget the kept list of a store that was removed.
+    /// Forget the kept list of a source that was removed.
     fn drop_list(&self, id: &str) {
         let (list, sig_at) = kept_paths(&self.path, id);
         for file in [list, sig_at] {
@@ -1471,10 +1471,10 @@ impl Stores {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => tracing::warn!(
-                    store = %id,
+                    source = %id,
                     file = %file.display(),
                     error = %e,
-                    "Could not delete {} ({e}), the kept list of a store that was removed. \
+                    "Could not delete {} ({e}), the kept list of a source that was removed. \
                      Nothing reads it now; delete it by hand",
                     file.display()
                 ),
@@ -1487,40 +1487,40 @@ impl Stores {
             tracing::error!(
                 file = %self.path.display(),
                 error = %e,
-                "Could not write the list of plugin stores to {} ({e}) while {what}; nothing \
+                "Could not write the list of plugin sources to {} ({e}) while {what}; nothing \
                  was changed. Check the folder's permissions and free space, then try again",
                 self.path.display()
             );
             Problem::new(
                 500,
                 "not_saved",
-                format!("homeCore could not write its list of stores ({e})."),
+                format!("homeCore could not write its list of sources ({e})."),
                 "Nothing was changed. Check the disk and try again",
             )
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().unwrap().saved.stores.is_empty()
+        self.inner.lock().unwrap().saved.sources.is_empty()
     }
 
-    /// The ids of the stores, in the order they were added.
+    /// The ids of the sources, in the order they were added.
     pub fn ids(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
-        inner.saved.stores.iter().map(|s| s.id.clone()).collect()
+        inner.saved.sources.iter().map(|s| s.id.clone()).collect()
     }
 
-    pub fn record(&self, id: &str) -> Option<StoreRecord> {
+    pub fn record(&self, id: &str) -> Option<SourceRecord> {
         let inner = self.inner.lock().unwrap();
-        inner.saved.stores.iter().find(|s| s.id == id).cloned()
+        inner.saved.sources.iter().find(|s| s.id == id).cloned()
     }
 
-    /// Every store as the app is given it.
+    /// Every source as the app is given it.
     pub fn list(&self) -> Vec<Value> {
         let inner = self.inner.lock().unwrap();
         inner
             .saved
-            .stores
+            .sources
             .iter()
             .map(|rec| view(rec, inner.live.get(&rec.id)))
             .collect()
@@ -1530,7 +1530,7 @@ impl Stores {
         let inner = self.inner.lock().unwrap();
         inner
             .saved
-            .stores
+            .sources
             .iter()
             .find(|s| s.id == id)
             .map(|rec| view(rec, inner.live.get(&rec.id)))
@@ -1552,22 +1552,22 @@ impl Stores {
 
     async fn fetch_key(&self, url: &str) -> Result<String, Problem> {
         let at = beside(url, "pubkey.txt");
-        let bytes = self.fetch(&at, KEY_MAX, "The store's key").await?;
+        let bytes = self.fetch(&at, KEY_MAX, "The source's key").await?;
         let key = String::from_utf8_lossy(&bytes).trim().to_string();
         fingerprint(&key).map_err(|why| {
             Problem::new(
                 502,
                 "bad_key",
-                format!("{at} does not hold a store's key: {why}."),
-                "A store publishes its key as pubkey.txt beside its list; tell whoever runs \
-                 the store",
+                format!("{at} does not hold a source's key: {why}."),
+                "A source publishes its key as pubkey.txt beside its list; tell whoever runs \
+                 the source",
             )
         })?;
         known_key(url, &key)?;
         Ok(key)
     }
 
-    /// Read the store at an address and say what it is, changing nothing:
+    /// Read the source at an address and say what it is, changing nothing:
     /// what an admin is shown before adding it.
     pub async fn preview(&self, typed: &str) -> Result<Preview, Problem> {
         let url = index_url(typed, self.policy)?;
@@ -1576,32 +1576,32 @@ impl Stores {
             .lock()
             .unwrap()
             .saved
-            .stores
+            .sources
             .iter()
             .find(|s| s.url == url)
         {
             return Err(Problem::new(
                 409,
                 "already_added",
-                format!("{} is already one of this homeCore's stores.", have.name),
+                format!("{} is already one of this homeCore's sources.", have.name),
                 "Nothing to do",
             ));
         }
         let key = self.fetch_key(&url).await?;
-        let bytes = self.fetch(&url, INDEX_MAX, "The store's list").await?;
+        let bytes = self.fetch(&url, INDEX_MAX, "The source's list").await?;
         let sig = self
             .fetch(
                 &format!("{url}.sig"),
                 SIG_MAX,
-                "The signature of the store's list",
+                "The signature of the source's list",
             )
             .await?;
         let fp = fingerprint(&key).unwrap_or_default();
-        // As a store not seen before: its own key, nothing accepted yet.
-        let probe = StoreRecord {
+        // As a source not seen before: its own key, nothing accepted yet.
+        let probe = SourceRecord {
             id: String::new(),
             url: url.clone(),
-            name: "This store".into(),
+            name: "This source".into(),
             description: String::new(),
             rules: String::new(),
             contact: String::new(),
@@ -1620,16 +1620,16 @@ impl Stores {
             if p.code == "bad_signature" {
                 p.message = format!(
                     "The list at {url} is not signed by the key published beside it, so it is \
-                     not a store homeCore can check."
+                     not a source homeCore can check."
                 );
-                p.remedy = "Tell whoever runs the store".into();
+                p.remedy = "Tell whoever runs the source".into();
             }
             p
         })?;
-        let name = shown_name(&index.store.name, &url);
+        let name = shown_name(&index.source.name, &url);
         let id = {
             let inner = self.inner.lock().unwrap();
-            free_id(&inner.saved, &index.store.id, &fp)
+            free_id(&inner.saved, &index.source.id, &fp)
         };
         let link = |l: &str| {
             if check_url(l, self.policy, None).is_ok() {
@@ -1641,10 +1641,10 @@ impl Stores {
         Ok(Preview {
             id,
             kind: kind_of(&url).to_string(),
-            description: clean(&index.store.description, 300),
-            rules: link(&index.store.rules),
-            contact: clean(&index.store.contact, 200),
-            key_id: clean(&index.store.key_id, 64),
+            description: clean(&index.source.description, 300),
+            rules: link(&index.source.rules),
+            contact: clean(&index.source.contact, 200),
+            key_id: clean(&index.source.key_id, 64),
             fingerprint_short: fingerprint_short(&fp),
             fingerprint: fp,
             plugins: index.plugins.len(),
@@ -1661,7 +1661,7 @@ impl Stores {
         })
     }
 
-    /// Add the store at an address, pinned to the key whose fingerprint the
+    /// Add the source at an address, pinned to the key whose fingerprint the
     /// admin was shown and confirmed.
     pub async fn add(&self, typed: &str, confirmed: &str, by: &str) -> Result<Value, Problem> {
         let p = self.preview(typed).await?;
@@ -1670,43 +1670,43 @@ impl Stores {
                 409,
                 "key_not_confirmed",
                 format!(
-                    "The store's key is {} now, which is not the one that was confirmed.",
+                    "The source's key is {} now, which is not the one that was confirmed.",
                     p.fingerprint_short
                 ),
-                "Look at the store again and confirm the key it shows",
+                "Look at the source again and confirm the key it shows",
             ));
         }
         let mut inner = self.inner.lock().unwrap();
-        if inner.saved.stores.iter().any(|s| s.url == p.url) {
+        if inner.saved.sources.iter().any(|s| s.url == p.url) {
             return Err(Problem::new(
                 409,
                 "already_added",
-                format!("{} is already one of this homeCore's stores.", p.name),
+                format!("{} is already one of this homeCore's sources.", p.name),
                 "Nothing to do",
             ));
         }
-        let id = free_id(&inner.saved, &p.index.store.id, &p.fingerprint);
-        let rec = StoreRecord {
+        let id = free_id(&inner.saved, &p.index.source.id, &p.fingerprint);
+        let rec = SourceRecord {
             id: id.clone(),
             url: p.url.clone(),
             name: p.name.clone(),
             description: p.description.clone(),
             rules: p.rules.clone(),
             contact: p.contact.clone(),
-            index_id: p.index.store.id.clone(),
+            index_id: p.index.source.id.clone(),
             key: p.key.clone(),
             key_id: p.key_id.clone(),
             enabled: true,
             added_at: chrono::Utc::now().to_rfc3339(),
             added_by: by.to_string(),
             declared: false,
-            serial: p.index.store.serial,
+            serial: p.index.source.serial,
             seen: p.index.high.clone(),
             accepted_at: chrono::Utc::now().to_rfc3339(),
         };
-        inner.saved.stores.push(rec.clone());
-        if let Err(e) = self.save_or(&inner.saved, "adding a store") {
-            inner.saved.stores.retain(|s| s.id != id);
+        inner.saved.sources.push(rec.clone());
+        if let Err(e) = self.save_or(&inner.saved, "adding a source") {
+            inner.saved.sources.retain(|s| s.id != id);
             return Err(e);
         }
         self.keep_list(&rec, &p.raw.0, &p.raw.1);
@@ -1717,10 +1717,10 @@ impl Stores {
         let out = view(&rec, Some(&live));
         inner.live.insert(id.clone(), live);
         tracing::info!(
-            store = %id,
+            source = %id,
             url = %rec.url,
             fingerprint = %p.fingerprint,
-            "{by} added the plugin store {} ({}), pinned to the key {}; the Catalog now lists \
+            "{by} added the plugin source {} ({}), pinned to the key {}; the Catalog now lists \
              its plugins, marked as not reviewed by homeCore",
             rec.name,
             rec.url,
@@ -1729,7 +1729,7 @@ impl Stores {
         Ok(out)
     }
 
-    /// Turn a store on or off. Off: nothing from it is listed or installed;
+    /// Turn a source on or off. Off: nothing from it is listed or installed;
     /// what is installed keeps running.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<Value, Problem> {
         let mut inner = self.inner.lock().unwrap();
@@ -1740,7 +1740,7 @@ impl Stores {
             }
             std::mem::replace(&mut rec.enabled, enabled)
         };
-        if let Err(e) = self.save_or(&inner.saved, "turning a store on or off") {
+        if let Err(e) = self.save_or(&inner.saved, "turning a source on or off") {
             if let Ok(rec) = find_mut(&mut inner.saved, id) {
                 rec.enabled = was;
             }
@@ -1751,11 +1751,11 @@ impl Stores {
             live.checked = None;
         }
         let inner = &*inner;
-        let rec = inner.saved.stores.iter().find(|s| s.id == id);
+        let rec = inner.saved.sources.iter().find(|s| s.id == id);
         Ok(rec.map(|r| view(r, inner.live.get(id))).unwrap_or_default())
     }
 
-    /// Pin the key a store now signs with, after an admin confirmed its
+    /// Pin the key a source now signs with, after an admin confirmed its
     /// fingerprint. What was accepted under the old key no longer binds.
     pub async fn accept_key(&self, id: &str, confirmed: &str) -> Result<Value, Problem> {
         let rec = self.record(id).ok_or_else(|| not_found(id))?;
@@ -1773,7 +1773,7 @@ impl Stores {
                     rec.name,
                     fingerprint_short(&fp)
                 ),
-                "Look at the store again and confirm the key it shows",
+                "Look at the source again and confirm the key it shows",
             ));
         }
         {
@@ -1786,21 +1786,21 @@ impl Stores {
                 r.seen.clear();
                 before
             };
-            if let Err(e) = self.save_or(&inner.saved, "confirming a store's new key") {
+            if let Err(e) = self.save_or(&inner.saved, "confirming a source's new key") {
                 if let Ok(r) = find_mut(&mut inner.saved, id) {
                     *r = before;
                 }
                 return Err(e);
             }
-            let rec = inner.saved.stores.iter().find(|s| s.id == id).cloned();
+            let rec = inner.saved.sources.iter().find(|s| s.id == id).cloned();
             if let Some(rec) = rec {
                 inner.live.insert(id.to_string(), Live::new(&rec));
             }
         }
         tracing::warn!(
-            store = %id,
+            source = %id,
             fingerprint = %fp,
-            "An admin confirmed a new key for the plugin store {} ({}): it is now pinned to {}; \
+            "An admin confirmed a new key for the plugin source {} ({}): it is now pinned to {}; \
              its list is read again with that key",
             rec.name,
             rec.url,
@@ -1808,13 +1808,13 @@ impl Stores {
         );
         // The answer says how the read went, as a refresh's does.
         if let Err(p) = self.refresh(id, true).await {
-            tracing::warn!(store = %id, "After the new key, {}'s list could not be used: {p}", rec.name);
+            tracing::warn!(source = %id, "After the new key, {}'s list could not be used: {p}", rec.name);
         }
         self.view_of(id).ok_or_else(|| not_found(id))
     }
 
-    /// Remove a store. Plugins installed from it stay, and stop updating.
-    pub fn remove(&self, id: &str) -> Result<StoreRecord, Problem> {
+    /// Remove a source. Plugins installed from it stay, and stop updating.
+    pub fn remove(&self, id: &str) -> Result<SourceRecord, Problem> {
         let mut inner = self.inner.lock().unwrap();
         let rec = find_mut(&mut inner.saved, id)?.clone();
         if rec.declared {
@@ -1822,9 +1822,9 @@ impl Stores {
         }
         let before_removed = inner.saved.removed.len();
         forget(&mut inner.saved, id);
-        if let Err(e) = self.save_or(&inner.saved, "removing a store") {
+        if let Err(e) = self.save_or(&inner.saved, "removing a source") {
             inner.saved.removed.truncate(before_removed);
-            inner.saved.stores.push(rec);
+            inner.saved.sources.push(rec);
             return Err(e);
         }
         inner.live.remove(id);
@@ -1832,17 +1832,17 @@ impl Stores {
         Ok(rec)
     }
 
-    /// Read one store's index now. An index that fails a check is not used:
+    /// Read one source's index now. An index that fails a check is not used:
     /// the last good one stays, and the problem is kept and logged.
     pub async fn refresh(&self, id: &str, accept_changed: bool) -> Result<(), Problem> {
         let rec = self.record(id).ok_or_else(|| not_found(id))?;
         let fetched = async {
-            let bytes = self.fetch(&rec.url, INDEX_MAX, "The store's list").await?;
+            let bytes = self.fetch(&rec.url, INDEX_MAX, "The source's list").await?;
             let sig = self
                 .fetch(
                     &format!("{}.sig", rec.url),
                     SIG_MAX,
-                    "The signature of the store's list",
+                    "The signature of the source's list",
                 )
                 .await?;
             Ok::<_, Problem>((bytes, sig))
@@ -1857,7 +1857,7 @@ impl Stores {
                 let checked = match verify_index(&rec, &bytes, &sig, self.policy, accept_changed) {
                     Ok(idx) => Ok(idx),
                     Err(p) if p.code == "bad_signature" => {
-                        // Tampered with, or the store has a new key? Its
+                        // Tampered with, or the source has a new key? Its
                         // published key says which.
                         match self.fetch_key(&rec.url).await {
                             Ok(key) if key != rec.key => {
@@ -1876,8 +1876,8 @@ impl Stores {
                                             fingerprint_short(&fp)
                                         ),
                                         "Nothing new from it is used until an admin confirms \
-                                         the new key in Settings, Plugins, Stores. Do that only \
-                                         if whoever runs the store says the key changed",
+                                         the new key in Settings, Plugins, Sources. Do that only \
+                                         if whoever runs the source says the key changed",
                                     ))
                                 } else {
                                     Err(p)
@@ -1898,23 +1898,23 @@ impl Stores {
         let now = chrono::Utc::now().to_rfc3339();
         let mut inner = self.inner.lock().unwrap();
         // Removed while it was being read.
-        if !inner.saved.stores.iter().any(|s| s.id == id) {
+        if !inner.saved.sources.iter().any(|s| s.id == id) {
             return Err(not_found(id));
         }
         match result {
             Ok(idx) => {
                 for (pid, why) in &idx.skipped {
                     tracing::warn!(
-                        store = %id,
+                        source = %id,
                         plugin_id = %pid,
                         "{}'s entry for {pid} is left out of the Catalog: {why}. The rest of \
-                         the store is listed; whoever runs the store has to put the entry right",
+                         the source is listed; whoever runs the source has to put the entry right",
                         rec.name
                     );
                 }
-                let before = inner.saved.stores.iter().find(|s| s.id == id).cloned();
+                let before = inner.saved.sources.iter().find(|s| s.id == id).cloned();
                 if let Ok(r) = find_mut(&mut inner.saved, id) {
-                    r.serial = idx.store.serial;
+                    r.serial = idx.source.serial;
                     if accept_changed {
                         r.seen = idx.high.clone();
                     } else {
@@ -1923,24 +1923,25 @@ impl Stores {
                         }
                     }
                     if r.index_id.is_empty() {
-                        r.index_id = idx.store.id.clone();
+                        r.index_id = idx.source.id.clone();
                     }
                     r.accepted_at = now.clone();
                     if !r.declared || r.name.is_empty() {
-                        r.name = shown_name(&idx.store.name, &r.url);
+                        r.name = shown_name(&idx.source.name, &r.url);
                     }
-                    r.description = clean(&idx.store.description, 300);
-                    r.rules = if check_url(&idx.store.rules, self.policy, None).is_ok() {
-                        idx.store.rules.clone()
+                    r.description = clean(&idx.source.description, 300);
+                    r.rules = if check_url(&idx.source.rules, self.policy, None).is_ok() {
+                        idx.source.rules.clone()
                     } else {
                         String::new()
                     };
-                    r.contact = clean(&idx.store.contact, 200);
-                    r.key_id = clean(&idx.store.key_id, 64);
+                    r.contact = clean(&idx.source.contact, 200);
+                    r.key_id = clean(&idx.source.key_id, 64);
                 }
                 // What was accepted must be kept, or the next start would
                 // take an older list: without it the list is not used.
-                if let Err(e) = self.save_or(&inner.saved, "keeping how far a store's list has got")
+                if let Err(e) =
+                    self.save_or(&inner.saved, "keeping how far a source's list has got")
                 {
                     if let (Some(b), Ok(r)) = (before, find_mut(&mut inner.saved, id)) {
                         *r = b;
@@ -1958,7 +1959,7 @@ impl Stores {
                     .or_insert_with(|| Live::new(&rec));
                 if live.problem.is_some() {
                     tracing::info!(
-                        store = %id,
+                        source = %id,
                         "{}'s list is good again: {} plugins",
                         rec.name,
                         idx.plugins.len()
@@ -1970,7 +1971,7 @@ impl Stores {
                 live.problem = None;
                 live.new_key = None;
                 if let (Some((bytes, sig)), Some(kept)) =
-                    (&raw, inner.saved.stores.iter().find(|s| s.id == id))
+                    (&raw, inner.saved.sources.iter().find(|s| s.id == id))
                 {
                     self.keep_list(kept, bytes, sig);
                 }
@@ -1984,10 +1985,10 @@ impl Stores {
                 // Said once per problem, not at every try.
                 if live.problem.as_ref().map(|q| &q.code) != Some(&p.code) {
                     tracing::warn!(
-                        store = %id,
+                        source = %id,
                         url = %rec.url,
                         code = %p.code,
-                        "The plugin store {} ({}) is not usable: {} {}. {}",
+                        "The plugin source {} ({}) is not usable: {} {}. {}",
                         rec.name,
                         rec.url,
                         p.message,
@@ -2008,14 +2009,14 @@ impl Stores {
         }
     }
 
-    /// Read every store that is on and was last read longer than `older`
-    /// ago. Each failure is the store's own; none stops the others.
+    /// Read every source that is on and was last read longer than `older`
+    /// ago. Each failure is the source's own; none stops the others.
     pub async fn refresh_due(&self, older: Duration) {
         let due: Vec<String> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .saved
-                .stores
+                .sources
                 .iter()
                 .filter(|s| s.enabled)
                 .filter(|s| {
@@ -2030,7 +2031,7 @@ impl Stores {
         };
         for id in due {
             // Kept and logged by `refresh`.
-            let _problem_kept_on_the_store = self.refresh(&id, false).await;
+            let _problem_kept_on_the_source = self.refresh(&id, false).await;
         }
     }
 
@@ -2080,11 +2081,11 @@ impl Stores {
             .map(|(f, _)| f.clone())
     }
 
-    /// The package of a plugin placed on a runtime from a store, to hand to
-    /// that runtime: found again in the store's signed index as it is now,
-    /// by the sha256 it was placed with. Refused when the store is gone or
+    /// The package of a plugin placed on a runtime from a source, to hand to
+    /// that runtime: found again in the source's signed index as it is now,
+    /// by the sha256 it was placed with. Refused when the source is gone or
     /// off, or no longer lists that package, or has withdrawn it: a runtime
-    /// is never handed what its store no longer stands behind.
+    /// is never handed what its source no longer stands behind.
     pub async fn placed_package(
         &self,
         source: &str,
@@ -2095,18 +2096,18 @@ impl Stores {
         let gone = |why: String| {
             Problem::new(
                 409,
-                STORE_GONE,
+                SOURCE_GONE,
                 why,
-                "What already runs keeps running. Add or turn on the store in Settings, \
-                 Plugins, Stores, or remove the plugin",
+                "What already runs keeps running. Add or turn on the source in Settings, \
+                 Plugins, Sources, or remove the plugin",
             )
         };
-        let Some(store_id) = store_of(source) else {
-            return Err(gone(format!("{package} is not from a store.")));
+        let Some(source_id) = source_id_of(source) else {
+            return Err(gone(format!("{package} is not from a source.")));
         };
-        let Some(rec) = self.record(store_id) else {
+        let Some(rec) = self.record(source_id) else {
             return Err(gone(format!(
-                "The store {package} came from ({store_id}) was removed from homeCore, so its \
+                "The source {package} came from ({source_id}) was removed from homeCore, so its \
                  package is not handed to a runtime."
             )));
         };
@@ -2120,14 +2121,14 @@ impl Stores {
             let inner = me.inner.lock().unwrap();
             inner
                 .live
-                .get(store_id)
+                .get(source_id)
                 .and_then(|l| l.index.clone().map(|i| (i, l.client.clone())))
         };
         let (idx, client) = match have(self) {
             Some(x) => x,
             None => {
-                self.refresh(store_id, false).await?;
-                have(self).ok_or_else(|| not_found(store_id))?
+                self.refresh(source_id, false).await?;
+                have(self).ok_or_else(|| not_found(source_id))?
             }
         };
         let Some(p) = idx.plugin(package) else {
@@ -2138,7 +2139,7 @@ impl Stores {
                     "{} no longer lists {package}, so its package is not handed to a runtime.",
                     rec.name
                 ),
-                "What already runs keeps running. Remove the plugin, or ask the store",
+                "What already runs keeps running. Remove the plugin, or ask the source",
             ));
         };
         if p.withdrawn.is_some() || p.withdrawn_versions.contains_key(version) {
@@ -2178,13 +2179,13 @@ impl Stores {
         Ok((client, art.0, art.1))
     }
 
-    /// Every plugin the stores offer on this computer, in the order the
-    /// stores were added, and the ones hidden with the reason.
+    /// Every plugin the sources offer on this computer, in the order the
+    /// sources were added, and the ones hidden with the reason.
     pub fn catalog(&self, core: &str) -> (Vec<Value>, Vec<Value>) {
         let inner = self.inner.lock().unwrap();
         let (mut entries, mut hidden) = (Vec::new(), Vec::new());
         let mut first: HashMap<String, String> = HashMap::new();
-        for rec in inner.saved.stores.iter().filter(|s| s.enabled) {
+        for rec in inner.saved.sources.iter().filter(|s| s.enabled) {
             let Some(idx) = inner.live.get(&rec.id).and_then(|l| l.index.clone()) else {
                 continue;
             };
@@ -2194,7 +2195,7 @@ impl Stores {
                     json!({
                         "id": id,
                         "name": p.plugin.name,
-                        "store": { "id": rec.id, "name": rec.name },
+                        "source": { "id": rec.id, "name": rec.name },
                         "code": code,
                         "reason": reason,
                     })
@@ -2203,7 +2204,7 @@ impl Stores {
                     hidden.push(hide(
                         "official_id",
                         format!(
-                            "homeCore's own store has a plugin with the id {id}, so that one is \
+                            "homeCore's own source has a plugin with the id {id}, so that one is \
                              shown and this one is not"
                         ),
                     ));
@@ -2211,7 +2212,7 @@ impl Stores {
                 }
                 if let Some(other) = first.get(id) {
                     hidden.push(hide(
-                        "other_store",
+                        "other_source",
                         format!(
                             "{other} was added first and has a plugin with the id {id}, so that \
                              one is shown and this one is not"
@@ -2232,18 +2233,18 @@ impl Stores {
         (entries, hidden)
     }
 
-    /// One store's client and the icons it lists for a plugin.
+    /// One source's client and the icons it lists for a plugin.
     pub fn icons_of(
         &self,
-        store_id: &str,
+        source_id: &str,
         plugin_id: &str,
     ) -> Option<(Arc<RegistryClient>, Option<IconRef>, Option<IconRef>)> {
         let inner = self.inner.lock().unwrap();
-        let rec = inner.saved.stores.iter().find(|s| s.id == store_id)?;
+        let rec = inner.saved.sources.iter().find(|s| s.id == source_id)?;
         if !rec.enabled {
             return None;
         }
-        let live = inner.live.get(store_id)?;
+        let live = inner.live.get(source_id)?;
         let p = live.index.as_ref()?.plugin(plugin_id)?;
         Some((
             live.client.clone(),
@@ -2252,7 +2253,7 @@ impl Stores {
         ))
     }
 
-    /// The store whose entry for `plugin_id` the Catalog shows, if any.
+    /// The source whose entry for `plugin_id` the Catalog shows, if any.
     pub fn shown_in(&self, plugin_id: &str) -> Option<String> {
         let inner = self.inner.lock().unwrap();
         if inner
@@ -2264,7 +2265,7 @@ impl Stores {
         }
         inner
             .saved
-            .stores
+            .sources
             .iter()
             .filter(|s| s.enabled)
             .find(|s| {
@@ -2277,29 +2278,29 @@ impl Stores {
             .map(|s| s.id.clone())
     }
 
-    /// Check that `plugin_id` can be installed from the store `store_id`,
-    /// and say from where. The store's index is read fresh. `official` is
+    /// Check that `plugin_id` can be installed from the source `source_id`,
+    /// and say from where. The source's index is read fresh. `official` is
     /// homeCore's own registry as just read, when there is one.
     pub async fn resolve(
         &self,
-        store_id: &str,
+        source_id: &str,
         plugin_id: &str,
         version: Option<&str>,
         core: &str,
     ) -> Result<Resolved, Problem> {
-        let rec = self.record(store_id).ok_or_else(|| not_found(store_id))?;
+        let rec = self.record(source_id).ok_or_else(|| not_found(source_id))?;
         if !rec.enabled {
             return Err(Problem::new(
                 409,
-                "store_off",
+                "source_off",
                 format!(
                     "{} is turned off, so nothing is installed from it.",
                     rec.name
                 ),
-                "Turn the store on in Settings, Plugins, Stores",
+                "Turn the source on in Settings, Plugins, Sources",
             ));
         }
-        self.refresh(store_id, false).await.map_err(|mut p| {
+        self.refresh(source_id, false).await.map_err(|mut p| {
             p.message = format!("Nothing was installed. {}", p.message);
             p
         })?;
@@ -2307,13 +2308,13 @@ impl Stores {
             let inner = self.inner.lock().unwrap();
             let live = inner
                 .live
-                .get(store_id)
-                .ok_or_else(|| not_found(store_id))?;
+                .get(source_id)
+                .ok_or_else(|| not_found(source_id))?;
             let earlier = inner
                 .saved
-                .stores
+                .sources
                 .iter()
-                .take_while(|s| s.id != store_id)
+                .take_while(|s| s.id != source_id)
                 .filter(|s| s.enabled)
                 .find(|s| {
                     inner
@@ -2324,7 +2325,7 @@ impl Stores {
                 })
                 .map(|s| s.name.clone());
             (
-                live.index.clone().ok_or_else(|| not_found(store_id))?,
+                live.index.clone().ok_or_else(|| not_found(source_id))?,
                 live.client.clone(),
                 inner
                     .official_ids
@@ -2345,7 +2346,7 @@ impl Stores {
                 404,
                 "not_listed",
                 format!("{} does not list {plugin_id}.{why}", rec.name),
-                "Look in the Catalog for what the store offers",
+                "Look in the Catalog for what the source offers",
             ));
         };
         if official {
@@ -2353,7 +2354,7 @@ impl Stores {
                 409,
                 "official_id",
                 format!(
-                    "{plugin_id} is the id of a plugin in homeCore's own store, so {}'s plugin \
+                    "{plugin_id} is the id of a plugin in homeCore's own source, so {}'s plugin \
                      of that id is not installed.",
                     rec.name
                 ),
@@ -2363,13 +2364,13 @@ impl Stores {
         if let Some(other) = earlier {
             return Err(Problem::new(
                 409,
-                "other_store",
+                "other_source",
                 format!(
                     "{other} was added first and has a plugin with the id {plugin_id}, so \
                      {}'s is not installed.",
                     rec.name
                 ),
-                format!("Install the one from {other}, or remove that store first"),
+                format!("Install the one from {other}, or remove that source first"),
             ));
         }
         let said = |w: &Withdrawn| {
@@ -2481,19 +2482,19 @@ impl Stores {
         let asks = pv.asks.clone().unwrap_or_default();
         let publisher = pin(&rec.id, &p.publisher);
         Ok(Resolved {
-            store_id: rec.id.clone(),
-            store_name: rec.name.clone(),
-            store_kind: kind_of(&rec.url),
+            source_id: rec.id.clone(),
+            source_name: rec.name.clone(),
+            source_kind: kind_of(&rec.url),
             name: p.plugin.name.clone(),
             origin: InstallOrigin {
-                source: source_of(&rec.id),
+                source: record_source(&rec.id),
                 publisher,
                 expected_id: Some(plugin_id.to_string()),
                 listed_asks: Some(asks.clone()),
             },
             single: p.plugin.single_instance,
             topics: p.plugin.topics.clone(),
-            code: p.source.clone(),
+            code: p.code.clone(),
             license: p.license.clone(),
             repo: p.repo.clone(),
             asks,
@@ -2507,32 +2508,32 @@ impl Stores {
         })
     }
 
-    /// What to say on each installed plugin that came from a store: that it
-    /// was withdrawn, or that its store is gone. By plugin id.
+    /// What to say on each installed plugin that came from a source: that it
+    /// was withdrawn, or that its source is gone. By plugin id.
     pub fn plugin_notices(&self, records: &[Held]) -> HashMap<String, Vec<PluginNotice>> {
         let mut inner = self.inner.lock().unwrap();
         let managed = inner.managed.clone();
         let mut out: HashMap<String, Vec<PluginNotice>> = HashMap::new();
         for r in records {
-            let Some(store_id) = store_of(&r.source) else {
+            let Some(source_id) = source_id_of(&r.source) else {
                 continue;
             };
-            let rec = inner.saved.stores.iter().find(|s| s.id == store_id);
+            let rec = inner.saved.sources.iter().find(|s| s.id == source_id);
             let notice = match rec {
                 None => Some(
                     PluginNotice::info(
-                        STORE_GONE,
-                        "The store this plugin came from was removed from homeCore, so it gets \
+                        SOURCE_GONE,
+                        "The source this plugin came from was removed from homeCore, so it gets \
                          no updates and homeCore can no longer tell if it is withdrawn.",
                     )
                     .with_remedy(
-                        "It keeps running. Add the store again in Settings, Plugins, Stores, or \
+                        "It keeps running. Add the source again in Settings, Plugins, Sources, or \
                          remove the plugin",
                     ),
                 ),
                 Some(rec) if !rec.enabled => Some(
                     PluginNotice::info(
-                        STORE_GONE,
+                        SOURCE_GONE,
                         format!(
                             "{} is turned off, so this plugin gets no updates and homeCore can \
                              no longer tell if it is withdrawn.",
@@ -2540,12 +2541,12 @@ impl Stores {
                         ),
                     )
                     .with_remedy(
-                        "It keeps running. Turn the store on in Settings, Plugins, Stores",
+                        "It keeps running. Turn the source on in Settings, Plugins, Sources",
                     ),
                 ),
                 Some(rec) => inner
                     .live
-                    .get(store_id)
+                    .get(source_id)
                     .and_then(|l| l.index.as_ref())
                     .and_then(|idx| idx.plugin(&r.package))
                     .and_then(|p| {
@@ -2613,7 +2614,7 @@ impl Stores {
             }
         }
         for id in inner.noted.keys().filter(|id| !now.contains_key(*id)) {
-            tracing::info!(plugin_id = %id, "The store notice on {id} no longer holds and is cleared");
+            tracing::info!(plugin_id = %id, "The source notice on {id} no longer holds and is cleared");
         }
         inner.noted = now;
         out
@@ -2635,34 +2636,34 @@ fn why_unread(e: &anyhow::Error) -> String {
     }
 }
 
-/// Where a store's last accepted list and its signature are kept: a folder
-/// beside the list of stores (`stores.json`).
-fn kept_paths(stores_file: &Path, id: &str) -> (PathBuf, PathBuf) {
-    let dir = stores_file
+/// Where a source's last accepted list and its signature are kept: a folder
+/// beside the list of sources (`sources.json`).
+fn kept_paths(sources_file: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let dir = sources_file
         .parent()
         .unwrap_or(Path::new("."))
-        .join("store-lists");
+        .join("source-lists");
     (
         dir.join(format!("{id}.index.json")),
         dir.join(format!("{id}.index.json.sig")),
     )
 }
 
-/// The list last accepted from a store, read back at start and checked as a
-/// fetched one is: against the store's pinned key and how far its list had
+/// The list last accepted from a source, read back at start and checked as a
+/// fetched one is: against the source's pinned key and how far its list had
 /// got. `None`, with the reason logged, when there is none that passes.
-fn kept_list(stores_file: &Path, rec: &StoreRecord, policy: Policy) -> Option<StoreIndex> {
-    let (list, sig_at) = kept_paths(stores_file, &rec.id);
+fn kept_list(sources_file: &Path, rec: &SourceRecord, policy: Policy) -> Option<SourceIndex> {
+    let (list, sig_at) = kept_paths(sources_file, &rec.id);
     let bytes = match std::fs::read(&list) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             tracing::warn!(
-                store = %rec.id,
+                source = %rec.id,
                 file = %list.display(),
                 error = %e,
                 "{}'s kept list in {} can't be read ({e}), so its plugins are listed once the \
-                 store has been read again",
+                 source has been read again",
                 rec.name,
                 list.display()
             );
@@ -2674,10 +2675,10 @@ fn kept_list(stores_file: &Path, rec: &StoreRecord, policy: Policy) -> Option<St
         Ok(idx) => Some(idx),
         Err(p) => {
             tracing::warn!(
-                store = %rec.id,
+                source = %rec.id,
                 file = %list.display(),
                 code = %p.code,
-                "{}'s kept list in {} is not used: {} Its plugins are listed once the store \
+                "{}'s kept list in {} is not used: {} Its plugins are listed once the source \
                  has been read again",
                 rec.name,
                 list.display(),
@@ -2688,9 +2689,13 @@ fn kept_list(stores_file: &Path, rec: &StoreRecord, policy: Policy) -> Option<St
     }
 }
 
-/// What to do about an installed version its store withdrew: the version to
-/// move to, named, when the store still lists one this computer can run.
-fn withdrawn_version_remedy(p: &StorePlugin, installed: &str, managed: Option<&Managed>) -> String {
+/// What to do about an installed version its source withdrew: the version to
+/// move to, named, when the source still lists one this computer can run.
+fn withdrawn_version_remedy(
+    p: &SourcePlugin,
+    installed: &str,
+    managed: Option<&Managed>,
+) -> String {
     use crate::registry::compare_versions;
     let best = installable(p, managed)
         .into_iter()
@@ -2700,21 +2705,21 @@ fn withdrawn_version_remedy(p: &StorePlugin, installed: &str, managed: Option<&M
             format!("Update it to {}, or remove it", v.version)
         }
         Some(v) => format!(
-            "The store lists no newer version: install {} from the Catalog in its place, or \
+            "The source lists no newer version: install {} from the Catalog in its place, or \
              remove it",
             v.version
         ),
-        None => "The store lists no other version for this computer: remove it if the reason \
+        None => "The source lists no other version for this computer: remove it if the reason \
                  matters to you"
             .to_string(),
     };
     format!("homeCore has not stopped or removed it. {next}")
 }
 
-/// The versions of a store's plugin that can be installed here: not
+/// The versions of a source's plugin that can be installed here: not
 /// withdrawn, with a package homeCore itself can run on this computer or one
 /// for a plugin runtime that homeCore has an interpreter for.
-fn installable<'a>(p: &'a StorePlugin, managed: Option<&Managed>) -> Vec<&'a PluginVersion> {
+fn installable<'a>(p: &'a SourcePlugin, managed: Option<&Managed>) -> Vec<&'a PluginVersion> {
     if p.withdrawn.is_some() {
         return Vec::new();
     }
@@ -2729,8 +2734,8 @@ fn installable<'a>(p: &'a StorePlugin, managed: Option<&Managed>) -> Vec<&'a Plu
         .collect()
 }
 
-/// Why a store's plugin has nothing that can be installed here, in words.
-fn no_build_reason(p: &StorePlugin) -> String {
+/// Why a source's plugin has nothing that can be installed here, in words.
+fn no_build_reason(p: &SourcePlugin) -> String {
     let mut kinds: Vec<&str> = p
         .plugin
         .versions
@@ -2755,8 +2760,8 @@ fn no_build_reason(p: &StorePlugin) -> String {
     }
 }
 
-/// What the person installing a store's plugin is told, and agrees to.
-pub fn risk_statement(plugin: &str, store: &str, asks: &ListedAsks, on: Option<&str>) -> String {
+/// What the person installing a source's plugin is told, and agrees to.
+pub fn risk_statement(plugin: &str, source: &str, asks: &ListedAsks, on: Option<&str>) -> String {
     let mut more: Vec<String> = asks.listen.iter().map(|p| format!("port {p}")).collect();
     more.extend(asks.devices.iter().cloned());
     let asked = if more.is_empty() {
@@ -2774,15 +2779,15 @@ pub fn risk_statement(plugin: &str, store: &str, asks: &ListedAsks, on: Option<&
         ),
     };
     format!(
-        "{plugin} comes from {store}. It is not made or reviewed by homeCore. {kept} It can \
+        "{plugin} comes from {source}. It is not made or reviewed by homeCore. {kept} It can \
          reach your network and the internet. {asked}"
     )
 }
 
-/// A store's plugin as the Catalog is given it.
+/// A source's plugin as the Catalog is given it.
 fn entry(
-    rec: &StoreRecord,
-    p: &StorePlugin,
+    rec: &SourceRecord,
+    p: &SourcePlugin,
     installable: &[&PluginVersion],
     core: &str,
     managed: Option<&Managed>,
@@ -2807,12 +2812,12 @@ fn entry(
     let where_it_runs = newest.map(|v| runs(v, managed)).unwrap_or_default();
     let mut e = json!(listed);
     e["runs"] = json!(where_it_runs);
-    e["store"] = json!({ "id": rec.id, "name": rec.name, "kind": kind_of(&rec.url) });
+    e["source"] = json!({ "id": rec.id, "name": rec.name, "kind": kind_of(&rec.url) });
     e["reviewed"] = json!(false);
     e["publisher"] = json!(pin(&rec.id, &p.publisher));
     e["author"] = json!(p.repo.split('/').next().unwrap_or_default());
     e["repo"] = json!(p.repo);
-    e["source"] = json!(p.source);
+    e["source_code"] = json!(p.code);
     e["license"] = json!(p.license);
     e["contact"] = json!(p.contact);
     e["listed"] = json!(p.listed);
@@ -2836,23 +2841,23 @@ fn slug_of(name: &str) -> String {
     let s: String = s.trim_matches('-').chars().take(24).collect();
     let s = s.trim_matches('-').to_string();
     if s.is_empty() {
-        "store".into()
+        "source".into()
     } else {
         s
     }
 }
 
-/// An id for a new store: the one its index gives, unless a store here has
-/// it, it is one of homeCore's own words, or a removed store with another
+/// An id for a new source: the one its index gives, unless a source here has
+/// it, it is one of homeCore's own words, or a removed source with another
 /// key had it; then the same with a number.
 fn free_id(saved: &Saved, base: &str, fingerprint: &str) -> String {
     let base = if slug_ok(base) && !RESERVED_IDS.contains(&base) {
         base.to_string()
     } else {
-        "store".to_string()
+        "source".to_string()
     };
     let taken = |id: &str| {
-        saved.stores.iter().any(|s| s.id == id)
+        saved.sources.iter().any(|s| s.id == id)
             || saved
                 .removed
                 .iter()
@@ -2867,9 +2872,9 @@ fn free_id(saved: &Saved, base: &str, fingerprint: &str) -> String {
         .unwrap_or_else(|| format!("{base}-{}", uuid::Uuid::new_v4().simple()))
 }
 
-/// Take a store out of the list, remembering whose key its id was.
+/// Take a source out of the list, remembering whose key its id was.
 fn forget(saved: &mut Saved, id: &str) {
-    if let Some(rec) = saved.stores.iter().find(|s| s.id == id) {
+    if let Some(rec) = saved.sources.iter().find(|s| s.id == id) {
         let fp = fingerprint(&rec.key).unwrap_or_default();
         saved.removed.retain(|r| r.id != id);
         saved.removed.push(Removed {
@@ -2877,12 +2882,12 @@ fn forget(saved: &mut Saved, id: &str) {
             fingerprint: fp,
         });
     }
-    saved.stores.retain(|s| s.id != id);
+    saved.sources.retain(|s| s.id != id);
 }
 
-fn find_mut<'a>(saved: &'a mut Saved, id: &str) -> Result<&'a mut StoreRecord, Problem> {
+fn find_mut<'a>(saved: &'a mut Saved, id: &str) -> Result<&'a mut SourceRecord, Problem> {
     saved
-        .stores
+        .sources
         .iter_mut()
         .find(|s| s.id == id)
         .ok_or_else(|| not_found(id))
@@ -2891,13 +2896,13 @@ fn find_mut<'a>(saved: &'a mut Saved, id: &str) -> Result<&'a mut StoreRecord, P
 fn not_found(id: &str) -> Problem {
     Problem::new(
         404,
-        "no_such_store",
-        format!("There is no store `{}` here.", clean(id, 64)),
-        "Look at the list in Settings, Plugins, Stores",
+        "no_such_source",
+        format!("There is no source `{}` here.", clean(id, 64)),
+        "Look at the list in Settings, Plugins, Sources",
     )
 }
 
-fn declared_problem(rec: &StoreRecord) -> Problem {
+fn declared_problem(rec: &SourceRecord) -> Problem {
     Problem::new(
         409,
         "declared",
@@ -2905,7 +2910,7 @@ fn declared_problem(rec: &StoreRecord) -> Problem {
             "{} is written in homecore.toml, so it is changed there.",
             rec.name
         ),
-        "Edit the [[stores]] entry in homecore.toml and restart homeCore",
+        "Edit the [[sources]] entry in homecore.toml and restart homeCore",
     )
 }
 
@@ -2915,8 +2920,8 @@ fn hours_since(at: &str) -> Option<i64> {
         .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours())
 }
 
-/// A store as the app is given it, with how it is doing.
-fn view(rec: &StoreRecord, live: Option<&Live>) -> Value {
+/// A source as the app is given it, with how it is doing.
+fn view(rec: &SourceRecord, live: Option<&Live>) -> Value {
     let fp = fingerprint(&rec.key).unwrap_or_default();
     let index = live.and_then(|l| l.index.as_ref());
     let mut problem = live.and_then(|l| l.problem.clone());
@@ -2930,7 +2935,7 @@ fn view(rec: &StoreRecord, live: Option<&Live>) -> Value {
         // Nothing accepted for days, or a list that says it is old: said,
         // whatever else is.
         let quiet = index
-            .and_then(|i| i.store.generated.as_deref())
+            .and_then(|i| i.source.generated.as_deref())
             .and_then(hours_since)
             .filter(|h| *h > QUIET_AFTER_DAYS * 24);
         let unheard = hours_since(&rec.accepted_at).filter(|h| *h > STALE_AFTER_HOURS);
@@ -2949,7 +2954,7 @@ fn view(rec: &StoreRecord, live: Option<&Live>) -> Value {
                     h / 24
                 ),
                 "What is shown may be out of date, and a withdrawal would not be seen. Check \
-                 the store's address, or ask whoever runs it",
+                 the source's address, or ask whoever runs it",
             ));
         } else if let (Some(h), None) = (quiet, &problem) {
             status = "stale";
@@ -2957,7 +2962,7 @@ fn view(rec: &StoreRecord, live: Option<&Live>) -> Value {
                 502,
                 "stale",
                 format!("{}'s list was last made {} days ago.", rec.name, h / 24),
-                "The store may no longer be kept up; what it lists may be out of date",
+                "The source may no longer be kept up; what it lists may be out of date",
             ));
         }
     }
@@ -2991,13 +2996,13 @@ fn view(rec: &StoreRecord, live: Option<&Live>) -> Value {
     })
 }
 
-/// Put the stores' notices on the installed plugins they are about, and take
+/// Put the sources' notices on the installed plugins they are about, and take
 /// away the ones that no longer hold.
 pub async fn apply_notices(s: &crate::AppState) {
-    let (Some(stores), Some(mp)) = (&s.stores, &s.managed_plugins) else {
+    let (Some(sources), Some(mp)) = (&s.sources, &s.managed_plugins) else {
         return;
     };
-    // Installed here by homeCore, and placed on a plugin runtime: a store's
+    // Installed here by homeCore, and placed on a plugin runtime: a source's
     // word on a plugin holds wherever it runs.
     let mut held: Vec<Held> = mp
         .records()
@@ -3018,41 +3023,41 @@ pub async fn apply_notices(s: &crate::AppState) {
         })),
         Err(e) => tracing::warn!(
             error = %e,
-            "Could not read which plugins are placed on plugin runtimes ({e}), so a store's \
-             word on those (withdrawn, store removed) is not shown on them this time; it is \
+            "Could not read which plugins are placed on plugin runtimes ({e}), so a source's \
+             word on those (withdrawn, source removed) is not shown on them this time; it is \
              read again at the next check"
         ),
     }
-    let mut notices = stores.plugin_notices(&held);
+    let mut notices = sources.plugin_notices(&held);
     let mut map = s.plugins.write().await;
     for (id, rec) in map.iter_mut() {
         rec.notices
-            .retain(|n| n.code != WITHDRAWN && n.code != STORE_GONE);
+            .retain(|n| n.code != WITHDRAWN && n.code != SOURCE_GONE);
         if let Some(mine) = notices.remove(id) {
             rec.notices.extend(mine);
         }
     }
 }
 
-/// Read every store now and then with nobody asking, and keep the notices
-/// on installed plugins current. With no stores it reads nothing.
+/// Read every source now and then with nobody asking, and keep the notices
+/// on installed plugins current. With no sources it reads nothing.
 pub fn spawn_refresher(s: crate::AppState) {
-    let Some(stores) = s.stores.clone() else {
+    let Some(sources) = s.sources.clone() else {
         return;
     };
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            stores.refresh_due(REFRESH_EVERY).await;
+            sources.refresh_due(REFRESH_EVERY).await;
             apply_notices(&s).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 }
 
-/// Read the stores that are due before the Catalog is shown.
-pub async fn refresh_for_catalog(stores: &Stores) {
-    stores.refresh_due(FRESH_FOR).await;
+/// Read the sources that are due before the Catalog is shown.
+pub async fn refresh_for_catalog(sources: &Sources) {
+    sources.refresh_due(FRESH_FOR).await;
 }
 
 // ── The API ──────────────────────────────────────────────────────────────
@@ -3074,12 +3079,12 @@ fn admin_only(user: &AuthUser) -> Option<Response> {
     })
 }
 
-fn stores_of(s: &AppState) -> Result<Arc<Stores>, Box<Response>> {
-    s.stores.clone().ok_or_else(|| {
+fn sources_of(s: &AppState) -> Result<Arc<Sources>, Box<Response>> {
+    s.sources.clone().ok_or_else(|| {
         Box::new(
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "plugin stores are not set up on this server" })),
+                Json(json!({ "error": "plugin sources are not set up on this server" })),
             )
                 .into_response(),
         )
@@ -3098,7 +3103,7 @@ async fn audited(
     detail: Value,
     failed: Option<&Problem>,
 ) {
-    let mut e = audit::entry_from_claims(&user.0, event).with_target("store", target);
+    let mut e = audit::entry_from_claims(&user.0, event).with_target("source", target);
     e.detail = detail;
     if let Some(p) = failed {
         e.result = hc_state::AuditResult::Error;
@@ -3108,7 +3113,7 @@ async fn audited(
     audit::emit(s, e).await;
 }
 
-/// homeCore's own registry, as the first store of the list.
+/// homeCore's own registry, as the first source of the list.
 fn official_view(s: &AppState) -> Value {
     json!({
         "id": OFFICIAL_ID,
@@ -3125,34 +3130,34 @@ fn official_view(s: &AppState) -> Value {
     })
 }
 
-/// `GET /api/v1/stores`: homeCore's own registry, then every store added,
+/// `GET /api/v1/sources`: homeCore's own registry, then every source added,
 /// with how each is doing.
-pub async fn list_stores(State(s): State<AppState>, user: AuthUser) -> Response {
+pub async fn list_sources(State(s): State<AppState>, user: AuthUser) -> Response {
     if let Some(no) = admin_only(&user) {
         return no;
     }
-    let stores = match stores_of(&s) {
+    let sources = match sources_of(&s) {
         Ok(x) => x,
         Err(r) => return *r,
     };
     let mut list = vec![official_view(&s)];
-    list.extend(stores.list());
-    let has_community = stores.list().iter().any(|v| v["kind"] == "community");
+    list.extend(sources.list());
+    let has_community = sources.list().iter().any(|v| v["kind"] == "community");
     let suggested = if has_community {
         json!([])
     } else {
         json!([{
-            "name": "homeCore community store",
+            "name": "homeCore community plugins",
             "url": COMMUNITY_URL,
             "kind": "community",
             "description": "Plugins listed by their authors. Not reviewed by homeCore.",
         }])
     };
-    Json(json!({ "stores": list, "suggested": suggested })).into_response()
+    Json(json!({ "sources": list, "suggested": suggested })).into_response()
 }
 
 #[derive(Deserialize)]
-pub struct StoreAddress {
+pub struct SourceAddress {
     #[serde(default)]
     pub url: String,
     /// The fingerprint the admin was shown and confirmed (to add).
@@ -3160,25 +3165,25 @@ pub struct StoreAddress {
     pub fingerprint: String,
 }
 
-/// `POST /api/v1/stores/preview`: read the store at an address and show
+/// `POST /api/v1/sources/preview`: read the source at an address and show
 /// what it is and its key's fingerprint. Nothing is added.
-pub async fn preview_store(
+pub async fn preview_source(
     State(s): State<AppState>,
     user: AuthUser,
-    Json(body): Json<StoreAddress>,
+    Json(body): Json<SourceAddress>,
 ) -> Response {
     if let Some(no) = admin_only(&user) {
         return no;
     }
-    let stores = match stores_of(&s) {
+    let sources = match sources_of(&s) {
         Ok(x) => x,
         Err(r) => return *r,
     };
-    let got = stores.preview(&body.url).await;
+    let got = sources.preview(&body.url).await;
     audited(
         &s,
         &user,
-        "store.previewed",
+        "source.previewed",
         &clean(&body.url, 200),
         json!({ "fingerprint": got.as_ref().map(|p| p.fingerprint.clone()).unwrap_or_default() }),
         got.as_ref().err(),
@@ -3189,7 +3194,7 @@ pub async fn preview_store(
         Err(p) => {
             tracing::warn!(
                 url = %clean(&body.url, 200),
-                "{} looked at a store to add and it was refused: {p}",
+                "{} looked at a source to add and it was refused: {p}",
                 user.0.sub
             );
             refused(&p)
@@ -3197,17 +3202,17 @@ pub async fn preview_store(
     }
 }
 
-/// `POST /api/v1/stores`: add the store at `url`, pinned to the key whose
+/// `POST /api/v1/sources`: add the source at `url`, pinned to the key whose
 /// `fingerprint` the admin confirmed.
-pub async fn add_store(
+pub async fn add_source(
     State(s): State<AppState>,
     user: AuthUser,
-    Json(body): Json<StoreAddress>,
+    Json(body): Json<SourceAddress>,
 ) -> Response {
     if let Some(no) = admin_only(&user) {
         return no;
     }
-    let stores = match stores_of(&s) {
+    let sources = match sources_of(&s) {
         Ok(x) => x,
         Err(r) => return *r,
     };
@@ -3215,16 +3220,16 @@ pub async fn add_store(
         let p = Problem::new(
             422,
             "key_not_confirmed",
-            "A store is added with the fingerprint of its key, as confirmed by an admin.",
-            "Ask for the store's preview first and send the fingerprint it shows",
+            "A source is added with the fingerprint of its key, as confirmed by an admin.",
+            "Ask for the source's preview first and send the fingerprint it shows",
         );
         return refused(&p);
     }
-    let got = stores.add(&body.url, &body.fingerprint, &user.0.sub).await;
+    let got = sources.add(&body.url, &body.fingerprint, &user.0.sub).await;
     audited(
         &s,
         &user,
-        "store.added",
+        "source.added",
         got.as_ref()
             .ok()
             .and_then(|v| v["id"].as_str())
@@ -3241,7 +3246,7 @@ pub async fn add_store(
         Err(p) => {
             tracing::warn!(
                 url = %clean(&body.url, 200),
-                "{} tried to add a store and it was refused: {p}",
+                "{} tried to add a source and it was refused: {p}",
                 user.0.sub
             );
             refused(&p)
@@ -3250,26 +3255,26 @@ pub async fn add_store(
 }
 
 #[derive(Deserialize)]
-pub struct StorePatch {
+pub struct SourcePatch {
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// The fingerprint of the store's new key, confirmed by the admin.
+    /// The fingerprint of the source's new key, confirmed by the admin.
     #[serde(default)]
     pub accept_key: Option<String>,
 }
 
-/// `PATCH /api/v1/stores/{id}`: turn a store on or off, or confirm the new
+/// `PATCH /api/v1/sources/{id}`: turn a source on or off, or confirm the new
 /// key it signs with.
-pub async fn patch_store(
+pub async fn patch_source(
     State(s): State<AppState>,
     user: AuthUser,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<StorePatch>,
+    Json(body): Json<SourcePatch>,
 ) -> Response {
     if let Some(no) = admin_only(&user) {
         return no;
     }
-    let stores = match stores_of(&s) {
+    let sources = match sources_of(&s) {
         Ok(x) => x,
         Err(r) => return *r,
     };
@@ -3286,11 +3291,11 @@ pub async fn patch_store(
     }
     let mut got = Err(not_found(&id));
     if let Some(fp) = &body.accept_key {
-        got = stores.accept_key(&id, fp).await;
+        got = sources.accept_key(&id, fp).await;
         audited(
             &s,
             &user,
-            "store.key_confirmed",
+            "source.key_confirmed",
             &id,
             json!({ "fingerprint": clean(fp, 64) }),
             got.as_ref().err(),
@@ -3298,14 +3303,14 @@ pub async fn patch_store(
         .await;
     }
     if let (Some(on), true) = (body.enabled, body.accept_key.is_none() || got.is_ok()) {
-        got = stores.set_enabled(&id, on);
+        got = sources.set_enabled(&id, on);
         audited(
             &s,
             &user,
             if on {
-                "store.turned_on"
+                "source.turned_on"
             } else {
-                "store.turned_off"
+                "source.turned_off"
             },
             &id,
             json!({}),
@@ -3314,8 +3319,8 @@ pub async fn patch_store(
         .await;
         if got.is_ok() {
             tracing::info!(
-                store = %id,
-                "{} turned the plugin store {id} {}",
+                source = %id,
+                "{} turned the plugin source {id} {}",
                 user.0.sub,
                 if on {
                     "on; its plugins are listed in the Catalog again"
@@ -3326,10 +3331,10 @@ pub async fn patch_store(
             );
             if on {
                 // The answer says how the read went.
-                if let Err(p) = stores.refresh(&id, false).await {
-                    tracing::debug!(store = %id, "Turned on, and its list could not be used: {p}");
+                if let Err(p) = sources.refresh(&id, false).await {
+                    tracing::debug!(source = %id, "Turned on, and its list could not be used: {p}");
                 }
-                got = stores.view_of(&id).ok_or_else(|| not_found(&id));
+                got = sources.view_of(&id).ok_or_else(|| not_found(&id));
             }
         }
     }
@@ -3337,7 +3342,7 @@ pub async fn patch_store(
     match got {
         Ok(v) => Json(v).into_response(),
         Err(p) => {
-            tracing::warn!(store = %id, "{} changed nothing on the store {id}: {p}", user.0.sub);
+            tracing::warn!(source = %id, "{} changed nothing on the source {id}: {p}", user.0.sub);
             refused(&p)
         }
     }
@@ -3347,14 +3352,14 @@ fn official_fixed() -> Problem {
     Problem::new(
         409,
         "official",
-        "homeCore's own store is always there; it can't be removed, turned off or changed here.",
+        "homeCore's own source is always there; it can't be removed, turned off or changed here.",
         "Nothing to do",
     )
 }
 
-/// `DELETE /api/v1/stores/{id}`: remove a store. What was installed from it
+/// `DELETE /api/v1/sources/{id}`: remove a source. What was installed from it
 /// stays, and is named in the answer.
-pub async fn delete_store(
+pub async fn delete_source(
     State(s): State<AppState>,
     user: AuthUser,
     UrlPath(id): UrlPath<String>,
@@ -3362,21 +3367,21 @@ pub async fn delete_store(
     if let Some(no) = admin_only(&user) {
         return no;
     }
-    let stores = match stores_of(&s) {
+    let sources = match sources_of(&s) {
         Ok(x) => x,
         Err(r) => return *r,
     };
     if id == OFFICIAL_ID {
         return refused(&official_fixed());
     }
-    let got = stores.remove(&id);
+    let got = sources.remove(&id);
     let kept: Vec<String> = s
         .managed_plugins
         .as_ref()
         .map(|mp| {
             mp.records()
                 .into_iter()
-                .filter(|r| store_of(&r.source) == Some(id.as_str()))
+                .filter(|r| source_id_of(&r.source) == Some(id.as_str()))
                 .map(|r| r.id)
                 .collect()
         })
@@ -3384,7 +3389,7 @@ pub async fn delete_store(
     audited(
         &s,
         &user,
-        "store.removed",
+        "source.removed",
         &id,
         json!({ "plugins_kept": kept }),
         got.as_ref().err(),
@@ -3393,8 +3398,8 @@ pub async fn delete_store(
     match got {
         Ok(rec) => {
             tracing::info!(
-                store = %id,
-                "{} removed the plugin store {} ({}). {} installed from it keep running and get \
+                source = %id,
+                "{} removed the plugin source {} ({}). {} installed from it keep running and get \
                  no updates",
                 user.0.sub,
                 rec.name,
@@ -3409,7 +3414,7 @@ pub async fn delete_store(
             Json(json!({ "removed": id, "plugins_kept": kept })).into_response()
         }
         Err(p) => {
-            tracing::warn!(store = %id, "{} could not remove the store {id}: {p}", user.0.sub);
+            tracing::warn!(source = %id, "{} could not remove the source {id}: {p}", user.0.sub);
             refused(&p)
         }
     }
@@ -3417,14 +3422,14 @@ pub async fn delete_store(
 
 #[derive(Deserialize, Default)]
 pub struct RefreshBody {
-    /// Take the store's list as it is now, even where it went back: an
-    /// admin's word that the store took something away on purpose.
+    /// Take the source's list as it is now, even where it went back: an
+    /// admin's word that the source took something away on purpose.
     #[serde(default)]
     pub accept_changed: bool,
 }
 
-/// `POST /api/v1/stores/{id}/refresh`: read a store's list now.
-pub async fn refresh_store(
+/// `POST /api/v1/sources/{id}/refresh`: read a source's list now.
+pub async fn refresh_source(
     State(s): State<AppState>,
     user: AuthUser,
     UrlPath(id): UrlPath<String>,
@@ -3433,7 +3438,7 @@ pub async fn refresh_store(
     if let Some(no) = admin_only(&user) {
         return no;
     }
-    let stores = match stores_of(&s) {
+    let sources = match sources_of(&s) {
         Ok(x) => x,
         Err(r) => return *r,
     };
@@ -3441,19 +3446,19 @@ pub async fn refresh_store(
     if id == OFFICIAL_ID {
         return Json(official_view(&s)).into_response();
     }
-    let got = stores.refresh(&id, body.accept_changed).await;
+    let got = sources.refresh(&id, body.accept_changed).await;
     audited(
         &s,
         &user,
-        "store.refreshed",
+        "source.refreshed",
         &id,
         json!({ "accept_changed": body.accept_changed }),
         got.as_ref().err(),
     )
     .await;
     apply_notices(&s).await;
-    match (got, stores.view_of(&id)) {
-        // The store is there and says what is wrong with it.
+    match (got, sources.view_of(&id)) {
+        // The source is there and says what is wrong with it.
         (_, Some(v)) => Json(v).into_response(),
         (Err(p), None) => refused(&p),
         (Ok(()), None) => refused(&not_found(&id)),
@@ -3461,5 +3466,5 @@ pub async fn refresh_store(
 }
 
 #[cfg(test)]
-#[path = "stores_tests.rs"]
+#[path = "sources_tests.rs"]
 mod tests;

@@ -1220,7 +1220,7 @@ carries `containment_pending: true` until the plugin has started again and
   kernel before Linux 6.7 listening cannot be limited, and the plugin's record
   says so (`containment.listening` false).
 - **Devices need asking**: `devices = ["/dev/ttyUSB0"]`, each a file under
-  `/dev` named in full. An admin sees both lists before installing. A store's
+  `/dev` named in full. An admin sees both lists before installing. A source's
   index that lists what a version asks for (`asks`) is binding: a package
   asking for more than its listing is refused.
 - **Nothing to change in a plugin built on an SDK**: logs, the device list,
@@ -1358,16 +1358,16 @@ carries `containment_pending: true` until the plugin has started again and
   `homeCore-io/registry` with the plugin's repository and a release whose
   assets hold the artifact. Anyone can run a registry of their own: point
   `[registry] url` and `public_key` at it.
-- **Listed in another store.** A plugin does not have to be in homeCore's
-  registry. A *store* is a signed list in the registry's format with a
-  `store` block, at an https address; homeCore's community store
-  (`store.homecore.io`, repo `homeCore-io/community-store`) is one, and its
+- **Listed in another source.** A plugin does not have to be in homeCore's
+  registry. A *source* is a signed list in the registry's format with a
+  `source` block, at an https address; homeCore's community plugins source
+  (`plugins.homecore.io`, repo `homeCore-io/community-plugins`) is one, and its
   `CONTRIBUTING.md` says how to list a plugin there. What homeCore holds a
-  store's plugin to, so build for it:
+  source's plugin to, so build for it:
   - It is installed **contained** (see "Running contained"). It runs on
     homeCore's own computer from a native package (one per platform), or on
     a Node.js or Python plugin runtime from a runtime package (see "Node.js
-    and Python plugins in a store" under §11). A version with neither a
+    and Python plugins in a source" under §11). A version with neither a
     package for the house's platform nor one for an interpreter homeCore
     has is not offered there.
   - Its id is `plugin.` and a name of `a-z`, `0-9`, `-` and `_`, not ending
@@ -1376,14 +1376,14 @@ carries `containment_pending: true` until the plugin has started again and
   - The index lists what each version asks for (`asks`: `devices`, `listen`),
     and the person installing is shown it. A package whose `plugin.toml`
     asks for more than its listing said is refused. Absent means nothing.
-  - Packages are fetched over https from the hosts the store allows
-    (`store.artifact_hosts`; without it `github.com` and the store's own
+  - Packages are fetched over https from the hosts the source allows
+    (`source.artifact_hosts`; without it `github.com` and the source's own
     host) and held to the `sha256` in the signed index.
-  - The install is pinned to the store and the publisher the store names
-    (`community:<owner>/<repo>`). An update must come from the same store
+  - The install is pinned to the source and the publisher the source names
+    (`community:<owner>/<repo>`). An update must come from the same source
     and publisher; from anywhere else it is refused, and the plugin has to
     be removed first.
-  - A store can withdraw a version or the whole plugin (`withdrawn`:
+  - A source can withdraw a version or the whole plugin (`withdrawn`:
     `reason`, `date`). Houses that have it are told the reason; homeCore
     neither stops nor removes it, and installs it nowhere new.
   - The icon is carried the registry's way: `icon` and `icon_dark` on the
@@ -1396,64 +1396,64 @@ carries `containment_pending: true` until the plugin has started again and
   offer newer slots (the SDKs pass slots through). Say in the release notes when
   things must be updated together.
 
-### Stores, for whoever runs the house
+### Sources, for whoever runs the house
 
-The Catalog lists homeCore's own registry and every **store** an admin added
-in **Settings › Plugins › Stores** (or wrote in `homecore.toml`, below).
-homeCore's own store is always there and cannot be removed. No other store is
-added until an admin adds it, the community store included.
+The Catalog lists homeCore's own registry and every **source** an admin added
+in **Settings › Plugins › Sources** (or wrote in `homecore.toml`, below).
+homeCore's own source is always there and cannot be removed. No other source is
+added until an admin adds it, the community plugins source included.
 
-- **Adding one.** Paste the store's address (https). homeCore reads the list,
-  its signature and the key published beside it, and shows the store's name,
+- **Adding one.** Paste the source's address (https). homeCore reads the list,
+  its signature and the key published beside it, and shows the source's name,
   who runs it, its rules and the **fingerprint of its key**. Confirming pins
   that key: from then on only a list signed with it is used. homeCore does
-  not run a store and has not looked at what is in it; add one only if you
+  not run a source and has not looked at what is in it; add one only if you
   trust who runs it.
-  To try a store on your own machine before it has an https address, start
-  homeCore with `HOMECORE_TRIAL_STORE_HTTP_ON_LOOPBACK=1`: it then also takes
-  a store at `http://127.0.0.1`, and only there. homeCore warns in its log
+  To try a source on your own machine before it has an https address, start
+  homeCore with `HOMECORE_TRIAL_SOURCE_HTTP_ON_LOOPBACK=1`: it then also takes
+  a source at `http://127.0.0.1`, and only there. homeCore warns in its log
   while that is on; leave it off on a homeCore that runs a house.
-- **A store that changes its key** is refused, with a notice on the Stores
+- **A source that changes its key** is refused, with a notice on the Sources
   page, until an admin confirms the new fingerprint there. Do that only if
-  whoever runs the store says the key changed.
-- **What the Catalog says.** Every card names its store. Plugins from other
-  stores are marked as not reviewed by homeCore, with their author, whether
+  whoever runs the source says the key changed.
+- **What the Catalog says.** Every card names its source. Plugins from other
+  sources are marked as not reviewed by homeCore, with their author, whether
   the source is open, and the license. When two sources list one id,
-  homeCore's own wins; between two stores, the one added first.
-- **Installing** a plugin from another store shows where it comes from,
+  homeCore's own wins; between two sources, the one added first.
+- **Installing** a plugin from another source shows where it comes from,
   where it will run (homeCore, or which plugin runtime) and what it can do,
   and asks once. It is kept to its own folder (contained), by homeCore or by
   the runtime it runs on,
   but it can reach your network and the internet: homeCore cannot limit where
   a plugin connects. Updates are never automatic.
-- **Withdrawn.** When a store withdraws a plugin or the version you run, the
-  plugin shows a notice with the store's reason. homeCore does not stop or
+- **Withdrawn.** When a source withdraws a plugin or the version you run, the
+  plugin shows a notice with the source's reason. homeCore does not stop or
   remove it; that is yours to decide.
-- **Turning a store off or removing it** keeps its plugins installed and
-  running. They get no updates and say so. Adding the same store again (the
+- **Turning a source off or removing it** keeps its plugins installed and
+  running. They get no updates and say so. Adding the same source again (the
   same key) brings the updates back.
-- **A store that fails** (unreachable, a list that is not signed by its key,
+- **A source that fails** (unreachable, a list that is not signed by its key,
   one older than the last, or none accepted for three days) says so on the
-  Stores page and in the log, keeps showing its last good list, and never
-  hides the other stores. A list older than the last one accepted is
-  refused; if the store really took something back, **Accept its list as it
-  is** on the Stores page takes it.
-- **Backups** carry the stores and the key each is pinned to
-  (`config/plugins/stores.json`).
+  Sources page and in the log, keeps showing its last good list, and never
+  hides the other sources. A list older than the last one accepted is
+  refused; if the source really took something back, **Accept its list as it
+  is** on the Sources page takes it.
+- **Backups** carry the sources and the key each is pinned to
+  (`config/plugins/sources.json`).
 
 In `homecore.toml`, for a house set up from files. One written here is
 changed here, not in the app:
 
 ```toml
-[[stores]]
+[[sources]]
 url        = "https://plugins.example.net/index.json"
-name       = "Sam's plugins"          # optional: the store's own name otherwise
-public_key = "<base64 of the store's pubkey.txt>"
+name       = "Sam's plugins"          # optional: the source's own name otherwise
+public_key = "<base64 of the source's pubkey.txt>"
 enabled    = true
 ```
 
-The API is `GET/POST /stores`, `POST /stores/preview`,
-`PATCH/DELETE /stores/{id}` and `POST /stores/{id}/refresh`, admin only and
+The API is `GET/POST /sources`, `POST /sources/preview`,
+`PATCH/DELETE /sources/{id}` and `POST /sources/{id}/refresh`, admin only and
 audited (`docs/openapi.yaml`).
 
 ## 11. Other languages
@@ -1545,18 +1545,18 @@ category = "Tools"         # where the Catalog groups it
   broker as a release gate (on x86_64), attaches it to the GitHub Release, and notifies
   the registry. Both scripts run on a laptop too.
 
-### Node.js and Python plugins in a store
+### Node.js and Python plugins in a source
 
-A store's plugin runs on a plugin runtime the same way homeCore's own do, and
-is held to the same rules as a store's native plugin: the store's signed
+A source's plugin runs on a plugin runtime the same way homeCore's own do, and
+is held to the same rules as a source's native plugin: the source's signed
 list, its allowed hosts, the publisher pin, what it asks for, withdrawal, and
 containment. What is particular to a runtime package:
 
 - **homeCore fetches it, not the runtime.** homeCore downloads the package
-  from the store's allowed hosts, checks it against the `sha256` in the
+  from the source's allowed hosts, checks it against the `sha256` in the
   signed index, reads it, and hands those bytes to the runtime. A runtime is
   never given an address. Each later time the runtime asks, homeCore finds
-  the package in the store's current list again; a store that is off or
+  the package in the source's current list again; a source that is off or
   removed, or a version withdrawn or no longer listed, is not handed over.
 - **Everything it needs is inside it.** Nothing is installed from a network
   and no install step of the package's is run. A Node.js package carries its
@@ -1575,7 +1575,7 @@ containment. What is particular to a runtime package:
   the environment, installing the wheels, checking the entry point) run
   under the same rules as the plugin will, with the same short environment.
   A runtime host older than 0.2.13 does none of this, so homeCore gives it
-  no store plugin and says which runtime to update.
+  no source plugin and says which runtime to update.
 - **Contained on the runtime.** The runtime keeps it to its own folder
   (`plugins/<id>/` there) with a short environment that has no key of the
   runtime's, and tells homeCore what is in force; the plugin's page shows
@@ -1625,7 +1625,7 @@ within itself is refused at install with the reason, and nothing is placed.
 hc-scripts' `build-node-artifact.sh` and `build-python-artifact.sh` write
 packages in this shape.
 
-The icon the store lists is fetched and kept in homeCore when the plugin is
+The icon the source lists is fetched and kept in homeCore when the plugin is
 installed, and shown from there afterwards.
 
 When no runtime of the kind is added, the Catalog still shows the plugin and

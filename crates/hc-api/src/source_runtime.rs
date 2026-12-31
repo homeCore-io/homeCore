@@ -1,10 +1,10 @@
-//! A store's plugin on a plugin runtime.
+//! A source's plugin on a plugin runtime.
 //!
-//! A plugin from a store that is written in Node.js or Python runs where
+//! A plugin from a source that is written in Node.js or Python runs where
 //! homeCore's own such plugins run: on a plugin runtime. It gets there with
-//! what a store's plugin gets on homeCore's own computer, and no less:
+//! what a source's plugin gets on homeCore's own computer, and no less:
 //!
-//! - **homeCore downloads and checks the package**, from a host the store's
+//! - **homeCore downloads and checks the package**, from a host the source's
 //!   signed index allows, against the sha256 that index lists. The runtime is
 //!   handed those bytes by homeCore and is never given an address.
 //! - **The package is read before it is placed** ([`check_package`]): it is
@@ -13,7 +13,7 @@
 //!   is installed (a Python package is wheels only; nothing is built).
 //! - **The interpreter is homeCore's own.** It comes from homeCore's own
 //!   signed registry, chosen by the series the build names. Nothing in a
-//!   store's index or in a package names or brings one.
+//!   source's index or in a package names or brings one.
 //! - **It runs contained by default**, and what it may have beyond its own
 //!   folder is what the index listed, sent to the runtime with the placement.
 //! - **The runtime says what is in force** ([`take_reports`]), and that, not
@@ -33,7 +33,7 @@ const UNPACKED_MAX: u64 = 2 * 1024 * 1024 * 1024;
 /// The most a `plugin.toml` may be.
 const MANIFEST_MAX: u64 = 256 * 1024;
 
-/// What a package must be, from the store's signed index and the runtime it
+/// What a package must be, from the source's signed index and the runtime it
 /// is going to.
 #[derive(Debug, Clone)]
 pub struct Expect<'a> {
@@ -173,7 +173,7 @@ pub fn check_package(path: &Path, want: &Expect) -> Result<Facts, String> {
         toml::from_str(&text).map_err(|e| format!("its plugin.toml cannot be read ({e})"))?;
     if m.id != want.package || m.version != want.version {
         return Err(format!(
-            "the package is {} {}, and the store listed it as {} {}",
+            "the package is {} {}, and the source listed it as {} {}",
             m.id, m.version, want.package, want.version
         ));
     }
@@ -186,20 +186,20 @@ pub fn check_package(path: &Path, want: &Expect) -> Result<Facts, String> {
     }
     if m.runtime != want.kind {
         return Err(format!(
-            "its plugin.toml says runtime = {:?}, and the store listed the package for the {} \
+            "its plugin.toml says runtime = {:?}, and the source listed the package for the {} \
              runtime",
             m.runtime, want.kind
         ));
     }
     if m.abi != want.abi {
         return Err(format!(
-            "its plugin.toml says abi = {:?}, and the store listed the package as {}",
+            "its plugin.toml says abi = {:?}, and the source listed the package as {}",
             m.abi, want.abi
         ));
     }
     if m.arch != want.arch && m.arch != "any" {
         return Err(format!(
-            "its plugin.toml says arch = {:?}, and the store listed the package for {}",
+            "its plugin.toml says arch = {:?}, and the source listed the package for {}",
             m.arch, want.arch
         ));
     }
@@ -296,7 +296,7 @@ pub fn check_package(path: &Path, want: &Expect) -> Result<Facts, String> {
 
 // ── Installing ──────────────────────────────────────────────────────────────
 
-/// How an install of a store's plugin went on from choosing where it runs.
+/// How an install of a source's plugin went on from choosing where it runs.
 pub(crate) enum Outcome {
     /// It runs on homeCore's own computer: this is its package, and the
     /// install goes on as any install here does.
@@ -310,7 +310,7 @@ fn answer(code: axum::http::StatusCode, body: serde_json::Value) -> Outcome {
     Outcome::Answered(Box::new((code, axum::Json(body)).into_response()))
 }
 
-/// Choose where a store's plugin runs and, when that is a plugin runtime,
+/// Choose where a source's plugin runs and, when that is a plugin runtime,
 /// place it there: package downloaded and checked first, interpreter and
 /// engines from homeCore's own registry, contained unless it already runs
 /// there without.
@@ -319,8 +319,8 @@ pub(crate) async fn install(
     s: &crate::AppState,
     mp: &crate::managed_plugins::ManagedPluginStore,
     ctx: &crate::plugin_install::InstallContext,
-    stores: &crate::stores::Stores,
-    found: &crate::stores::Resolved,
+    sources: &crate::sources::Sources,
+    found: &crate::sources::Resolved,
     id: &str,
     instance: &str,
     asked_runtime: Option<&str>,
@@ -333,9 +333,9 @@ pub(crate) async fn install(
     let pv = &found.version;
     let refused = |code: StatusCode, word: &str, why: String| {
         tracing::warn!(
-            plugin_id = %instance, store = %found.store_id, code = word,
+            plugin_id = %instance, source = %found.source_id, code = word,
             "Did not install {instance} ({id} {}) from {}: {why}",
-            pv.version, found.store_name
+            pv.version, found.source_name
         );
         answer(code, json!({ "error": why, "code": word }))
     };
@@ -344,7 +344,7 @@ pub(crate) async fn install(
         Err(e) => {
             return refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
+                "source_error",
                 format!("the plugin runtimes could not be read ({e}); nothing was changed"),
             )
         }
@@ -354,7 +354,7 @@ pub(crate) async fn install(
         Err(e) => {
             return refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
+                "source_error",
                 format!(
                     "what is placed on the plugin runtimes could not be read ({e}); nothing \
                      was changed"
@@ -438,9 +438,9 @@ pub(crate) async fn install(
         }
         crate::placement::Placement::Impossible(why) => {
             tracing::warn!(
-                plugin_id = %instance, store = %found.store_id,
+                plugin_id = %instance, source = %found.source_id,
                 "Did not install {instance} ({id} {}) from {}: {why}",
-                pv.version, found.store_name
+                pv.version, found.source_name
             );
             return answer(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -469,14 +469,14 @@ pub(crate) async fn install(
             format!("runtime {runtime_id} was removed while this was installing"),
         );
     };
-    // Only a runtime host that holds a store's plugin to the rules gets one.
+    // Only a runtime host that holds a source's plugin to the rules gets one.
     if let Some(why) =
-        crate::plugin_runtimes::too_old_for_stores(&rec.name, rec.host_version.as_deref())
+        crate::plugin_runtimes::too_old_for_sources(&rec.name, rec.host_version.as_deref())
     {
         tracing::warn!(
-            plugin_id = %instance, store = %found.store_id, runtime_id = %rec.runtime_id,
+            plugin_id = %instance, source = %found.source_id, runtime_id = %rec.runtime_id,
             "Did not install {instance} from {} on {}: {why}. Nothing was downloaded or placed",
-            found.store_name, rec.name
+            found.source_name, rec.name
         );
         return answer(
             StatusCode::CONFLICT,
@@ -489,12 +489,12 @@ pub(crate) async fn install(
                     "kind": rec.kind,
                     "host_version": rec.host_version,
                 },
-                "needs_host_version": crate::plugin_runtimes::STORE_MIN_HOST_VERSION,
+                "needs_host_version": crate::plugin_runtimes::SOURCE_MIN_HOST_VERSION,
             }),
         );
     }
     // The interpreter and the engines are homeCore's own, from its own
-    // signed registry, and nothing else: a store names a series, never a
+    // signed registry, and nothing else: a source names a series, never a
     // program.
     let Some(managed) = found.managed.as_deref() else {
         return refused(
@@ -532,7 +532,7 @@ pub(crate) async fn install(
             return refused(
                 StatusCode::CONFLICT,
                 "topics",
-                format!("the store's entry for {id}: {e:#}"),
+                format!("the source's entry for {id}: {e:#}"),
             )
         }
     };
@@ -574,7 +574,7 @@ pub(crate) async fn install(
         Err(why) => return refused(StatusCode::CONFLICT, "no_engine", why),
     };
 
-    // homeCore downloads the package, checks its sha256 against the store's
+    // homeCore downloads the package, checks its sha256 against the source's
     // signed index, and reads it, before anything is placed.
     let file = match found.client.download_artifact(art).await {
         Ok(f) => f,
@@ -583,7 +583,7 @@ pub(crate) async fn install(
                 StatusCode::BAD_GATEWAY,
                 "download_failed",
                 format!(
-                    "the package could not be downloaded, or is not the one the store's signed \
+                    "the package could not be downloaded, or is not the one the source's signed \
                      list names ({e:#}). Nothing was changed; try again"
                 ),
             )
@@ -608,7 +608,7 @@ pub(crate) async fn install(
             ),
         );
     }
-    stores.keep_checked(&art.sha256, file);
+    sources.keep_checked(&art.sha256, file);
 
     let pinned =
         |i: &crate::registry::Interpreter| hc_state::plugin_runtime_store::PlacedInterpreter {
@@ -640,15 +640,15 @@ pub(crate) async fn install(
     ) {
         return refused(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
+            "source_error",
             format!("recording the placement failed ({e:#}); nothing was installed"),
         );
     }
     crate::handlers::bring_back_uninstalled(s, instance).await;
     let profile_warning = crate::profile_handlers::profile_in_the_way(s, instance);
-    // Its icons, kept here now: shown later whether or not the store can be
+    // Its icons, kept here now: shown later whether or not the source can be
     // reached then.
-    let icon_warning = match stores.icons_of(&found.store_id, id) {
+    let icon_warning = match sources.icons_of(&found.source_id, id) {
         Some((client, light, dark)) => {
             crate::plugin_icon::keep_placed_icons(
                 &client,
@@ -664,8 +664,8 @@ pub(crate) async fn install(
     };
     if let Some(why) = &icon_warning {
         tracing::warn!(
-            plugin_id = %instance, store = %found.store_id,
-            "Placed {instance} from {}: {why}", found.store_name
+            plugin_id = %instance, source = %found.source_id,
+            "Placed {instance} from {}: {why}", found.source_name
         );
     }
     let warning = match (profile_warning, icon_warning) {
@@ -685,10 +685,10 @@ pub(crate) async fn install(
     let contained = crate::plugin_runtime_handlers::placement_contained(s, instance);
     tracing::info!(
         plugin_id = %instance, package = %id, version = %pv.version, %runtime_id,
-        store = %found.store_id, publisher = %found.origin.publisher,
+        source = %found.source_id, publisher = %found.origin.publisher,
         "Placed {instance} ({id} {}) from {} on runtime {} ({runtime_id}), on {} {}; package \
          downloaded and checked here, the runtime installs and starts it{}",
-        pv.version, found.store_name, rec.name, interp.kind, interp.version,
+        pv.version, found.source_name, rec.name, interp.kind, interp.version,
         if contained == Some(true) { " contained" } else { " without containment, as it ran before" }
     );
     answer(
@@ -703,7 +703,7 @@ pub(crate) async fn install(
                 .iter()
                 .map(|e| format!("{} {}", e.kind, e.version))
                 .collect::<Vec<_>>(),
-            "store": found.store_id,
+            "source": found.source_id,
             "publisher": found.origin.publisher,
             "contained": contained,
             "asks": found.asks,
@@ -765,5 +765,5 @@ pub fn cannot_contain_notice(why: &str) -> hc_types::PluginNotice {
 }
 
 #[cfg(test)]
-#[path = "store_runtime_tests.rs"]
+#[path = "source_runtime_tests.rs"]
 mod tests;

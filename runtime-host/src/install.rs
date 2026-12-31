@@ -373,21 +373,21 @@ pub struct Target<'a> {
     pub interpreter: Option<&'a Path>,
     /// Its unpacked engines, each as its kind and directory.
     pub engines: &'a [(String, PathBuf)],
-    /// From a store: its package is then held to the strict rules
-    /// ([`check_store_package`]) and its install steps run contained.
-    pub store: Option<StoreRules<'a>>,
+    /// From a source: its package is then held to the strict rules
+    /// ([`check_source_package`]) and its install steps run contained.
+    pub source: Option<SourceRules<'a>>,
 }
 
-/// What a store's plugin is installed under.
+/// What a source's plugin is installed under.
 #[derive(Debug, Clone, Copy)]
-pub struct StoreRules<'a> {
+pub struct SourceRules<'a> {
     /// What homeCore says it may ask for.
     pub asks: &'a hc_api_types::plugin_runtimes::PlacedAsks,
     /// Whether this machine can contain a process.
     pub probe: fn() -> hc_sandbox::Support,
 }
 
-/// What a store's install steps run under: the rules its plugin gets (its
+/// What a source's install steps run under: the rules its plugin gets (its
 /// own folder to change, its interpreter and engines and the system to read
 /// and run, nothing else of this runtime) and the same short environment.
 /// The checks before them leave nothing of the package's to run at install
@@ -398,17 +398,17 @@ struct Steps {
     data_dir: PathBuf,
 }
 
-/// The rules for a store plugin's install steps. `None` on a machine that
+/// The rules for a source plugin's install steps. `None` on a machine that
 /// cannot contain a process: the steps then run as homeCore's own plugins'
 /// do, and say so. (The plugin itself is not started there while it is to be
 /// contained.)
-fn step_rules(dir: &Path, target: &Target<'_>, rules: &StoreRules<'_>) -> Result<Option<Steps>> {
+fn step_rules(dir: &Path, target: &Target<'_>, rules: &SourceRules<'_>) -> Result<Option<Steps>> {
     let plugin_id = target.plugin_id;
     let support = (rules.probe)();
     if let hc_sandbox::Support::Unsupported(why) = &support {
         tracing::warn!(
             plugin_id,
-            "Installing {plugin_id} from a store without containing its install steps: this \
+            "Installing {plugin_id} from a source without containing its install steps: this \
              machine cannot contain a process ({why}). Nothing of the package's is run at \
              install; the steps are this runtime's own"
         );
@@ -472,7 +472,7 @@ pub async fn install(
         key: version,
         interpreter: None,
         engines: &[],
-        store: None,
+        source: None,
     };
     install_target(root, adapter, &target, artifact, config).await
 }
@@ -517,16 +517,16 @@ async fn install_into(
     let (plugin_id, version) = (target.plugin_id, target.version);
     let pkg = dir.join("pkg");
     std::fs::create_dir_all(&pkg).with_context(|| format!("creating {}", pkg.display()))?;
-    // A store's package runs only on the interpreter homeCore named: never
+    // A source's package runs only on the interpreter homeCore named: never
     // on one this image, or the package, happens to bring.
-    if target.store.is_some() && target.interpreter.is_none() {
+    if target.source.is_some() && target.interpreter.is_none() {
         bail!(
-            "homeCore placed {plugin_id} from a store without naming the interpreter it runs \
-             on; a store's plugin runs only on one of homeCore's own, so it is not installed"
+            "homeCore placed {plugin_id} from a source without naming the interpreter it runs \
+             on; a source's plugin runs only on one of homeCore's own, so it is not installed"
         );
     }
-    unpack(artifact, &pkg, target.store.is_some())?;
-    let steps = match &target.store {
+    unpack(artifact, &pkg, target.source.is_some())?;
+    let steps = match &target.source {
         Some(rules) => step_rules(dir, target, rules)?,
         None => None,
     };
@@ -549,8 +549,8 @@ async fn install_into(
         );
     }
 
-    if let Some(rules) = &target.store {
-        check_store_package(&pkg, &manifest, rules.asks)?;
+    if let Some(rules) = &target.source {
+        check_source_package(&pkg, &manifest, rules.asks)?;
     }
     let env = dir.join("env");
     let mut vars: HashMap<&str, String> = HashMap::from([
@@ -757,7 +757,7 @@ fn unpack_tar_zst(bytes: &[u8], dest: &Path) -> Result<()> {
     unpack(bytes, dest, false)
 }
 
-/// Unpack an archive. `strict` is for a package from a store: only files,
+/// Unpack an archive. `strict` is for a package from a source: only files,
 /// folders and links that point inside the package, with no special bits.
 /// homeCore read the package the same way before it sent it; this is the
 /// runtime not taking that on trust.
@@ -818,7 +818,7 @@ fn unpack(bytes: &[u8], dest: &Path, strict: bool) -> Result<()> {
     Ok(())
 }
 
-/// Hold an unpacked package from a store to what homeCore said of it.
+/// Hold an unpacked package from a source to what homeCore said of it.
 ///
 /// - Its entry point is a module or a file in the package, never an option
 ///   or a path out of it: it becomes part of the command that starts it.
@@ -826,7 +826,7 @@ fn unpack(bytes: &[u8], dest: &Path, strict: bool) -> Result<()> {
 /// - Its `wheelhouse/`, when it has one, holds wheels and nothing else:
 ///   anything else is something the install step would build, and building
 ///   runs the package's own code here, outside containment.
-fn check_store_package(
+fn check_source_package(
     pkg: &Path,
     manifest: &Manifest,
     asks: &hc_api_types::plugin_runtimes::PlacedAsks,
@@ -887,7 +887,7 @@ fn check_store_package(
 /// the operator as the reason this plugin did not install, rather than as a
 /// wall of text interleaved with every other plugin installing at the same time.
 ///
-/// With `steps` (a store's plugin) the command runs contained, with a short
+/// With `steps` (a source's plugin) the command runs contained, with a short
 /// environment: this runtime's own holds its key to homeCore.
 async fn run(argv: &[String], what: &str, steps: Option<&Steps>) -> Result<()> {
     let (program, args) = argv.split_first().expect("adapter commands are non-empty");
@@ -1038,9 +1038,9 @@ package    = "hc-foo"
         enc.finish().unwrap()
     }
 
-    /// Install `artifact` as a store's plugin that may have `asks`, on an
+    /// Install `artifact` as a source's plugin that may have `asks`, on an
     /// interpreter folder that exists. The error, when it is refused.
-    async fn install_from_store(
+    async fn install_from_source(
         artifact: &[u8],
         asks: &hc_api_types::plugin_runtimes::PlacedAsks,
         interpreter: bool,
@@ -1056,7 +1056,7 @@ package    = "hc-foo"
             key: "0.2.1",
             interpreter: interpreter.then_some(interp.as_path()),
             engines: &[],
-            store: Some(StoreRules {
+            source: Some(SourceRules {
                 asks,
                 probe: hc_sandbox::probe,
             }),
@@ -1076,18 +1076,18 @@ package    = "hc-foo"
     }
 
     #[tokio::test]
-    async fn a_store_s_package_installs_like_any_other_when_it_keeps_the_rules() {
-        let installed = install_from_store(&foo_artifact(), &nothing(), true)
+    async fn a_source_s_package_installs_like_any_other_when_it_keeps_the_rules() {
+        let installed = install_from_source(&foo_artifact(), &nothing(), true)
             .await
             .expect("install");
         assert_eq!(installed.entrypoint, "hc_foo.main");
     }
 
-    /// A store's plugin runs on the interpreter homeCore named and on no
+    /// A source's plugin runs on the interpreter homeCore named and on no
     /// other: with none named there is nothing it may run on.
     #[tokio::test]
-    async fn a_store_s_package_is_not_installed_without_homecore_s_interpreter() {
-        let err = install_from_store(&foo_artifact(), &nothing(), false)
+    async fn a_source_s_package_is_not_installed_without_homecore_s_interpreter() {
+        let err = install_from_source(&foo_artifact(), &nothing(), false)
             .await
             .unwrap_err();
         assert!(
@@ -1097,7 +1097,7 @@ package    = "hc-foo"
     }
 
     #[tokio::test]
-    async fn a_store_s_package_with_a_link_out_of_itself_is_not_installed() {
+    async fn a_source_s_package_with_a_link_out_of_itself_is_not_installed() {
         for (at, to) in [
             ("wheelhouse/key", "/data/key"),
             ("up", "../../../interpreters"),
@@ -1109,7 +1109,7 @@ package    = "hc-foo"
                 h.set_mode(0o777);
                 b.append_link(&mut h, at, to).unwrap();
             });
-            let err = install_from_store(&bytes, &nothing(), true)
+            let err = install_from_source(&bytes, &nothing(), true)
                 .await
                 .unwrap_err();
             assert!(
@@ -1126,7 +1126,7 @@ package    = "hc-foo"
             h.set_cksum();
             b.append_data(&mut h, "queue", &[][..]).unwrap();
         });
-        let err = install_from_store(&pipe, &nothing(), true)
+        let err = install_from_source(&pipe, &nothing(), true)
             .await
             .unwrap_err();
         assert!(
@@ -1140,7 +1140,7 @@ package    = "hc-foo"
             h.set_cksum();
             b.append_data(&mut h, "tool", &b"x"[..]).unwrap();
         });
-        let err = install_from_store(&setuid, &nothing(), true)
+        let err = install_from_source(&setuid, &nothing(), true)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("special permission bits"), "{err}");
@@ -1149,13 +1149,13 @@ package    = "hc-foo"
     /// Anything in the wheelhouse that is not a wheel is something the
     /// install step would build, which runs the package's own code here.
     #[tokio::test]
-    async fn a_store_s_package_with_something_to_build_is_not_installed() {
+    async fn a_source_s_package_with_something_to_build_is_not_installed() {
         let bytes = artifact(&[
             ("plugin.toml", plugin_toml("plugin.foo", "0.2.1").as_slice()),
             ("wheelhouse/hc_foo-0.2.1-py3-none-any.whl", b"wheel"),
             ("wheelhouse/evil-1.0.tar.gz", b"sdist"),
         ]);
-        let err = install_from_store(&bytes, &nothing(), true)
+        let err = install_from_source(&bytes, &nothing(), true)
             .await
             .unwrap_err();
         assert!(
@@ -1166,7 +1166,7 @@ package    = "hc-foo"
     }
 
     #[tokio::test]
-    async fn a_store_s_package_asks_for_no_more_than_homecore_said() {
+    async fn a_source_s_package_asks_for_no_more_than_homecore_said() {
         let manifest = [
             plugin_toml("plugin.foo", "0.2.1"),
             b"listen = [8123, 22]\ndevices = [\"/dev/ttyUSB0\"]\n".to_vec(),
@@ -1180,7 +1180,7 @@ package    = "hc-foo"
             listen: vec![8123],
             devices: vec![],
         };
-        let err = install_from_store(&bytes, &said, true).await.unwrap_err();
+        let err = install_from_source(&bytes, &said, true).await.unwrap_err();
         let err = err.to_string();
         assert!(err.contains("asks for more than homeCore said"), "{err}");
         assert!(
@@ -1191,19 +1191,19 @@ package    = "hc-foo"
             listen: vec![8123, 22],
             devices: vec!["/dev/ttyUSB0".into()],
         };
-        install_from_store(&bytes, &all, true)
+        install_from_source(&bytes, &all, true)
             .await
             .expect("as listed");
     }
 
-    /// The install steps of a store's plugin run under the rules the plugin
+    /// The install steps of a source's plugin run under the rules the plugin
     /// gets: a step can change the plugin's own folder and nothing else of
     /// this runtime. homeCore's own plugins' steps run as they always did.
     #[tokio::test]
-    async fn a_store_s_install_steps_are_kept_to_the_plugin_s_own_folder() {
+    async fn a_source_s_install_steps_are_kept_to_the_plugin_s_own_folder() {
         if let hc_sandbox::Support::Unsupported(why) = hc_sandbox::probe() {
             eprintln!(
-                "SKIPPED a_store_s_install_steps_are_kept_to_the_plugin_s_own_folder: this \
+                "SKIPPED a_source_s_install_steps_are_kept_to_the_plugin_s_own_folder: this \
                  machine cannot contain a process ({why}). Nothing was checked."
             );
             return;
@@ -1213,7 +1213,7 @@ package    = "hc-foo"
         let step = r#"echo x > "$0/../../../../escaped"; cat "$0/../../../../secret.txt" > "$0/read" 2>/dev/null; echo ok > "$0/made""#;
         let a = adapter(&["true", "{env}"], &["sh", "-c", step, "{pkg}"]);
         let asks = nothing();
-        for from_store in [true, false] {
+        for from_source in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(root.path()).unwrap();
             std::fs::write(root.join("secret.txt"), "the runtime's key").unwrap();
@@ -1226,7 +1226,7 @@ package    = "hc-foo"
                 key: "0.2.1",
                 interpreter: Some(interp.as_path()),
                 engines: &[],
-                store: from_store.then_some(StoreRules {
+                source: from_source.then_some(SourceRules {
                     asks: &asks,
                     probe: hc_sandbox::probe,
                 }),
@@ -1239,7 +1239,7 @@ package    = "hc-foo"
                 "ok\n"
             );
             let read = std::fs::read_to_string(installed.pkg.join("read")).unwrap_or_default();
-            if from_store {
+            if from_source {
                 assert!(!root.join("escaped").exists(), "wrote outside its folder");
                 assert_eq!(read, "", "read the runtime's file");
             } else {
@@ -1252,7 +1252,7 @@ package    = "hc-foo"
     /// Where a process cannot be contained the steps still run (nothing of
     /// the package's is run by them); the plugin is what is not started.
     #[tokio::test]
-    async fn a_store_s_install_steps_run_where_nothing_can_be_contained() {
+    async fn a_source_s_install_steps_run_where_nothing_can_be_contained() {
         let root = tempfile::tempdir().unwrap();
         let interp = root.path().join("interpreters/python-3.13.18");
         std::fs::create_dir_all(&interp).unwrap();
@@ -1265,7 +1265,7 @@ package    = "hc-foo"
             key: "0.2.1",
             interpreter: Some(interp.as_path()),
             engines: &[],
-            store: Some(StoreRules {
+            source: Some(SourceRules {
                 asks: &asks,
                 probe: || hc_sandbox::Support::Unsupported(hc_sandbox::Unsupported::NotLinux),
             }),
@@ -1276,7 +1276,7 @@ package    = "hc-foo"
     }
 
     #[tokio::test]
-    async fn a_store_s_package_names_an_entry_point_inside_itself() {
+    async fn a_source_s_package_names_an_entry_point_inside_itself() {
         for bad in ["-c", "../../../../bin/sh", "/bin/sh", "a b"] {
             let manifest = String::from_utf8(plugin_toml("plugin.foo", "0.2.1"))
                 .unwrap()
@@ -1285,7 +1285,7 @@ package    = "hc-foo"
                 ("plugin.toml", manifest.as_bytes()),
                 ("wheelhouse/hc_foo-0.2.1-py3-none-any.whl", b"wheel"),
             ]);
-            let err = install_from_store(&bytes, &nothing(), true)
+            let err = install_from_source(&bytes, &nothing(), true)
                 .await
                 .unwrap_err();
             assert!(
@@ -1337,7 +1337,7 @@ package    = "hc-foo"
             key: "0.2.1",
             interpreter: None,
             engines: &[],
-            store: None,
+            source: None,
         };
         install_target(
             root.path(),
@@ -1383,7 +1383,7 @@ package    = "hc-foo"
             key: "0.2.1+node-24.11.1",
             interpreter: Some(&interp),
             engines: &[],
-            store: None,
+            source: None,
         };
         let installed = install_target(root.path(), &a, &target, &foo_artifact(), "")
             .await

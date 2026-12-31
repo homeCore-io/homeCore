@@ -120,15 +120,15 @@ pub struct PlacementRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contained: bool,
     /// Where it came from, when that is not homeCore's own registry:
-    /// `store:<id>`. Its package is then served from that store and no other.
+    /// `source:<id>`. Its package is then served from that source and no other.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    /// Who published it, as the store's signed index said when it was placed
-    /// (`<store>:<publisher>`). An update must come from the same. Empty for
+    /// Who published it, as the source's signed index said when it was placed
+    /// (`<source>:<publisher>`). An update must come from the same. Empty for
     /// one from homeCore's own registry.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub publisher: String,
-    /// What the store's signed index said it asks for beyond its own folder,
+    /// What the source's signed index said it asks for beyond its own folder,
     /// which is what the person installing it agreed to. Its runtime gives it
     /// these and no more, whatever its package says. None for one from
     /// homeCore's own registry, whose package says for itself.

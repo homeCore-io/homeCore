@@ -1,7 +1,7 @@
-//! A store's plugin, end to end: listed in a store served from this machine,
+//! A source's plugin, end to end: listed in a source served from this machine,
 //! installed through homeCore's API, fetched and run by this host, contained.
 //!
-//! Real pieces throughout: homeCore's router and stores (`hc_api`, with its
+//! Real pieces throughout: homeCore's router and sources (`hc_api`, with its
 //! test lab), this host's client, reconciler and supervisor, the adapters the
 //! runtime images ship (`docker/runtime-*/adapter.toml`), and a real Node.js
 //! and Python. Only the interpreter archive is a stand-in: a link to the
@@ -215,9 +215,9 @@ fn listed<'a>(plugins: &'a Value, id: &str) -> &'a Value {
 
 /// The whole road, for one language.
 ///
-/// `interpreter` is `(archive, version, series)`; `package` the store's
+/// `interpreter` is `(archive, version, series)`; `package` the source's
 /// package for the ABI `<series>-<platform>`.
-async fn a_store_plugin_runs_contained(
+async fn a_source_plugin_runs_contained(
     kind: &str,
     interpreter: (Vec<u8>, String, String),
     package: fn(&str) -> Vec<u8>,
@@ -230,7 +230,7 @@ async fn a_store_plugin_runs_contained(
     let host_root = std::fs::canonicalize(host_dir.path()).unwrap();
     std::fs::write(host_root.join("secret.txt"), "the runtime's key").unwrap();
 
-    // homeCore: its own registry has the interpreter; a community store
+    // homeCore: its own registry has the interpreter; a community plugins source
     // lists the plugin for the runtime kind and nothing else.
     let lab = Lab::start(
         core_dir.path(),
@@ -284,7 +284,7 @@ async fn a_store_plugin_runs_contained(
 
     // An admin installs it from the Catalog.
     let (status, placed) = lab
-        .install(json!({ "id": "plugin.tiny", "store": "community", "accept_risk": true }))
+        .install(json!({ "id": "plugin.tiny", "source": "community", "accept_risk": true }))
         .await;
     assert_eq!(status, 202, "{placed}");
     assert_eq!(placed["placed_on"], key.runtime_id);
@@ -329,7 +329,7 @@ async fn a_store_plugin_runs_contained(
     let one = listed(&plugins, "plugin.tiny");
     assert_eq!(one["contained"], true);
     assert_eq!(one["containment"]["files"], true, "{one}");
-    assert_eq!(one["store"], "community");
+    assert_eq!(one["source"], "community");
     assert_eq!(one["runtime"]["id"], key.runtime_id);
     assert_eq!(one["runtime"]["kind"], kind);
 
@@ -365,8 +365,8 @@ fn linked(at: &str, real: &Path) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_plugin_from_a_store_is_installed_and_runs_contained() {
-    const TEST: &str = "a_node_plugin_from_a_store_is_installed_and_runs_contained";
+async fn a_node_plugin_from_a_source_is_installed_and_runs_contained() {
+    const TEST: &str = "a_node_plugin_from_a_source_is_installed_and_runs_contained";
     if let Some(why) = cannot_contain() {
         return skip(
             TEST,
@@ -390,7 +390,7 @@ async fn a_node_plugin_from_a_store_is_installed_and_runs_contained() {
     };
     let version = version.trim_start_matches('v').to_string();
     let series = format!("node{}", version.split('.').next().unwrap_or_default());
-    a_store_plugin_runs_contained(
+    a_source_plugin_runs_contained(
         "node",
         (linked("node/bin/node", &node), version, series),
         node_package,
@@ -399,8 +399,8 @@ async fn a_node_plugin_from_a_store_is_installed_and_runs_contained() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_python_plugin_from_a_store_is_installed_and_runs_contained() {
-    const TEST: &str = "a_python_plugin_from_a_store_is_installed_and_runs_contained";
+async fn a_python_plugin_from_a_source_is_installed_and_runs_contained() {
+    const TEST: &str = "a_python_plugin_from_a_source_is_installed_and_runs_contained";
     if let Some(why) = cannot_contain() {
         return skip(
             TEST,
@@ -437,7 +437,7 @@ async fn a_python_plugin_from_a_store_is_installed_and_runs_contained() {
         parts.next().unwrap_or_default(),
         parts.next().unwrap_or_default()
     );
-    a_store_plugin_runs_contained(
+    a_source_plugin_runs_contained(
         "python",
         (linked("python/bin/python3", &python), version, series),
         python_package,

@@ -2030,46 +2030,46 @@ async fn main() -> Result<()> {
         _ => app_state,
     };
 
-    // The other plugin stores: the ones an admin added, and homecore.toml's.
+    // The other plugin sources: the ones an admin added, and homecore.toml's.
     let app_state = match app_state.plugin_install.clone() {
         Some(install) => {
-            let declared: Vec<hc_api::stores::DeclaredStore> = config
-                .stores
+            let declared: Vec<hc_api::sources::DeclaredSource> = config
+                .sources
                 .iter()
-                .map(|st| hc_api::stores::DeclaredStore {
+                .map(|st| hc_api::sources::DeclaredSource {
                     url: st.url.clone(),
                     name: st.name.clone(),
                     public_key: st.public_key.clone(),
                     enabled: st.enabled,
                 })
                 .collect();
-            let policy = hc_api::stores::Policy::from_env();
+            let policy = hc_api::sources::Policy::from_env();
             if policy.loopback_http() {
                 warn!(
-                    "{} is set, so a plugin store may be plain http on 127.0.0.1 (and nowhere \
-                     else). That is for trying a store being built on this machine; unset it \
+                    "{} is set, so a plugin source may be plain http on 127.0.0.1 (and nowhere \
+                     else). That is for trying a source being built on this machine; unset it \
                      and restart homeCore for a house people live in",
-                    hc_api::stores::TRIAL_HTTP_ENV
+                    hc_api::sources::TRIAL_HTTP_ENV
                 );
             }
-            let stores = std::sync::Arc::new(hc_api::stores::Stores::open_with(
+            let sources = std::sync::Arc::new(hc_api::sources::Sources::open_with(
                 &install.config_plugins_dir,
                 &declared,
                 policy,
             ));
-            let ids = stores.ids();
+            let ids = sources.ids();
             if !ids.is_empty() {
                 info!(
-                    stores = ?ids,
-                    "Plugin stores beside homeCore's own: {}. Their plugins are listed in the                      Catalog as not reviewed by homeCore, each checked against its store's                      pinned key",
+                    sources = ?ids,
+                    "Plugin sources beside homeCore's own: {}. Their plugins are listed in the                      Catalog as not reviewed by homeCore, each checked against its source's                      pinned key",
                     ids.join(", ")
                 );
             }
-            app_state.with_stores(stores)
+            app_state.with_sources(sources)
         }
         None => app_state,
     };
-    hc_api::stores::spawn_refresher(app_state.clone());
+    hc_api::sources::spawn_refresher(app_state.clone());
 
     // Sessions ended before a restart stay ended.
     app_state.load_ended_sessions().await;
