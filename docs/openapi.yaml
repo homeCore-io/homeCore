@@ -3923,11 +3923,13 @@ paths:
         listed; installing it answers `no_runtime`.
 
         `hidden` lists what a source offers and the Catalog does not show,
-        each `{id, name, source, code, reason}`: `official_id` (homeCore's own
+        each `{id, name, description, source, code, reason}`: `official_id` (homeCore's own
         registry has a plugin with that id, which wins), `other_source` (a
         source added earlier has it; the first added wins) and `no_build` (no
         version for this computer, nor for a plugin runtime on an
-        interpreter homeCore has).
+        interpreter homeCore has). `description` is what the source says the
+        plugin is, so one installed here that the Catalog no longer shows
+        can still say it.
 
         `sources` names each source with its `status` (`ok`, `off`,
         `problem`, `stale`, `not_read`) and `problem` (`{code, message,

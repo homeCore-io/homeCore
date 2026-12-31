@@ -1260,6 +1260,11 @@ async fn the_catalog_lists_every_source_and_says_which() {
             ("plugin.both", "sam", "other_source"),
         ]
     );
+    // What it is stays said: one installed here still needs it on its page.
+    assert_eq!(
+        c["hidden"][1]["description"],
+        "The plugin to start a new one from."
+    );
     assert!(c["hidden"][2]["reason"]
         .as_str()
         .unwrap()

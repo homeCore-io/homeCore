@@ -2211,6 +2211,9 @@ impl Sources {
                     json!({
                         "id": id,
                         "name": p.plugin.name,
+                        // Still said of one installed here, whose page
+                        // would otherwise lose what the plugin is.
+                        "description": p.plugin.description,
                         "source": { "id": rec.id, "name": rec.name },
                         "code": code,
                         "reason": reason,
