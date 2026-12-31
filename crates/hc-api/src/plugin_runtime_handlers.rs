@@ -128,6 +128,68 @@ pub fn as_seen_placed(
     rec
 }
 
+/// A record for every plugin placed on a runtime that homeCore has never
+/// heard from: its runtime is still installing it, is not running, or the
+/// plugin exits before it connects. Without one it is in no list and has no
+/// page, so it could not be looked at, let out of its folder or removed.
+pub fn placed_and_unheard(
+    state: &AppState,
+    live: &std::collections::HashMap<String, crate::PluginRecord>,
+) -> Vec<crate::PluginRecord> {
+    let placements = match store(state).all_placements() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Could not read what is placed on the plugin runtimes ({e}), so a plugin placed \
+                 and not yet running is missing from the plugin list this time; it is read \
+                 again at the next look"
+            );
+            return Vec::new();
+        }
+    };
+    placements
+        .into_iter()
+        .filter(|p| !live.contains_key(&p.plugin_id))
+        .map(|p| {
+            let mut rec =
+                crate::PluginRecord::managed_seed(p.plugin_id.clone(), None, None, true, None);
+            // Its runtime runs it, not homeCore.
+            rec.managed = false;
+            rec.registered_at = p.placed_at;
+            rec.version = Some(p.version.clone());
+            rec
+        })
+        .collect()
+}
+
+/// The code of the notice a placed plugin carries when its runtime says it
+/// keeps exiting. The runtime raises `crash_loop.<plugin id>` on its own
+/// record; the plugin's page is where a person looks.
+pub const KEEPS_EXITING: &str = "crash_loop";
+
+/// Add what its runtime says of a placed plugin to the plugin's own record:
+/// that it keeps exiting, with its last output.
+pub fn with_runtime_word(
+    state: &AppState,
+    live: &std::collections::HashMap<String, crate::PluginRecord>,
+    rec: &mut crate::PluginRecord,
+) {
+    rec.notices.retain(|n| n.code != KEEPS_EXITING);
+    let Some(runtime) = runtime_plugin_of(state, &rec.plugin_id) else {
+        return;
+    };
+    let code = format!("{KEEPS_EXITING}.{}", rec.plugin_id);
+    if let Some(n) = live
+        .get(&runtime)
+        .and_then(|r| r.notices.iter().find(|n| n.code == code))
+    {
+        let mut mine = n.clone();
+        mine.code = KEEPS_EXITING.into();
+        rec.notices.push(mine);
+    }
+}
+
 /// Set whether a plugin placed on a runtime runs contained there, and tell
 /// its runtime. `None` when the plugin is on no runtime; otherwise what it
 /// was before.
@@ -552,6 +614,7 @@ pub async fn remove_runtime(
             );
         }
     }
+    sweep_pinned(&state);
     // The runtime registered as a plugin too; forget it the same way, so it does
     // not linger in the plugin list as offline.
     let _ = crate::handlers::deregister_plugin(
@@ -840,6 +903,7 @@ pub fn place_on_runtime(
     for other in store(state).all_placements()? {
         if other.plugin_id == plugin_id && other.runtime_id != runtime_id {
             store(state).unplace(&other.runtime_id, plugin_id)?;
+            sweep_pinned(state);
             nudge_runtime(state, &other.runtime_id);
         }
     }
@@ -1608,6 +1672,50 @@ impl Pinned {
     }
 }
 
+/// Delete the kept interpreters and engines no placement has used for a week.
+/// Called when a placement goes, and before a kept copy is looked for.
+pub(crate) fn sweep_pinned(state: &AppState) {
+    let Some(dir) = state
+        .plugin_install
+        .as_ref()
+        .and_then(|ctx| crate::pinned_cache::dir(&ctx.plugins_dir))
+    else {
+        return;
+    };
+    let (placements, runtimes) = match (store(state).all_placements(), store(state).list()) {
+        (Ok(p), Ok(r)) => (p, r),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(
+                error = %e,
+                "Could not read what is placed on the runtimes ({e}), so the kept interpreters                  and engines were not tidied. Nothing is lost; it is tried again at the next                  install or uninstall"
+            );
+            return;
+        }
+    };
+    let mut used = std::collections::HashSet::new();
+    for p in &placements {
+        let Some(arch) = runtimes
+            .iter()
+            .find(|r| r.runtime_id == p.runtime_id)
+            .and_then(|r| r.arch.as_deref())
+        else {
+            continue;
+        };
+        let named = p
+            .interpreter
+            .iter()
+            .map(|i| (Pinned::Interpreter, i))
+            .chain(p.engines.iter().map(|e| (Pinned::Engine, e)));
+        for (what, it) in named {
+            if let Some(stem) = crate::pinned_cache::stem(what.word(), &it.kind, &it.version, arch)
+            {
+                used.insert(stem);
+            }
+        }
+    }
+    crate::pinned_cache::sweep(&dir, &used, crate::pinned_cache::KEPT_UNUSED_FOR);
+}
+
 async fn serve_pinned(
     state: AppState,
     id: String,
@@ -1672,35 +1780,63 @@ async fn serve_pinned(
             format!("the registry no longer lists {kind} {version} for {arch}"),
         );
     };
-    let counted = crate::install_progress::fetch_key(what.step(), &kind, &version);
-    let file = match reg
-        .download_interpreter(interp, &|done, total| {
-            crate::install_progress::downloading(&rec.runtime_id, &counted, done, total)
-        })
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_GATEWAY,
-                format!("{word} download failed: {e:#}"),
-            )
-        }
+    // The copy checked for an earlier install, while it is still what the
+    // registry lists; else a download, kept for the next one.
+    let kept_in = state
+        .plugin_install
+        .as_ref()
+        .and_then(|ctx| crate::pinned_cache::dir(&ctx.plugins_dir));
+    let stem = crate::pinned_cache::stem(word, &kind, &version, arch);
+    sweep_pinned(&state);
+    let kept = match (&kept_in, &stem) {
+        (Some(dir), Some(stem)) => crate::pinned_cache::read(dir, stem, &interp.sha256),
+        _ => None,
     };
-    let bytes = match std::fs::read(file.path()) {
-        Ok(b) => b,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("reading verified {word}: {e}"),
-            )
+    let from_copy = kept.is_some();
+    let bytes = match kept {
+        Some(bytes) => bytes,
+        None => {
+            let counted = crate::install_progress::fetch_key(what.step(), &kind, &version);
+            let file = match reg
+                .download_interpreter(interp, &|done, total| {
+                    crate::install_progress::downloading(&rec.runtime_id, &counted, done, total)
+                })
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    return err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("{word} download failed: {e:#}"),
+                    )
+                }
+            };
+            let bytes = match std::fs::read(file.path()) {
+                Ok(b) => b,
+                Err(e) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("reading verified {word}: {e}"),
+                    )
+                }
+            };
+            if let (Some(dir), Some(stem)) = (&kept_in, &stem) {
+                crate::pinned_cache::keep(dir, stem, &interp.sha256, &bytes);
+            }
+            bytes
         }
     };
     tracing::info!(
         runtime_id = %rec.runtime_id, %kind, %version,
-        bytes = bytes.len(),
-        "Served {kind} {word} {version} ({} bytes, checksum verified) to runtime {}",
-        bytes.len(), rec.runtime_id
+        bytes = bytes.len(), from_copy,
+        "Served {kind} {word} {version} ({} bytes, checksum verified, {}) to runtime {}",
+        bytes.len(),
+        if from_copy {
+            "from the copy kept here"
+        } else {
+            "downloaded from the registry"
+        },
+        rec.runtime_id
     );
     (
         StatusCode::OK,

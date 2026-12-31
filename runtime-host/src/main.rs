@@ -49,11 +49,9 @@ fn report_crash_loop(notices: &plugin_sdk_rs::PluginNotices, plugin_id: &str, lo
     use plugin_sdk_rs::types::PluginNotice;
     let code = format!("crash_loop.{plugin_id}");
     if looping {
-        notices.raise(
-            PluginNotice::error(code, crash_message(plugin_id)).with_remedy(
-                "Check its settings. Its full output is on the runtime's page, under Logs.",
-            ),
-        );
+        let message = crash_message(plugin_id);
+        let remedy = crash_remedy(&message);
+        notices.raise(PluginNotice::error(code, message).with_remedy(remedy));
     } else {
         notices.clear(&code);
     }
@@ -106,6 +104,31 @@ fn crash_message(plugin_id: &str) -> String {
         said = said.chars().take(300).collect::<String>() + "…";
     }
     format!("{plugin_id} keeps exiting and is being restarted. Last output: {said}")
+}
+
+/// What to do about a plugin that keeps exiting. One that was refused
+/// something says so in its last output, and for a plugin kept to its own
+/// folder that is most often the containment at work: a file outside its
+/// folder, or a port it did not ask for.
+fn crash_remedy(message: &str) -> String {
+    const REFUSED: [&str; 5] = [
+        "Permission denied",
+        "PermissionError",
+        "EACCES",
+        "Operation not permitted",
+        "EPERM",
+    ];
+    let logs = "Its full output is on the runtime's page, under Logs.";
+    if REFUSED.iter().any(|r| message.contains(r)) {
+        format!(
+            "It was refused something. A plugin kept to its own folder cannot read files \
+             outside it or open a port its package did not ask for, any free port included; if \
+             this is one, its author has to change that, or you can run it without containment \
+             on its page in homeCore. {logs}"
+        )
+    } else {
+        format!("Check its settings. {logs}")
+    }
 }
 
 /// Best-effort hostname, for the admin's list in homeCore.
@@ -596,6 +619,26 @@ fn listen_for_stop() -> tokio::sync::watch::Receiver<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_that_was_refused_something_is_told_what_containment_refuses() {
+        let refused = crash_remedy(
+            "plugin.x keeps exiting and is being restarted. Last output: sock.bind(a) / \
+             PermissionError: [Errno 13] Permission denied",
+        );
+        assert!(
+            refused.contains("a port its package did not ask for, any free port included"),
+            "{refused}"
+        );
+        assert!(refused.contains("run it without containment"), "{refused}");
+        let other = crash_remedy(
+            "plugin.x keeps exiting and is being restarted. Last output: KeyError: 'host'",
+        );
+        assert_eq!(
+            other,
+            "Check its settings. Its full output is on the runtime's page, under Logs."
+        );
+    }
 
     #[test]
     fn an_abi_left_over_from_an_older_image_becomes_its_platform() {

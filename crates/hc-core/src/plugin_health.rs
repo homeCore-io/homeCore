@@ -105,7 +105,8 @@ pub const KNOCKED_OFF: &str = "knocked_off";
 pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> PluginHealth {
     let mut problems = Vec::new();
     let runs = plugins.runs.contains(plugin_id);
-    if let Some(p) = not_running(plugins.down.get(plugin_id), runs, now) {
+    let runtime = plugins.on_runtime.get(plugin_id).map(String::as_str);
+    if let Some(p) = not_running(plugins.down.get(plugin_id), runs, runtime, now) {
         problems.push(p);
     }
     if let Some(p) = knocked_off(plugins.knocked.get(plugin_id), runs, now) {
@@ -231,7 +232,12 @@ fn follows_from_connection(code: &str) -> bool {
     code == UNCONFIRMED || code == crate::plugin_silence::SILENT
 }
 
-fn not_running(down: Option<&Down>, runs: bool, now: DateTime<Utc>) -> Option<HealthProblem> {
+fn not_running(
+    down: Option<&Down>,
+    runs: bool,
+    runtime: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<HealthProblem> {
     let d = down?;
     d.is_down(now).then(|| HealthProblem {
         code: NOT_RUNNING.into(),
@@ -246,6 +252,13 @@ fn not_running(down: Option<&Down>, runs: bool, now: DateTime<Utc>) -> Option<He
         },
         remedy: Some(if runs {
             "Its log says why.".into()
+        } else if let Some(runtime) = runtime {
+            // Placed on a plugin runtime: nobody starts it by hand.
+            format!(
+                "It runs on {runtime}, a plugin runtime, which starts it and restarts it when \
+                 it stops. Check that {runtime} is running and connected, under Settings, \
+                 Plugins, Plugin runtimes; its own page there has this plugin's log."
+            )
         } else {
             "homeCore doesn't run this plugin itself, so it can't restart it. Start it where it \
              runs (another machine or a container) and read its log there."
@@ -654,6 +667,20 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("restarts"));
+
+        // Placed on a plugin runtime, it is not started by hand: its runtime
+        // is where to look.
+        p.on_runtime
+            .insert("plugin.roku".into(), "Node upstairs".into());
+        let h = health("plugin.roku", &p, now);
+        assert_eq!(h.problems[0].message, "Not connected to homeCore.");
+        let remedy = h.problems[0].remedy.as_deref().unwrap();
+        assert!(
+            remedy.starts_with("It runs on Node upstairs, a plugin runtime, which starts it"),
+            "{remedy}"
+        );
+        assert!(!remedy.contains("Start it where it runs"), "{remedy}");
+        p.on_runtime.clear();
 
         p.runs.insert("plugin.roku".into());
         let h = health("plugin.roku", &p, now);

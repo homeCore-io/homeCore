@@ -1067,6 +1067,7 @@ async fn main() -> Result<()> {
         alerts.clone(),
         plugin_commands.clone(),
         plugin_registry.clone(),
+        store.clone(),
         shutdown_rx.clone(),
     );
     plugin_health_watch::spawn_silence(

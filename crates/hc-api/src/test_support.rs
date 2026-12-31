@@ -33,7 +33,7 @@ pub fn throwaway_key() -> SigningKey {
     SigningKey::from_bytes(&seed)
 }
 
-fn admin() -> hc_auth::Claims {
+pub(crate) fn admin() -> hc_auth::Claims {
     let role = hc_auth::Role::Admin;
     hc_auth::Claims {
         sub: "kim".into(),
@@ -424,6 +424,20 @@ impl Lab {
         )
         .await
         .1
+    }
+
+    /// `GET /plugins/{id}`: one plugin's own record.
+    pub async fn plugin(&self, id: &str) -> (StatusCode, Value) {
+        answer(
+            crate::handlers::get_plugin(
+                State(self.state.clone()),
+                PluginsRead(admin()),
+                AxPath(id.to_string()),
+            )
+            .await
+            .into_response(),
+        )
+        .await
     }
 
     /// `PATCH /plugins/{id}`.

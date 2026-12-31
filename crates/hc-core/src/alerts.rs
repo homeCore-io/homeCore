@@ -141,6 +141,9 @@ pub struct PluginAlerts {
     /// The plugins homeCore runs itself (its `[[plugins]]`), so health can
     /// say whether homeCore restarts one or someone else has to.
     pub runs: std::collections::BTreeSet<String>,
+    /// Plugins placed on a plugin runtime, with that runtime's name: the
+    /// runtime starts and restarts those, so health says to look there.
+    pub on_runtime: BTreeMap<String, String>,
     /// Plugins refused something that isn't theirs lately, by plugin id: see
     /// [`refusals`].
     pub refused: BTreeMap<String, Refusal>,
@@ -491,6 +494,21 @@ impl AlertsHandle {
     /// The time rules changed: work the alerts out again now.
     pub fn rules_changed(&self) {
         self.wake.notify_one();
+    }
+
+    /// The plugins placed on a plugin runtime, each with its runtime's name.
+    /// Wakes the engine if it changed.
+    pub fn set_on_runtime(&self, on_runtime: BTreeMap<String, String>) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) if p.on_runtime != on_runtime => {
+                p.on_runtime = on_runtime;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
     }
 
     /// The plugins homeCore runs itself. Wakes the engine if it changed.

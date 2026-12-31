@@ -3346,6 +3346,14 @@ paths:
     get:
       operationId: listPlugins
       summary: List registered plugins and their status
+      description: |
+        A plugin placed on a plugin runtime is listed from the moment it is
+        placed (since core 0.3.26), with `status: "starting"` until it first
+        connects, so it can be looked at, let out of its folder or removed
+        before it has ever run; `GET /plugins/{id}` answers for it the same
+        way. When its runtime says it keeps exiting, its record carries a
+        `crash_loop` notice with its last output (the runtime's own record
+        carries the same as `crash_loop.<plugin_id>`).
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -8194,6 +8202,12 @@ paths:
         downloads the interpreter and checks its sha256, and the runtime
         re-checks only `x-hc-sha256`. Only an interpreter one of this runtime's
         own placements names is served. Authenticated by the runtime's secret.
+
+        The checked download is kept in `cache/runtime-downloads/` in the
+        home (since core 0.3.26) and handed over again while its sha256 is
+        still the one the index lists and the bytes still hash to it; engines
+        are kept the same way. A copy no placement has used for a week is
+        deleted.
       tags: [plugins]
       security:
         - bearerAuth: []

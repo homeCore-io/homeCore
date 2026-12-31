@@ -5209,14 +5209,17 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
         None => None,
     };
     let map = s.plugins.read().await;
+    // Placed on a runtime and never heard from: listed all the same, so it
+    // can be looked at, let out of its folder or removed.
+    let waiting = crate::plugin_runtime_handlers::placed_and_unheard(&s, &map);
     let list: Vec<_> = map
         .values()
+        .chain(waiting.iter())
         .map(|r| {
-            let mut seen = json!(crate::plugin_runtime_handlers::as_seen_placed(
-                r,
-                &hosted,
-                &hosted_contained
-            ));
+            let mut placed =
+                crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained);
+            crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut placed);
+            let mut seen = json!(placed);
             if let Some((p, mp)) = &publishers {
                 let publisher = p.publisher_of(&r.plugin_id);
                 seen["publisher_label"] = json!(if publisher.is_empty() {
@@ -5651,12 +5654,16 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
         .map(|p| (p.plugin_id.clone(), p))
         .collect();
     let map = s.plugins.read().await;
+    // Placed on a runtime and never heard from: listed all the same.
+    let waiting = crate::plugin_runtime_handlers::placed_and_unheard(&s, &map);
     let list: Vec<serde_json::Value> = map
         .values()
+        .chain(waiting.iter())
         .map(|r| {
-            let mut seen = json!(crate::PluginStatus::from(
-                &crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained)
-            ));
+            let mut as_placed =
+                crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained);
+            crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut as_placed);
+            let mut seen = json!(crate::PluginStatus::from(&as_placed));
             if let Some(source) = sources.get(&r.plugin_id) {
                 seen["source"] = json!(source);
             }
@@ -6038,6 +6045,7 @@ pub async fn deregister_plugin(
         Ok(Some(p)) => match s.store.plugin_runtimes().unplace(&p.runtime_id, &id) {
             Ok(gone) => {
                 crate::source_runtime::forget(&id);
+                crate::plugin_runtime_handlers::sweep_pinned(&s);
                 if let Some(ctx) = &s.plugin_install {
                     crate::plugin_icon::forget_placed_icons(&ctx.plugins_dir, &id);
                 }
@@ -7501,13 +7509,19 @@ pub async fn get_plugin(
         None => None,
     };
     let map = s.plugins.read().await;
-    match map.get(&id) {
+    // One placed on a runtime that has never connected has a page too.
+    let waiting = match map.get(&id) {
+        Some(_) => None,
+        None => crate::plugin_runtime_handlers::placed_and_unheard(&s, &map)
+            .into_iter()
+            .find(|r| r.plugin_id == id),
+    };
+    match map.get(&id).or(waiting.as_ref()) {
         Some(rec) => {
-            let mut seen = json!(crate::plugin_runtime_handlers::as_seen_placed(
-                rec,
-                &hosted,
-                &hosted_contained
-            ));
+            let mut placed =
+                crate::plugin_runtime_handlers::as_seen_placed(rec, &hosted, &hosted_contained);
+            crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut placed);
+            let mut seen = json!(placed);
             if let Some((p, mp)) = &publishers {
                 with_identity(&mut seen, &id, p, mp);
             }

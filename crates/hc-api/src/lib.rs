@@ -49,6 +49,7 @@ pub mod metrics;
 pub mod mode_definition_store;
 pub mod mosquitto_logins;
 pub mod mqtt_logins;
+pub mod pinned_cache;
 pub mod placement;
 pub mod plugin_access;
 pub mod plugin_config_store;

@@ -35,11 +35,33 @@ const EVERY: Duration = Duration::from_secs(10);
 /// The least time between two restarts of one plugin for being knocked off.
 const RESTART_EVERY: chrono::Duration = chrono::Duration::hours(1);
 
+/// Each plugin placed on a plugin runtime, with that runtime's name.
+fn on_runtime(store: &hc_state::StateStore) -> anyhow::Result<BTreeMap<String, String>> {
+    let runtimes = store.plugin_runtimes();
+    let names: HashMap<String, String> = runtimes
+        .list()?
+        .into_iter()
+        .map(|r| (r.runtime_id, r.name))
+        .collect();
+    Ok(runtimes
+        .all_placements()?
+        .into_iter()
+        .map(|p| {
+            let name = names
+                .get(&p.runtime_id)
+                .cloned()
+                .unwrap_or_else(|| "its runtime".into());
+            (p.plugin_id, name)
+        })
+        .collect())
+}
+
 pub fn spawn(
     knocked: KnockedOff,
     alerts: AlertsHandle,
     commands: PluginCommandChannels,
     plugins: Arc<RwLock<HashMap<String, PluginRecord>>>,
+    store: hc_state::StateStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -79,6 +101,16 @@ pub fn spawn(
                     .collect()
             };
             alerts.set_runs(running.keys().cloned().collect());
+            match on_runtime(&store) {
+                Ok(placed) => alerts.set_on_runtime(placed),
+                Err(e) => warn!(
+                    error = %e,
+                    "Could not read what is placed on the plugin runtimes ({e}), so a placed \
+                     plugin that is not connected may be told to start by hand this time. It \
+                     is read again in {} seconds",
+                    EVERY.as_secs()
+                ),
+            }
             for id in to_restart(&recent, &restarted, now, |id| running.contains_key(id)) {
                 let Some(tx) = running.get(&id) else {
                     continue;

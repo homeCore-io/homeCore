@@ -1150,6 +1150,206 @@ async fn fetch(lab: &Lab, runtime: &str, secret: &str) -> (StatusCode, Vec<u8>) 
     (status, body.to_vec())
 }
 
+/// A plugin placed on a runtime is in the list and has a record before it
+/// has ever connected, and carries what its runtime says of it.
+#[tokio::test]
+async fn a_placed_plugin_that_never_connected_is_listed_and_says_why_it_is_not_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = lab(dir.path()).await;
+    let rt = lab
+        .runtime_said("Node upstairs", "node", "glibc_2_28", ARCH)
+        .await;
+    let v1 = Lab::version("1.0.0", vec![node_art(&lab, "1.0.0", "")], json!({}));
+    publish_thing(&lab, vec![v1]).await;
+    let (status, placed) = lab.install(install_body(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{placed}");
+
+    let one = |list: Value| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["plugin_id"] == "plugin.thing")
+            .cloned()
+    };
+    let polled = crate::handlers::list_plugin_status(
+        State(lab.state.clone()),
+        crate::auth_middleware::PluginsRead(crate::test_support::admin()),
+    )
+    .await
+    .into_response();
+    let polled = axum::body::to_bytes(polled.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let polled = one(serde_json::from_slice(&polled).unwrap())
+        .expect("in the list a page polls, before it ever connected");
+    assert_eq!(polled["status"], "starting");
+    assert_eq!(polled["runtime"]["name"], "Node upstairs");
+    let seen = one(lab.plugins().await).expect("listed before it ever connected");
+    assert_eq!(seen["status"], "starting");
+    assert_eq!(seen["managed"], false);
+    assert_eq!(seen["version"], "1.0.0");
+    assert_eq!(seen["source"], "community");
+    assert_eq!(seen["contained"], true);
+    assert_eq!(seen["runtime"]["name"], "Node upstairs");
+    assert_eq!(seen["notices"], json!([]));
+
+    // Its own record, as its page asks for it.
+    let get = || lab.plugin("plugin.thing");
+    let (status, page) = get().await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["runtime"]["id"], rt);
+    // It can be let out of its folder before it has run.
+    let (status, said) = lab
+        .patch("plugin.thing", json!({ "contained": false }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(get().await.1["contained"], false);
+
+    // Its runtime says it keeps exiting: said on the plugin too.
+    let runtime_plugin = lab
+        .state
+        .store
+        .plugin_runtimes()
+        .get(&rt)
+        .unwrap()
+        .unwrap()
+        .plugin_id;
+    lab.registered(&runtime_plugin).await;
+    lab.state
+        .plugins
+        .write()
+        .await
+        .get_mut(&runtime_plugin)
+        .unwrap()
+        .notices
+        .push(
+            hc_types::PluginNotice::error(
+                "crash_loop.plugin.thing",
+                "plugin.thing keeps exiting and is being restarted. Last output: boom",
+            )
+            .with_remedy("Check its settings."),
+        );
+    let (_, page) = get().await;
+    assert_eq!(page["notices"][0]["code"], "crash_loop");
+    assert_eq!(
+        page["notices"][0]["message"],
+        "plugin.thing keeps exiting and is being restarted. Last output: boom"
+    );
+    assert_eq!(
+        one(lab.plugins().await).unwrap()["notices"][0]["code"],
+        "crash_loop"
+    );
+
+    // And it can be removed without ever having run.
+    let (status, said) = lab.uninstall("plugin.thing").await;
+    assert!(status.is_success(), "{said}");
+    assert!(one(lab.plugins().await).is_none());
+    assert_eq!(get().await.0, StatusCode::NOT_FOUND);
+}
+
+/// The interpreter a runtime is handed is downloaded and checked once, kept,
+/// and handed over again from the copy, which outlives an uninstall for a while.
+#[tokio::test]
+async fn an_interpreter_is_kept_for_the_next_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = lab(dir.path()).await;
+    let key = lab.add_runtime("Node", "node").await;
+    crate::plugin_runtimes::change_record(
+        &lab.state.store.plugin_runtimes(),
+        &key.runtime_id,
+        |r| {
+            r.abi = "glibc_2_28".into();
+            r.arch = Some(ARCH.into());
+            r.host_version = Some("0.2.13".into());
+        },
+    )
+    .unwrap();
+    let v1 = Lab::version("1.0.0", vec![node_art(&lab, "1.0.0", "")], json!({}));
+    publish_thing(&lab, vec![v1]).await;
+    let (status, placed) = lab.install(install_body(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{placed}");
+
+    let interpreter = || async {
+        let res = crate::plugin_runtime_handlers::get_placement_interpreter(
+            State(lab.state.clone()),
+            AxPath((key.runtime_id.clone(), "node".into(), "26.13.1".into())),
+            key_header(&key.secret),
+        )
+        .await
+        .into_response();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    };
+    let kept = dir.path().join("cache").join("runtime-downloads");
+    let (status, first) = interpreter().await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&first)
+    );
+    let files = || -> Vec<String> {
+        std::fs::read_dir(&kept)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(files().len(), 1, "{:?}", files());
+    assert!(
+        files()[0].starts_with(&format!("interpreter-node-26.13.1-{ARCH}.")),
+        "{:?}",
+        files()
+    );
+
+    // The registry's own file gone: the copy is what is handed over.
+    let listed = dir
+        .path()
+        .join("registry")
+        .join(format!("node-26.13.1-{ARCH}.tar.zst"));
+    let original = std::fs::read(&listed).unwrap();
+    std::fs::remove_file(&listed).unwrap();
+    let (status, again) = interpreter().await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&again)
+    );
+    assert_eq!(again, first);
+
+    // A copy changed on disk is not handed over: downloaded and checked again.
+    std::fs::write(kept.join(&files()[0]), b"not the interpreter").unwrap();
+    std::fs::write(&listed, &original).unwrap();
+    let (status, fresh) = interpreter().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fresh, first);
+    assert_eq!(files().len(), 1);
+
+    // Uninstalled, nothing uses it: the copy stays for the next install, and
+    // goes once it has been unused for a week.
+    let (status, said) = lab.uninstall("plugin.thing").await;
+    assert!(status.is_success(), "{said}");
+    assert_eq!(files().len(), 1);
+    std::fs::File::options()
+        .write(true)
+        .open(kept.join(&files()[0]))
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::now()
+                - crate::pinned_cache::KEPT_UNUSED_FOR
+                - std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    crate::plugin_runtime_handlers::sweep_pinned(&lab.state);
+    assert_eq!(files(), Vec::<String>::new());
+}
+
 /// A Node.js package is the same file on every CPU, and a source lists it
 /// once for each. The runtime is handed it whichever entry comes first.
 #[tokio::test]
