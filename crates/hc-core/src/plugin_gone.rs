@@ -63,10 +63,14 @@ async fn went_offline(bus: &EventBus, store: &StateStore, plugin_id: &str, marke
         }
     };
     let mut done = Vec::new();
-    for d in devices
+    // A plugin that is stopped marks its devices offline itself on the way
+    // out, so some are often done already by the time this runs.
+    let its: Vec<_> = devices
         .into_iter()
-        .filter(|d| d.plugin_id == plugin_id && d.available)
-    {
+        .filter(|d| d.plugin_id == plugin_id)
+        .collect();
+    let all = its.len();
+    for d in its.into_iter().filter(|d| d.available) {
         // Only this is changed, on the record as it stands now: a report
         // arriving meanwhile is not written over.
         match store
@@ -89,7 +93,7 @@ async fn went_offline(bus: &EventBus, store: &StateStore, plugin_id: &str, marke
         done.push((d.device_id, d.last_seen));
     }
     if !done.is_empty() {
-        info!(plugin_id, devices = done.len(), "Plugin {plugin_id} went offline without saying so for its devices; marked its {} online devices unavailable. They come back when the plugin does", done.len());
+        info!(plugin_id, devices = done.len(), of = all, "Plugin {plugin_id} went offline before it had marked every device of its own offline; marked the {} of its {all} still shown online as unavailable. They come back when the plugin does", done.len());
         marked.insert(plugin_id.to_string(), done);
     }
 }
