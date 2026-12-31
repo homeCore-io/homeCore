@@ -134,6 +134,13 @@ pub struct PlacementRecord {
     /// homeCore's own registry, whose package says for itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<PlacedAsks>,
+    /// Who turned its containment off, while it is off: its page says so.
+    /// Empty while it is contained, and for one never contained.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_by: String,
+    /// When they did (RFC 3339). Empty with `uncontained_by`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_at: String,
 }
 
 /// What a placed plugin may have beyond its own folder when it runs contained.
@@ -416,6 +423,8 @@ mod tests {
             source: String::new(),
             publisher: String::new(),
             asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         }
     }
 

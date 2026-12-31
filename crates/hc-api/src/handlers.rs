@@ -5248,6 +5248,11 @@ fn with_placement(
         seen["publisher"] = json!(p.publisher);
         seen["asks"] = json!(p.asks);
     }
+    // Who turned its containment off and when, while it is off.
+    if !p.uncontained_by.is_empty() {
+        seen["uncontained_by"] = json!(p.uncontained_by);
+        seen["uncontained_at"] = json!(p.uncontained_at);
+    }
 }
 
 /// Which package a plugin runs (`plugin.zwave` for `plugin.zwave-2`, its own
@@ -8019,7 +8024,9 @@ async fn set_plugin_contained(
     }
     let Some(before) = mp.record(id) else {
         // One placed on a plugin runtime: its runtime contains it.
-        return match crate::plugin_runtime_handlers::set_placement_contained(s, id, contained) {
+        let by = audit::entry_from_claims(claims, "").actor_label;
+        return match crate::plugin_runtime_handlers::set_placement_contained(s, id, contained, &by)
+        {
             Ok(Some(was)) => {
                 if was != contained {
                     note_contained_change(s, claims, id, contained, "on its plugin runtime").await;
@@ -15023,6 +15030,8 @@ mod containment_tests {
             source: String::new(),
             publisher: String::new(),
             asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         })
         .unwrap();
         s.plugins.write().await.insert(
@@ -15067,6 +15076,28 @@ mod containment_tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{body}");
-        assert!(!rts.placement_of("plugin.mcp").unwrap().unwrap().contained);
+        let off = rts.placement_of("plugin.mcp").unwrap().unwrap();
+        assert!(!off.contained);
+        // Who turned it off is kept, and the plugin's record says so.
+        assert!(!off.uncontained_by.is_empty(), "{off:?}");
+        assert!(!off.uncontained_at.is_empty(), "{off:?}");
+        let (_, one) = call(&app, &admin, "GET", "/api/v1/plugins/plugin.mcp", None).await;
+        assert_eq!(one["uncontained_by"], json!(off.uncontained_by), "{one}");
+        assert_eq!(one["uncontained_at"], json!(off.uncontained_at), "{one}");
+
+        // Contained again, nobody is named.
+        let (st, body) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.mcp",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let on = rts.placement_of("plugin.mcp").unwrap().unwrap();
+        assert!(on.contained && on.uncontained_by.is_empty() && on.uncontained_at.is_empty());
+        let (_, one) = call(&app, &admin, "GET", "/api/v1/plugins/plugin.mcp", None).await;
+        assert!(one.get("uncontained_by").is_none(), "{one}");
     }
 }

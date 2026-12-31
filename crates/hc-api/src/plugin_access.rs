@@ -884,6 +884,8 @@ mod tests {
             source: String::new(),
             publisher: String::new(),
             asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         })
         .unwrap();
         let g = grant_api_access(&store, "plugin.mcp", &["devices:read".into()], LOCAL, true)

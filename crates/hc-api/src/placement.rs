@@ -294,6 +294,8 @@ mod tests {
             source: String::new(),
             publisher: String::new(),
             asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         }
     }
 

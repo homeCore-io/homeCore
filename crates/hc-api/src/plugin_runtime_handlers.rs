@@ -135,6 +135,7 @@ pub fn set_placement_contained(
     state: &AppState,
     plugin_id: &str,
     contained: bool,
+    by: &str,
 ) -> anyhow::Result<Option<bool>> {
     let Some(mut placed) = store(state).placement_of(plugin_id)? else {
         return Ok(None);
@@ -142,6 +143,15 @@ pub fn set_placement_contained(
     let before = placed.contained;
     if before != contained {
         placed.contained = contained;
+        // Who turned it off is kept while it is off, and forgotten when it
+        // is back on.
+        if contained {
+            placed.uncontained_by.clear();
+            placed.uncontained_at.clear();
+        } else {
+            placed.uncontained_by = by.to_string();
+            placed.uncontained_at = Utc::now().to_rfc3339();
+        }
         store(state).place(&placed)?;
         nudge_runtime(state, &placed.runtime_id);
     }
@@ -812,9 +822,13 @@ pub fn place_on_runtime(
     // An update, or a move to another runtime, runs as it did before: an
     // admin's choice to contain it is not undone by either.
     // A first placement from a store runs contained: it is not homeCore's own.
-    let contained = match store(state).placement_of(plugin_id) {
-        Ok(Some(before)) => before.contained,
-        Ok(None) => from.is_some(),
+    let (contained, uncontained_by, uncontained_at) = match store(state).placement_of(plugin_id) {
+        Ok(Some(before)) => (
+            before.contained,
+            before.uncontained_by,
+            before.uncontained_at,
+        ),
+        Ok(None) => (from.is_some(), String::new(), String::new()),
         Err(e) => anyhow::bail!(
             "could not read whether {plugin_id} runs contained, so it was not placed: {e}"
         ),
@@ -850,6 +864,8 @@ pub fn place_on_runtime(
         source: from.map(|f| f.source.clone()).unwrap_or_default(),
         publisher: from.map(|f| f.publisher.clone()).unwrap_or_default(),
         asks: from.map(|f| f.asks.clone()),
+        uncontained_by,
+        uncontained_at,
     })?;
     // What its runtime said of the run before no longer holds.
     crate::store_runtime::forget(plugin_id);
@@ -2195,6 +2211,8 @@ mod interpreter_tests {
             source: String::new(),
             publisher: String::new(),
             asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         }
     }
 

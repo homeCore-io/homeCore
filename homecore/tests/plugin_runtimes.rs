@@ -399,6 +399,8 @@ async fn a_placed_plugins_config_is_cores_file_redacted_and_written_in_place() {
                 source: String::new(),
                 publisher: String::new(),
                 asks: None,
+                uncontained_by: String::new(),
+                uncontained_at: String::new(),
             })
             .unwrap();
     })
