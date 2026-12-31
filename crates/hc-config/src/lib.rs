@@ -87,6 +87,9 @@ pub struct AppConfig {
     pub metrics: MetricsSection,
     #[serde(default)]
     pub registry: RegistrySection,
+    /// `[[stores]]`: other plugin stores, beside homeCore's own registry.
+    #[serde(default)]
+    pub stores: Vec<StoreSection>,
     #[serde(default)]
     pub plugin_runtimes: PluginRuntimesSection,
 }
@@ -102,6 +105,26 @@ pub struct RegistrySection {
     /// Base64-encoded ed25519 public key that signs the index.
     #[serde(default)]
     pub public_key: Option<String>,
+}
+
+/// `[[stores]]`: a plugin store beside homeCore's own registry, written here
+/// in place of adding it in Settings, Plugins, Stores. A store is a signed
+/// list of plugins at an https address. homeCore does not review what a
+/// store lists. One written here is changed here, not in the app.
+#[derive(Deserialize, Clone)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StoreSection {
+    /// The store's address (https), or that of its `index.json`.
+    pub url: String,
+    /// The name it is shown by. Absent: the one the store gives itself.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The store's key (base64 of 32 bytes, as its `pubkey.txt`). Only a
+    /// list signed with it is used.
+    pub public_key: String,
+    /// Off: nothing from it is listed or installed.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// `[plugin_runtimes]` — container-hosted plugins written in other languages.

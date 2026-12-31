@@ -306,6 +306,11 @@ pub fn describe_publisher(p: &str) -> String {
         "declared" => "homecore.toml (by hand)".into(),
         "runtime" => "homeCore, on a plugin runtime".into(),
         "runtime-host" => "homeCore (a plugin runtime)".into(),
+        // A store's plugin: `<store id>:<who the store says published it>`.
+        pinned if pinned.contains(':') => {
+            let (store, who) = pinned.split_once(':').unwrap_or((pinned, ""));
+            format!("the store `{store}` ({who})")
+        }
         key => format!("homeCore (registry key `{key}`)"),
     }
 }

@@ -2030,6 +2030,37 @@ async fn main() -> Result<()> {
         _ => app_state,
     };
 
+    // The other plugin stores: the ones an admin added, and homecore.toml's.
+    let app_state = match app_state.plugin_install.clone() {
+        Some(install) => {
+            let declared: Vec<hc_api::stores::DeclaredStore> = config
+                .stores
+                .iter()
+                .map(|st| hc_api::stores::DeclaredStore {
+                    url: st.url.clone(),
+                    name: st.name.clone(),
+                    public_key: st.public_key.clone(),
+                    enabled: st.enabled,
+                })
+                .collect();
+            let stores = std::sync::Arc::new(hc_api::stores::Stores::open(
+                &install.config_plugins_dir,
+                &declared,
+            ));
+            let ids = stores.ids();
+            if !ids.is_empty() {
+                info!(
+                    stores = ?ids,
+                    "Plugin stores beside homeCore's own: {}. Their plugins are listed in the                      Catalog as not reviewed by homeCore, each checked against its store's                      pinned key",
+                    ids.join(", ")
+                );
+            }
+            app_state.with_stores(stores)
+        }
+        None => app_state,
+    };
+    hc_api::stores::spawn_refresher(app_state.clone());
+
     // Sessions ended before a restart stay ended.
     app_state.load_ended_sessions().await;
     hc_api::backup::spawn_schedule(app_state.clone());

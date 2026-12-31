@@ -1358,6 +1358,33 @@ carries `containment_pending: true` until the plugin has started again and
   `homeCore-io/registry` with the plugin's repository and a release whose
   assets hold the artifact. Anyone can run a registry of their own: point
   `[registry] url` and `public_key` at it.
+- **Listed in another store.** A plugin does not have to be in homeCore's
+  registry. A *store* is a signed list in the registry's format with a
+  `store` block, at an https address; homeCore's community store
+  (`store.homecore.io`, repo `homeCore-io/community-store`) is one, and its
+  `CONTRIBUTING.md` says how to list a plugin there. What homeCore holds a
+  store's plugin to, so build for it:
+  - It is installed **contained** (see "Running contained") and runs on
+    homeCore's own computer: publish a native package for each platform. A
+    version with no package for the house's platform is not offered there.
+  - Its id is `plugin.` and a name of `a-z`, `0-9`, `-` and `_`, not ending
+    in `-<number>` (that is how homeCore names a second copy), and not an id
+    homeCore's own registry lists: that one wins and yours is hidden.
+  - The index lists what each version asks for (`asks`: `devices`, `listen`),
+    and the person installing is shown it. A package whose `plugin.toml`
+    asks for more than its listing said is refused. Absent means nothing.
+  - Packages are fetched over https from the hosts the store allows
+    (`store.artifact_hosts`; without it `github.com` and the store's own
+    host) and held to the `sha256` in the signed index.
+  - The install is pinned to the store and the publisher the store names
+    (`community:<owner>/<repo>`). An update must come from the same store
+    and publisher; from anywhere else it is refused, and the plugin has to
+    be removed first.
+  - A store can withdraw a version or the whole plugin (`withdrawn`:
+    `reason`, `date`). Houses that have it are told the reason; homeCore
+    neither stops nor removes it, and installs it nowhere new.
+  - The icon is carried the registry's way: `icon` and `icon_dark` on the
+    entry, the file beside the index under `icons/`.
 - A core release that changes plugins tags them on the same commit, and gets
   its entry in `homeCore-io.github.io/docs/release-notes.md`, written for the
   people running a house.
@@ -1365,6 +1392,60 @@ carries `containment_pending: true` until the plugin has started again and
   an older app shows generic screens; a plugin built on an older SDK can still
   offer newer slots (the SDKs pass slots through). Say in the release notes when
   things must be updated together.
+
+### Stores, for whoever runs the house
+
+The Catalog lists homeCore's own registry and every **store** an admin added
+in **Settings › Plugins › Stores** (or wrote in `homecore.toml`, below).
+homeCore's own store is always there and cannot be removed. No other store is
+added until an admin adds it, the community store included.
+
+- **Adding one.** Paste the store's address (https). homeCore reads the list,
+  its signature and the key published beside it, and shows the store's name,
+  who runs it, its rules and the **fingerprint of its key**. Confirming pins
+  that key: from then on only a list signed with it is used. homeCore does
+  not run a store and has not looked at what is in it; add one only if you
+  trust who runs it.
+- **A store that changes its key** is refused, with a notice on the Stores
+  page, until an admin confirms the new fingerprint there. Do that only if
+  whoever runs the store says the key changed.
+- **What the Catalog says.** Every card names its store. Plugins from other
+  stores are marked as not reviewed by homeCore, with their author, whether
+  the source is open, and the license. When two sources list one id,
+  homeCore's own wins; between two stores, the one added first.
+- **Installing** a plugin from another store shows where it comes from and
+  what it can do, and asks once. It is kept to its own folder (contained),
+  but it can reach your network and the internet: homeCore cannot limit where
+  a plugin connects. Updates are never automatic.
+- **Withdrawn.** When a store withdraws a plugin or the version you run, the
+  plugin shows a notice with the store's reason. homeCore does not stop or
+  remove it; that is yours to decide.
+- **Turning a store off or removing it** keeps its plugins installed and
+  running. They get no updates and say so. Adding the same store again (the
+  same key) brings the updates back.
+- **A store that fails** (unreachable, a list that is not signed by its key,
+  one older than the last, or none accepted for three days) says so on the
+  Stores page and in the log, keeps showing its last good list, and never
+  hides the other stores. A list older than the last one accepted is
+  refused; if the store really took something back, **Accept its list as it
+  is** on the Stores page takes it.
+- **Backups** carry the stores and the key each is pinned to
+  (`config/plugins/stores.json`).
+
+In `homecore.toml`, for a house set up from files. One written here is
+changed here, not in the app:
+
+```toml
+[[stores]]
+url        = "https://plugins.example.net/index.json"
+name       = "Sam's plugins"          # optional: the store's own name otherwise
+public_key = "<base64 of the store's pubkey.txt>"
+enabled    = true
+```
+
+The API is `GET/POST /stores`, `POST /stores/preview`,
+`PATCH/DELETE /stores/{id}` and `POST /stores/{id}/refresh`, admin only and
+audited (`docs/openapi.yaml`).
 
 ## 11. Other languages
 

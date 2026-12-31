@@ -367,6 +367,10 @@ pub fn installed_icon_path(
 pub struct IconQuery {
     #[serde(default)]
     pub theme: Option<String>,
+    /// For a Catalog icon: the store that lists the plugin. Absent means
+    /// homeCore's own registry.
+    #[serde(default)]
+    pub store: Option<String>,
 }
 
 impl IconQuery {
@@ -457,6 +461,33 @@ pub async fn get_catalog_icon(
     Query(q): Query<IconQuery>,
     asked: HeaderMap,
 ) -> Response {
+    // A store's plugin: its icon comes from that store, by the same path.
+    if let Some(store) = q
+        .store
+        .as_deref()
+        .filter(|st| !st.is_empty() && *st != crate::stores::OFFICIAL_ID)
+    {
+        let Some((client, light, dark)) = s
+            .stores
+            .as_ref()
+            .and_then(|stores| stores.icons_of(store, &id))
+        else {
+            return no_icon("that store lists no such plugin");
+        };
+        let Some(icon) = dark.filter(|_| q.dark()).or(light) else {
+            return no_icon("the store lists no icon for that plugin");
+        };
+        let cache_dir = s
+            .plugin_install
+            .as_ref()
+            .and_then(|ctx| icon_cache_dir(&ctx.plugins_dir));
+        return match catalog_icon(&client, &id, &icon, cache_dir.as_deref()).await {
+            Some((kind, bytes)) => {
+                icon_response(bytes, kind, &icon.sha256.to_ascii_lowercase(), &asked)
+            }
+            None => no_icon("that plugin's icon can't be shown"),
+        };
+    }
     let Some(reg) = &s.registry else {
         return no_icon("no plugin registry is configured");
     };
@@ -929,6 +960,7 @@ mod tests {
             UrlPath(id.to_string()),
             Query(IconQuery {
                 theme: theme.map(str::to_string),
+                store: None,
             }),
             asked,
         )
@@ -942,6 +974,7 @@ mod tests {
             UrlPath(id.to_string()),
             Query(IconQuery {
                 theme: theme.map(str::to_string),
+                store: None,
             }),
             HeaderMap::new(),
         )

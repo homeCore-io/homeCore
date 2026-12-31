@@ -64,6 +64,7 @@ pub mod registry;
 pub mod room_lights_handlers;
 pub mod rotation_handlers;
 pub mod rule_file_store;
+pub mod stores;
 pub mod streaming;
 pub mod topic_access;
 pub mod ws;
@@ -222,6 +223,12 @@ pub struct PluginAsks {
 /// The notice homeCore puts on a contained plugin it could not contain, and
 /// so did not start.
 pub const CANNOT_CONTAIN: &str = "cannot_contain";
+
+/// Whether a notice on a running plugin is one homeCore itself put there,
+/// which the plugin's own report of itself must not wipe.
+fn core_notice(code: &str) -> bool {
+    code == plugin_layout::NOT_MOVED || code == stores::WITHDRAWN || code == stores::STORE_GONE
+}
 
 /// The volatile half of a [`PluginRecord`] — everything a live view needs to
 /// stay current, and nothing that never changes.
@@ -484,6 +491,8 @@ pub struct AppState {
     /// Client for the remote signed plugin registry. `None` when `[registry]`
     /// isn't configured (browse/registry-install then return 503).
     pub registry: Option<Arc<registry::RegistryClient>>,
+    /// The other plugin stores an admin added, and their pinned keys.
+    pub stores: Option<Arc<stores::Stores>>,
     /// Policy for who may enroll as a plugin runtime. Carried on state rather
     /// than read per-request so the gate cannot drift from what the
     /// Configuration screen shows. The records themselves live in `store`.
@@ -723,11 +732,11 @@ pub fn spawn_plugin_registry_listener(
                     let cores: Vec<_> = rec
                         .notices
                         .iter()
-                        .filter(|n| n.code == plugin_layout::NOT_MOVED)
+                        .filter(|n| core_notice(&n.code))
                         .cloned()
                         .collect();
                     rec.notices = notices;
-                    rec.notices.retain(|n| n.code != plugin_layout::NOT_MOVED);
+                    rec.notices.retain(|n| !core_notice(&n.code));
                     rec.notices.extend(cores);
                     if let Some(v) = version {
                         rec.version = Some(v);
@@ -1075,6 +1084,7 @@ impl AppState {
             mqtt_takeover: None,
             plugin_spawn: None,
             registry: None,
+            stores: None,
             management_rpc: None,
             log_level_handle: None,
             homecore_version: env!("CARGO_PKG_VERSION"),
@@ -1381,6 +1391,11 @@ impl AppState {
 
     pub fn with_registry(mut self, client: Arc<registry::RegistryClient>) -> Self {
         self.registry = Some(client);
+        self
+    }
+
+    pub fn with_stores(mut self, stores: Arc<stores::Stores>) -> Self {
+        self.stores = Some(stores);
         self
     }
 
@@ -1848,6 +1863,13 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/plugin-runtimes/{id}/reset",
             post(plugin_runtime_handlers::reset_runtime),
         )
+        .route("/stores", get(stores::list_stores).post(stores::add_store))
+        .route("/stores/preview", post(stores::preview_store))
+        .route(
+            "/stores/{id}",
+            patch(stores::patch_store).delete(stores::delete_store),
+        )
+        .route("/stores/{id}/refresh", post(stores::refresh_store))
         .route("/registry/plugins", get(handlers::browse_registry))
         .route("/registry/plugins/{id}", get(handlers::get_registry_plugin))
         .route(
