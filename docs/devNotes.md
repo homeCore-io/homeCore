@@ -7514,7 +7514,7 @@ Core downloads the artifact, verifies it against the public key in its
 (staged then atomically renamed, so a live upgrade does not hit ETXTBSY, and
 previous versions are kept for rollback), seeds
 `plugins/<id>/data/config/<id>.toml` with generated MQTT credentials (the
-plugin's own folder since 0.3.25; `config/plugins/<id>.toml` before, and
+plugin's own folder since 0.3.26; `config/plugins/<id>.toml` before, and
 still for a plugin placed on a runtime), and records the
 install in `config/plugins/managed.toml`. `PluginManager` then runs it as a
 supervised child process with exponential backoff.

@@ -244,7 +244,7 @@ impl ManagedPluginStore {
                 "The record of which plugins run contained ({}) can't be used: {why}. \
                  homeCore goes by the list of installed plugins ({}) alone at this start, \
                  and writes the record anew from it. If homeCore ran as a version before \
-                 0.3.25 since it was last right, check each uploaded plugin's containment \
+                 0.3.26 since it was last right, check each uploaded plugin's containment \
                  on its page",
                 self.containment_path().display(),
                 self.path.display()
@@ -255,7 +255,7 @@ impl ManagedPluginStore {
                 plugin_id = %id,
                 "{id} is kept contained: the list of installed plugins ({}) says it {}, and \
                  the record of containment choices ({}) says it {}. The two differ after \
-                 homeCore ran as a version before 0.3.25 (which drops the choice from the \
+                 homeCore ran as a version before 0.3.26 (which drops the choice from the \
                  list) or after a backup was restored. When they differ the plugin runs \
                  contained; an admin can turn that off on its page",
                 self.path.display(),

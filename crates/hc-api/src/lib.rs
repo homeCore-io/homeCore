@@ -189,7 +189,7 @@ pub struct PluginRecord {
     pub installed_version: Option<String>,
     /// Whether homeCore keeps it to its own folder when it runs
     /// (`hc-sandbox`): on by default for a package that is not homeCore's
-    /// own, and an admin's to turn off. Since core 0.3.25.
+    /// own, and an admin's to turn off. Since core 0.3.26.
     #[serde(default)]
     pub contained: bool,
     /// What is in force for the run that last started, on this machine's

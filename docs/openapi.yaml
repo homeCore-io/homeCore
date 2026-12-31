@@ -3570,7 +3570,7 @@ paths:
             or `homecore`: homeCore's own registry. A store's icon goes the
             same way: fetched by homeCore from beside the store's index,
             held to the size and sha256 in the signed index, checked, cached.
-            Since 0.3.25.
+            Since 0.3.26.
           schema: { type: string }
       responses:
         "200":
@@ -3665,7 +3665,7 @@ paths:
         package the registry marks `single_instance` gets no copy (409).
         `GET /plugins` gives each plugin's `package` and `display_name`.
 
-        Since core 0.3.25 a package that is not from homeCore's registry (an
+        Since core 0.3.26 a package that is not from homeCore's registry (an
         uploaded one) is installed **contained**: when it runs it is kept to
         its own folder, and may listen only on the TCP ports and open only
         the devices its `plugin.toml` asks for (`listen`, `devices`; a
@@ -3674,7 +3674,7 @@ paths:
         publisher keeps the choice an admin made with `PATCH /plugins/{id}`.
         Packages from the registry are not contained.
 
-        **From another store** (core 0.3.25): `{id, store}` installs the
+        **From another store** (core 0.3.26): `{id, store}` installs the
         plugin `id` from the store `store` (`GET /stores`). It needs
         `accept_risk: true`; without it the answer is 409
         `risk_not_accepted` with `risk`: the `statement` to show the person
@@ -3739,13 +3739,13 @@ paths:
                   description: |
                     Install `id` from this store (its id in `GET /stores`)
                     and not from homeCore's own registry. Needs
-                    `accept_risk`. Since 0.3.25.
+                    `accept_risk`. Since 0.3.26.
                 accept_risk:
                   type: boolean
                   default: false
                   description: |
                     The person installing was shown the risk statement of a
-                    plugin from another store and agreed. Since 0.3.25.
+                    plugin from another store and agreed. Since 0.3.26.
                 path:
                   type: string
                   description: A local artifact to install instead of a registry one.
@@ -3940,7 +3940,7 @@ paths:
         size to show.
 
         `store`, `reviewed`, `hidden`, `stores` and `platform` since core
-        0.3.25.
+        0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3988,7 +3988,7 @@ paths:
         - name: store
           in: query
           required: false
-          description: The store to look in (`store.id`). Absent, the entry the Catalog shows. Since 0.3.25.
+          description: The store to look in (`store.id`). Absent, the entry the Catalog shows. Since 0.3.26.
           schema: { type: string }
       responses:
         "200":
@@ -4032,7 +4032,7 @@ paths:
 
         `suggested` offers homeCore's community store while it is not added.
 
-        Admin only. Added in core 0.3.25.
+        Admin only. Added in core 0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -4063,7 +4063,7 @@ paths:
         `already_added`, 422 `bad_url`, 502 when the store can't be read or
         its list is not signed by its key. Audited (`store.added`).
 
-        Admin only. Added in core 0.3.25.
+        Admin only. Added in core 0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -4105,7 +4105,7 @@ paths:
         most. Show the admin the fingerprint and the statement, then
         `POST /stores` with that fingerprint. Audited (`store.previewed`).
 
-        Admin only. Added in core 0.3.25.
+        Admin only. Added in core 0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -4146,7 +4146,7 @@ paths:
         another. 409 for homeCore's own store (`official`) and for one
         written in `homecore.toml` (`declared`). Audited.
 
-        Admin only. Added in core 0.3.25.
+        Admin only. Added in core 0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -4188,7 +4188,7 @@ paths:
         own store and for one written in `homecore.toml`. Audited
         (`store.removed`).
 
-        Admin only. Added in core 0.3.25.
+        Admin only. Added in core 0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -4221,7 +4221,7 @@ paths:
         gone): an admin's word that the store took it away on purpose.
         Audited (`store.refreshed`).
 
-        Admin only. Added in core 0.3.25.
+        Admin only. Added in core 0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -4327,7 +4327,7 @@ paths:
 
         Both changes are written to the audit log.
 
-        `contained` (since core 0.3.25) turns containment on or off for a
+        `contained` (since core 0.3.26) turns containment on or off for a
         plugin homeCore installed or placed on a plugin runtime, and is an
         admin's alone (403 for anyone else, whatever their scopes). A
         contained plugin is kept to its own folder
@@ -4379,7 +4379,7 @@ paths:
                   description: |
                     Run it kept to its own folder (`true`) or with everything
                     homeCore's user can reach (`false`). Admin only; restarts
-                    a running plugin. Since core 0.3.25.
+                    a running plugin. Since core 0.3.26.
       responses:
         "200":
           description: The updated plugin record
@@ -8112,7 +8112,7 @@ paths:
                             From a store, not homeCore's registry. The runtime
                             then unpacks it strictly, runs it only on the
                             interpreter named here, and allows it `asks` and
-                            nothing its own package says. Since core 0.3.25.
+                            nothing its own package says. Since core 0.3.26.
                         asks:
                           type: [object, "null"]
                           description: What a store's plugin may have beyond its folder, from the store's signed index.
@@ -8132,7 +8132,7 @@ paths:
         last report in memory and shows it on each placed plugin
         (`contained`, `containment`, a `cannot_contain` notice). Entries for
         plugins not placed on this runtime are ignored. Authenticated by the
-        runtime's own secret. Since core 0.3.25; a runtime that gets 404 or
+        runtime's own secret. Since core 0.3.26; a runtime that gets 404 or
         405 from an older homeCore stops sending.
       tags: [plugins]
       security:
@@ -11386,7 +11386,7 @@ paths:
         - `rules/*.ron` (and legacy `*.toml`)
         - `config/plugins/*.toml` — each plugin's settings and
           `managed.toml`. An installed plugin's settings are in its own
-          folder (`plugins/<id>/data/config/<id>.toml`, since core 0.3.25)
+          folder (`plugins/<id>/data/config/<id>.toml`, since core 0.3.26)
           and are carried under this same name, so an archive restores onto
           a house of either layout. `config/plugins/containment.json` (which
           plugins run contained) too
@@ -11394,12 +11394,12 @@ paths:
           (`plugins/<id>/data/`): its device list and saved files, beside its
           settings or elsewhere in it. Not its `logs/`, its `tmp/`, or the
           files its package names as caches (`cache` in `plugin.toml`).
-          Since core 0.3.25; an older homeCore skips these on restore
+          Since core 0.3.26; an older homeCore skips these on restore
         - `plugin-beside/<plugin_id>/…` — for a plugin with no folder of its
-          own (listed in homecore.toml by hand, or installed before 0.3.25
+          own (listed in homecore.toml by hand, or installed before 0.3.26
           and not moved yet), the files beside its settings that are its by
           name, without caches. Restored beside that plugin's settings on
-          this host. Since core 0.3.25; an older homeCore skips these
+          this host. Since core 0.3.26; an older homeCore skips these
         - `plugins/<plugin_id>/config.toml` for a plugin listed in
           homecore.toml that keeps its config elsewhere (optional per plugin)
         - `calendars/*` — the calendars rules check
@@ -13550,11 +13550,11 @@ components:
             plugin) and the runtime enforces it and reports back:
             `containment` is what the runtime last said is in force, `null`
             until it has, and a `cannot_contain` notice says the runtime
-            could not contain it and did not start it. Since core 0.3.25.
+            could not contain it and did not start it. Since core 0.3.26.
         runtime:
           description: |
             The plugin runtime it is placed on, `{id, name, kind}`; absent
-            when homeCore runs it. Since core 0.3.25.
+            when homeCore runs it. Since core 0.3.26.
           type: object
           properties:
             id: { type: string }
@@ -13564,16 +13564,16 @@ components:
           type: string
           description: |
             Who turned its containment off (`user:alex`), while it is off;
-            absent otherwise. Since core 0.3.25.
+            absent otherwise. Since core 0.3.26.
         uncontained_at:
           type: string
           format: date-time
-          description: When they did. Since core 0.3.25.
+          description: When they did. Since core 0.3.26.
         containment:
           description: |
             What is enforced for the run that last started, on this
             machine's kernel. `null` when it is not contained or has not
-            started. Since core 0.3.25.
+            started. Since core 0.3.26.
           oneOf:
             - type: "null"
             - type: object
@@ -13592,7 +13592,7 @@ components:
           type: object
           description: |
             What its package asks for beyond its own folder (`plugin.toml`
-            `listen` and `devices`). Since core 0.3.25.
+            `listen` and `devices`). Since core 0.3.26.
           properties:
             listen:
               type: array
@@ -13611,7 +13611,7 @@ components:
           description: |
             Empty for plugins built against an SDK predating notices.
             homeCore adds its own: `cannot_contain` (not started, it could
-            not be contained), and `folder_not_moved` (since core 0.3.25:
+            not be contained), and `folder_not_moved` (since core 0.3.26:
             its settings and files could not be moved into its own folder
             at this start; it runs on its old files and the move is tried
             again at the next start. Also, as a warning, when it runs from
@@ -13762,9 +13762,9 @@ components:
           type: string
         contained:
           type: boolean
-          description: As on `PluginRecord`. Since core 0.3.25.
+          description: As on `PluginRecord`. Since core 0.3.26.
         containment:
-          description: As on `PluginRecord`; `null` when not contained or not started. Since core 0.3.25.
+          description: As on `PluginRecord`; `null` when not contained or not started. Since core 0.3.26.
           oneOf:
             - type: "null"
             - type: object

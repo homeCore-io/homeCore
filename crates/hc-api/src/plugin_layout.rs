@@ -1,6 +1,6 @@
 //! Moving an installed plugin's files into its own folder, once.
 //!
-//! Before core 0.3.25 every installed plugin kept its settings in one shared
+//! Before core 0.3.26 every installed plugin kept its settings in one shared
 //! folder, `config/plugins/<id>.toml`, with its device list and other files
 //! beside them and its logs in the shared `config/logs/`. Each now has one
 //! folder of its own (see [`crate::plugin_config_store`]):
@@ -47,7 +47,7 @@
 //! once per move (the note [`BACKED_UP`] says it was made), then moves.
 //!
 //! TRANSITION(third-party-plugins): this whole module exists for houses
-//! installed before core 0.3.25. To remove it once none are left:
+//! installed before core 0.3.26. To remove it once none are left:
 //! - this file and `pub mod plugin_layout` in `lib.rs`, but for [`Who`],
 //!   [`files_beside`], [`caches`] and the tables they read, which backups
 //!   use for plugins declared by hand: those move to `backup.rs`;

@@ -44,7 +44,7 @@ broker through an SDK:
 
 homeCore launches a plugin with its config file path as `argv[1]`, supervises
 it (restart with backoff), and owns that config file. Everything of an
-installed plugin is in one folder under homeCore's home (since core 0.3.25):
+installed plugin is in one folder under homeCore's home (since core 0.3.26):
 
 ```text
 plugins/<plugin_id>/
@@ -60,7 +60,7 @@ The SDKs find all of it from the config path, so a plugin does nothing to be
 laid out this way. A second copy (`plugin.zwave-2`) has its own folder. A
 plugin listed in homecore.toml by hand keeps the program and config paths its
 operator gave it. See "Where a plugin's files are" in §9 for the move from the
-layout before 0.3.25.
+layout before 0.3.26.
 
 **Every Rust plugin lives in this repository** as a workspace member
 (`plugins/hc-*`), built and tested with the server. Non-Rust plugins
@@ -1099,7 +1099,7 @@ point — not the SDKs, which pass slots through.
 
 ### Where a plugin's files are
 
-Since core 0.3.25 every plugin homeCore installs keeps its settings, device
+Since core 0.3.26 every plugin homeCore installs keeps its settings, device
 list, saved files and logs in `plugins/<plugin_id>/data/` (the tree in §1).
 Before, all plugins shared `config/plugins/` (settings, and whatever each kept
 beside them) and `config/logs/`.
@@ -1155,7 +1155,7 @@ beside them) and `config/logs/`.
   that are that plugin's by name (`plugin-beside/<id>/…`).
 - **Uninstalling** removes the plugin's folder whole. With "keep settings"
   only `data/config/<id>.toml` stays, and installing it again adopts it.
-- **Going back to a homeCore before 0.3.25**: start the older homeCore on
+- **Going back to a homeCore before 0.3.26**: start the older homeCore on
   the same home folder. It copies each plugin's settings file back into
   `config/plugins/` itself, so every plugin starts with its settings and
   broker password. What does **not** come back by itself is everything else in
@@ -1168,7 +1168,7 @@ beside them) and `config/logs/`.
   Restoring the backup made before the move, with the older homeCore, brings
   the settings back as they were then; that version restores settings files
   only, not the `plugin-beside/` entries.
-- **Coming back to 0.3.25 or later after that**: nothing is lost. A plugin
+- **Coming back to 0.3.26 or later after that**: nothing is lost. A plugin
   that was contained is contained again (the choice is also kept in
   `config/plugins/containment.json`, which the older version leaves alone;
   when it and `managed.toml` disagree the plugin runs contained, and the log
@@ -1183,7 +1183,7 @@ beside them) and `config/logs/`.
 
 A package that does not come from homeCore's registry (today: one an admin
 uploads) runs **contained** unless an admin turns that off for it
-(`PATCH /plugins/{id}` with `contained`, since core 0.3.25). homeCore's own
+(`PATCH /plugins/{id}` with `contained`, since core 0.3.26). homeCore's own
 plugins are not contained unless an admin turns it on. Containment is Linux's
 Landlock, put on the plugin's process before its program runs; whatever the
 plugin starts is under the same rules. Turning it on or off moves nothing: a
@@ -1332,7 +1332,7 @@ carries `containment_pending: true` until the plugin has started again and
   move), so a house's backups stay small. Do not name anything the user made
   or that cannot be fetched again (WLED's `backups` and Reolink's snapshots
   are not caches). For a second copy of a package homeCore applies the same
-  names with the copy's mark (`.weather-files.weather-2`). Since core 0.3.25.
+  names with the copy's mark (`.weather-files.weather-2`). Since core 0.3.26.
 - **An engine beside it** (plugins on a runtime): a program the plugin starts
   itself that is too large, or too tied to one CPU, to ship inside it, such
   as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in

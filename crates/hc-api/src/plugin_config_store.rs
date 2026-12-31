@@ -11,7 +11,7 @@
 //! supervisor passes that path as `argv[1]`, so plugins keep reading a file
 //! exactly as before — only the *location* moved out of the plugin's tree.
 //!
-//! Since core 0.3.25 a plugin homeCore installs keeps everything of its own
+//! Since core 0.3.26 a plugin homeCore installs keeps everything of its own
 //! in one folder, its settings included:
 //!
 //! ```text
