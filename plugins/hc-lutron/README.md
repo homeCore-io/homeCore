@@ -25,7 +25,7 @@ Designer, or from `http://{repeater_ip}/DbXmlInfo.xml`.
 
 Saving credentials restarts the plugin so it logs in with them. Core itself
 does not restart and no other plugin is touched — homeCore owns the config
-file (`config/plugins/plugin.lutron.toml`), watches it, and restarts just the
+file (`plugins/plugin.lutron/data/config/plugin.lutron.toml`), watches it, and restarts just the
 plugin whose file changed.
 
 ## Supported device types

@@ -243,7 +243,7 @@ whitelist = ["127.0.0.1/32", "10.0.0.5/32"]
 
 ### Plugin settings hold secrets
 
-Each plugin's settings live in `config/plugins/<plugin id>.toml` under homeCore's home, outside the plugin's own folder so an upgrade cannot overwrite them. They hold what the plugin signs in to your hubs with. Keep that folder private on a shared machine. Plugin logs are sent to homeCore for the live log, so a plugin must never log a secret.
+Each installed plugin keeps everything of its own in `plugins/<plugin id>/` under homeCore's home: its program in a folder per version, and in `data/` its settings (`data/config/<plugin id>.toml`), what it saves, and its logs, which an upgrade leaves alone. A plugin listed in homecore.toml by hand, or placed on a plugin runtime, has its settings in `config/plugins/<plugin id>.toml`. Settings hold what the plugin signs in to your hubs with. Keep both folders private on a shared machine. Plugin logs are sent to homeCore for the live log, so a plugin must never log a secret.
 
 ### Found a hole?
 

@@ -370,6 +370,27 @@ config  = "plugins/hc-matter/config/config.toml"
 enabled = false
 
 # ---------------------------------------------------------------------------
+# Plugin sources
+#
+# A source is a signed list of plugins at an https address. The Catalog shows
+# homeCore's own source, which is always on, and every source listed here or
+# added in Settings › Plugins › Sources. No other source is used until one is
+# added, homeCore community plugins (plugins.homecore.io) included.
+#
+# Plugins from another source are not reviewed by homeCore. They run kept to
+# their own folder, but can reach your network and the internet.
+#
+# `public_key` pins the source's signing key: a list signed with any other key
+# is refused. A source written here is changed here, not in the app.
+# Docs: https://homecore.io/docs/plugins/sources
+# ---------------------------------------------------------------------------
+# [[sources]]
+# url        = "https://plugins.example.net/index.json"
+# name       = "Sam's plugins"          # optional: the source's own name otherwise
+# public_key = "<base64 of the source's pubkey.txt>"
+# enabled    = true
+
+# ---------------------------------------------------------------------------
 # Notifications
 #
 # Named channels used by Notify rule actions.

@@ -20,7 +20,7 @@
 1. Install it from the app (**Settings › Plugins › Add a plugin**) and open its
    **Settings** tab. homeCore records the install itself, so there is no
    `[[plugins]]` block to write; it owns the config file
-   (`config/plugins/plugin.ecowitt.toml`) and restarts the plugin when it
+   (`plugins/plugin.ecowitt/data/config/plugin.ecowitt.toml`) and restarts the plugin when it
    changes.
 
 2. **Let the gateway reach the receiver.** `bind_addr` defaults to `127.0.0.1`,

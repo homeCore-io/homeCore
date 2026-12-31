@@ -5188,8 +5188,20 @@ pub async fn import_automations(
 
 // ---------- Plugins ----------
 
+/// Who published a plugin, as a person reads it: a source's plugin by its
+/// repo and the source's name, the rest as [`describe_publisher`] says.
+///
+/// [`describe_publisher`]: crate::plugin_install::describe_publisher
+fn publisher_words(s: &AppState, publisher: &str) -> String {
+    match &s.sources {
+        Some(sources) => sources.describe_publisher(publisher),
+        None => crate::plugin_install::describe_publisher(publisher),
+    }
+}
+
 pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
+    let hosted_contained = crate::plugin_runtime_handlers::contained_hosted(&s);
     // Who published each: the registry key, an upload, a runtime placement
     // or homecore.toml. Empty for one installed before publishers were kept.
     let publishers = match &s.managed_plugins {
@@ -5197,16 +5209,23 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
         None => None,
     };
     let map = s.plugins.read().await;
+    // Placed on a runtime and never heard from: listed all the same, so it
+    // can be looked at, let out of its folder or removed.
+    let waiting = crate::plugin_runtime_handlers::placed_and_unheard(&s, &map);
     let list: Vec<_> = map
         .values()
+        .chain(waiting.iter())
         .map(|r| {
-            let mut seen = json!(crate::plugin_runtime_handlers::as_seen(r, &hosted));
+            let mut placed =
+                crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained);
+            crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut placed);
+            let mut seen = json!(placed);
             if let Some((p, mp)) = &publishers {
                 let publisher = p.publisher_of(&r.plugin_id);
                 seen["publisher_label"] = json!(if publisher.is_empty() {
                     String::new()
                 } else {
-                    crate::plugin_install::describe_publisher(&publisher)
+                    publisher_words(&s, &publisher)
                 });
                 seen["publisher"] = json!(publisher);
                 with_identity(&mut seen, &r.plugin_id, p, mp);
@@ -5215,6 +5234,39 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
         })
         .collect();
     (StatusCode::OK, Json(json!(list)))
+}
+
+/// What a plugin placed on a plugin runtime says beside the rest: the
+/// runtime it runs on and, for one from a source, the source, who published it
+/// and what it may have there beyond its own folder.
+fn with_placement(
+    seen: &mut Value,
+    p: &hc_state::plugin_runtime_store::PlacementRecord,
+    runtime_names: &HashMap<String, (String, String)>,
+    plugins_dir: Option<&std::path::Path>,
+) {
+    // Its icons were kept here when it was installed.
+    if let Some(dir) = plugins_dir {
+        let kept = |dark| crate::plugin_icon::placed_icon_path(dir, &p.plugin_id, dark);
+        let usual = kept(false);
+        seen["has_icon"] = json!(usual.is_some());
+        seen["has_icon_dark"] = json!(usual.is_some() && kept(true) != usual);
+    }
+    let (name, kind) = runtime_names
+        .get(&p.runtime_id)
+        .cloned()
+        .unwrap_or_default();
+    seen["runtime"] = json!({ "id": p.runtime_id, "name": name, "kind": kind });
+    if let Some(source) = crate::sources::source_id_of(&p.source) {
+        seen["source"] = json!(source);
+        seen["publisher"] = json!(p.publisher);
+        seen["asks"] = json!(p.asks);
+    }
+    // Who turned its containment off and when, while it is off.
+    if !p.uncontained_by.is_empty() {
+        seen["uncontained_by"] = json!(p.uncontained_by);
+        seen["uncontained_at"] = json!(p.uncontained_at);
+    }
 }
 
 /// Which package a plugin runs (`plugin.zwave` for `plugin.zwave-2`, its own
@@ -5227,22 +5279,41 @@ fn with_identity(
 ) {
     seen["package"] = json!(publishers.package_of(id).unwrap_or_else(|| id.to_string()));
     seen["display_name"] = json!(mp.name_of(id));
-    with_icon(seen, id, Some(mp));
-}
-
-/// Whether `GET /plugins/{id}/icon` has a picture to give, and one for dark
-/// themes. On the short list too (`/plugins/status`): it is the one the
-/// Plugins page draws from.
-fn with_icon(seen: &mut Value, id: &str, mp: Option<&crate::managed_plugins::ManagedPluginStore>) {
-    let record = mp.and_then(|mp| mp.record(id));
+    // Whether `GET /plugins/{id}/icon` has a picture to give.
+    let record = mp.record(id);
+    // The source it was installed from, when it is not homeCore's own.
+    seen["source"] = json!(record
+        .as_ref()
+        .and_then(|r| crate::sources::source_id_of(&r.source).map(str::to_string)));
+    // The name its package had when installed, for when no Catalog lists it.
+    seen["package_name"] = json!(record.as_ref().map(|r| r.name.clone()));
     seen["has_icon"] = json!(record.as_ref().is_some_and(|r| !r.icon.is_empty()));
     seen["has_icon_dark"] = json!(record.as_ref().is_some_and(|r| !r.icon_dark.is_empty()));
+    // Who turned its containment off and when, while it is off.
+    if let Some(r) = record.as_ref().filter(|r| !r.uncontained_by.is_empty()) {
+        seen["uncontained_by"] = json!(r.uncontained_by);
+        seen["uncontained_at"] = json!(r.uncontained_at);
+    }
+    if let Some(p) = publishers.placements.get(id) {
+        with_placement(
+            seen,
+            p,
+            &publishers.runtime_names,
+            publishers.plugins_dir.as_deref(),
+        );
+    }
 }
 
 /// A registry plugin as the Catalog is given it: the index's entry, with
 /// whether `GET /plugins/catalog/{id}/icon` has a picture to give.
 fn catalog_entry(p: &crate::registry::RegistryPlugin) -> Value {
     let mut entry = json!(p);
+    entry["source"] = json!({
+        "id": crate::sources::OFFICIAL_ID,
+        "name": "homeCore",
+        "kind": "official",
+    });
+    entry["reviewed"] = json!(true);
     entry["has_icon"] = json!(p.icon.is_some());
     entry["has_icon_dark"] = json!(p.icon.is_some() && p.icon_dark.is_some());
     entry
@@ -5532,14 +5603,84 @@ pub async fn get_plugin_file(
 /// for why this exists rather than everyone re-reading `GET /plugins`.
 pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
+    let hosted_contained = crate::plugin_runtime_handlers::contained_hosted(&s);
+    // The source each was installed from, when not homeCore's own: a list
+    // needs it to offer an update only from that source.
+    let sources: HashMap<String, String> = s
+        .managed_plugins
+        .as_ref()
+        .map(|mp| {
+            mp.records()
+                .into_iter()
+                .filter_map(|r| {
+                    crate::sources::source_id_of(&r.source)
+                        .map(str::to_string)
+                        .map(|st| (r.id, st))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Its name and whether it has an icon, from what was installed: a list
+    // shows both for a plugin no Catalog lists (an uploaded one, one whose
+    // source was removed) as its own page does.
+    let installed: HashMap<String, (Option<String>, String, bool, bool)> = s
+        .managed_plugins
+        .as_ref()
+        .map(|mp| {
+            mp.records()
+                .into_iter()
+                .map(|r| {
+                    let named = mp.name_of(&r.id);
+                    (
+                        r.id,
+                        (named, r.name, !r.icon.is_empty(), !r.icon_dark.is_empty()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Where each placed plugin runs, and what a source's one may have there.
+    let runtimes = s.store.plugin_runtimes();
+    let runtime_names: HashMap<String, (String, String)> = runtimes
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.runtime_id, (r.name, r.kind)))
+        .collect();
+    let placed: HashMap<String, hc_state::plugin_runtime_store::PlacementRecord> = runtimes
+        .all_placements()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.plugin_id.clone(), p))
+        .collect();
     let map = s.plugins.read().await;
+    // Placed on a runtime and never heard from: listed all the same.
+    let waiting = crate::plugin_runtime_handlers::placed_and_unheard(&s, &map);
     let list: Vec<serde_json::Value> = map
         .values()
+        .chain(waiting.iter())
         .map(|r| {
-            let mut seen = json!(crate::PluginStatus::from(
-                &crate::plugin_runtime_handlers::as_seen(r, &hosted)
-            ));
-            with_icon(&mut seen, &r.plugin_id, s.managed_plugins.as_deref());
+            let mut as_placed =
+                crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained);
+            crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut as_placed);
+            let mut seen = json!(crate::PluginStatus::from(&as_placed));
+            if let Some(source) = sources.get(&r.plugin_id) {
+                seen["source"] = json!(source);
+            }
+            if let Some((name, package_name, icon, icon_dark)) = installed.get(&r.plugin_id) {
+                seen["display_name"] = json!(name);
+                seen["package_name"] = json!(package_name);
+                seen["has_icon"] = json!(icon);
+                seen["has_icon_dark"] = json!(icon_dark);
+            }
+            if let Some(p) = placed.get(&r.plugin_id) {
+                with_placement(
+                    &mut seen,
+                    p,
+                    &runtime_names,
+                    s.plugin_install.as_ref().map(|c| c.plugins_dir.as_path()),
+                );
+            }
             with_health(&s, &r.plugin_id, seen)
         })
         .collect();
@@ -5843,6 +5984,11 @@ pub async fn deregister_plugin(
     // 3. Drop from the registry + clear learned state + retained topic.
     let removed_record = s.plugins.write().await.remove(&id);
     let removed = removed_record.is_some();
+    // What was heard from its process goes with it: installed again, it is
+    // a new program.
+    if let Some(alerts) = &s.alerts {
+        alerts.forget_plugin(&id);
+    }
     // Its supervisor says "stopped" only while the record exists, and it
     // is gone now; said here instead, or a plugin removed while down kept
     // its "isn't running" alert until core restarted.
@@ -5903,6 +6049,12 @@ pub async fn deregister_plugin(
     let unplaced = match s.store.plugin_runtimes().placement_of(&id) {
         Ok(Some(p)) => match s.store.plugin_runtimes().unplace(&p.runtime_id, &id) {
             Ok(gone) => {
+                crate::source_runtime::forget(&id);
+                crate::plugin_runtime_handlers::sweep_pinned(&s);
+                crate::plugin_runtime_handlers::forget_runtime_word(&s, &p.runtime_id, &id).await;
+                if let Some(ctx) = &s.plugin_install {
+                    crate::plugin_icon::forget_placed_icons(&ctx.plugins_dir, &id);
+                }
                 if gone {
                     tracing::info!(
                         plugin_id = %id,
@@ -5967,7 +6119,7 @@ pub async fn deregister_plugin(
     let mut binaries_removed = false;
     if let Some(ctx) = &s.plugin_install {
         if !q.keep_config {
-            let store = crate::PluginConfigStore::new(ctx.config_plugins_dir.clone());
+            let store = ctx.config_store();
             match store.remove(&id) {
                 Ok(gone) => config_removed = gone,
                 Err(e) => {
@@ -5981,22 +6133,22 @@ pub async fn deregister_plugin(
                 }
             }
         }
-        // Slugged with the same helper the config store uses, so the id in the
-        // URL cannot walk out of the install root and take a directory with it.
-        let dir = ctx.plugins_dir.join(crate::plugin_config_store::slug(&id));
-        if dir.is_dir() {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => binaries_removed = true,
-                Err(e) => {
-                    tracing::warn!(
-                        plugin_id = %id,
-                        path = %dir.display(),
-                        error = %e,
-                        "Uninstalling {id}: could not delete its files in {} ({e}); remove the \
-                         folder by hand",
-                        dir.display()
-                    )
-                }
+        // The plugin's one folder: its program, and everything it kept. With
+        // `keep_config` only its settings file stays, where a reinstall
+        // finds it. The id is slugged there, so one from the URL cannot walk
+        // out of the install root and take a directory with it.
+        match crate::plugin_install::remove_plugin_folder(&ctx.plugins_dir, &id, q.keep_config) {
+            Ok(gone) => binaries_removed = gone,
+            Err(e) => {
+                let dir = ctx.plugins_dir.join(crate::plugin_config_store::slug(&id));
+                tracing::warn!(
+                    plugin_id = %id,
+                    path = %dir.display(),
+                    error = %e,
+                    "Uninstalling {id}: could not delete its files in {} ({e:#}); remove the \
+                     folder by hand",
+                    dir.display()
+                )
             }
         }
     }
@@ -6028,53 +6180,136 @@ pub async fn deregister_plugin(
         .into_response()
 }
 
-/// `GET /api/v1/registry/plugins` — browse the (verified, cached) registry index.
-pub async fn browse_registry(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
-    let Some(reg) = &s.registry else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "no plugin registry is configured" })),
-        )
-            .into_response();
-    };
-    match reg.index().await {
-        Ok(idx) => {
-            let plugins: Vec<Value> = idx.plugins.iter().map(catalog_entry).collect();
-            (StatusCode::OK, Json(json!({ "plugins": plugins }))).into_response()
+/// The sources as the Catalog names them: enough to badge a card and to say
+/// what is wrong with one, for anyone who may see plugins.
+fn catalog_sources(s: &AppState, official_problem: Option<&str>) -> Vec<Value> {
+    let mut out = vec![json!({
+        "id": crate::sources::OFFICIAL_ID,
+        "name": "homeCore",
+        "kind": "official",
+        "enabled": s.registry.is_some(),
+        "status": match (s.registry.is_some(), official_problem) {
+            (false, _) => "off",
+            (true, Some(_)) => "problem",
+            (true, None) => "ok",
+        },
+        "problem": official_problem.map(|why| json!({
+            "code": "unreachable",
+            "message": format!("homeCore's own source could not be read: {why}."),
+            "remedy": "Its plugins are not listed until it can be; homeCore tries again when \
+                       the Catalog is next opened",
+        })),
+    })];
+    if let Some(sources) = &s.sources {
+        out.extend(sources.list().into_iter().map(|v| {
+            json!({
+                "id": v["id"], "name": v["name"], "kind": v["kind"],
+                "enabled": v["enabled"], "status": v["status"], "problem": v["problem"],
+            })
+        }));
+    }
+    out
+}
+
+/// Every plugin on offer: homeCore's own registry first, then each source in
+/// the order it was added. A source that can't be read is named in `sources`
+/// with what is wrong; the others are listed all the same.
+async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Response>> {
+    let sources = s.sources.clone().filter(|st| !st.is_empty());
+    if s.registry.is_none() && sources.is_none() {
+        return Err(Box::new(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "no plugin registry is configured" })),
+            )
+                .into_response(),
+        ));
+    }
+    let mut plugins: Vec<Value> = Vec::new();
+    let mut official_problem = None;
+    if let Some(reg) = &s.registry {
+        match reg.index().await {
+            Ok(idx) => {
+                if let Some(sources) = &sources {
+                    sources.note_official(&idx);
+                }
+                plugins.extend(idx.plugins.iter().map(catalog_entry));
+            }
+            // With no other source this is the whole Catalog failing, as before.
+            Err(e) if sources.is_none() => {
+                return Err(Box::new(
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": format!("registry unavailable: {e:#}") })),
+                    )
+                        .into_response(),
+                ))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "homeCore's own plugin registry could not be read for the Catalog ({e:#}); \
+                     the other sources are listed without it, and it is read again when the \
+                     Catalog is next opened"
+                );
+                official_problem = Some(format!("{e:#}"));
+            }
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("registry unavailable: {e:#}") })),
-        )
-            .into_response(),
+    }
+    let mut hidden = Vec::new();
+    if let Some(sources) = &sources {
+        crate::sources::refresh_for_catalog(sources).await;
+        crate::sources::apply_notices(s).await;
+        let (entries, left_out) = sources.catalog(s.homecore_version);
+        plugins.extend(entries);
+        hidden = left_out;
+    }
+    Ok(json!({
+        "plugins": plugins,
+        "hidden": hidden,
+        "sources": catalog_sources(s, official_problem.as_deref()),
+        // What this homeCore runs on: which of a version's packages it would
+        // install, so the app shows that one's size.
+        "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
+    }))
+}
+
+/// `GET /api/v1/registry/plugins`: the Catalog. homeCore's own registry and
+/// every source an admin added, each entry saying which it is from.
+pub async fn browse_registry(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
+    match merged_catalog(&s).await {
+        Ok(catalog) => (StatusCode::OK, Json(catalog)).into_response(),
+        Err(refused) => *refused,
     }
 }
 
-/// `GET /api/v1/registry/plugins/:id` — one plugin's registry detail.
+#[derive(Deserialize, Default)]
+pub struct FromSource {
+    /// The source to look in. Absent: wherever the Catalog shows the plugin.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// `GET /api/v1/registry/plugins/:id`: one plugin of the Catalog.
 pub async fn get_registry_plugin(
     State(s): State<AppState>,
     _: PluginsRead,
     Path(id): Path<String>,
+    Query(q): Query<FromSource>,
 ) -> impl IntoResponse {
-    let Some(reg) = &s.registry else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "no plugin registry is configured" })),
-        )
-            .into_response();
+    let catalog = match merged_catalog(&s).await {
+        Ok(c) => c,
+        Err(refused) => return *refused,
     };
-    match reg.index().await {
-        Ok(idx) => match idx.plugin(&id) {
-            Some(p) => (StatusCode::OK, Json(catalog_entry(p))).into_response(),
-            None => (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "plugin not in registry" })),
-            )
-                .into_response(),
-        },
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("registry unavailable: {e:#}") })),
+    let found = catalog["plugins"].as_array().and_then(|list| {
+        list.iter().find(|p| {
+            p["id"] == id.as_str() && q.source.as_deref().is_none_or(|st| p["source"]["id"] == st)
+        })
+    });
+    match found {
+        Some(p) => (StatusCode::OK, Json(p.clone())).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "plugin not in registry" })),
         )
             .into_response(),
     }
@@ -6095,6 +6330,13 @@ struct InstalledPublishers {
     /// Core's install records: id → publisher (empty before publishers were kept).
     records: HashMap<String, String>,
     placed: HashSet<String>,
+    /// The publisher of each plugin placed from a source.
+    placed_pins: HashMap<String, String>,
+    /// Every placement, by plugin id, and each runtime's name and kind.
+    placements: HashMap<String, hc_state::plugin_runtime_store::PlacementRecord>,
+    runtime_names: HashMap<String, (String, String)>,
+    /// `plugins/`, where a placed plugin's icons are kept.
+    plugins_dir: Option<std::path::PathBuf>,
     /// Runtime hosts: plugin ids that are runtimes, not plugins.
     runtimes: HashSet<String>,
     /// Every plugin core knows of: declared, installed, placed or connected.
@@ -6123,7 +6365,25 @@ impl InstalledPublishers {
                 .map(|r| (r.id.clone(), r.package().to_string())),
         );
         Self {
+            plugins_dir: s.plugin_install.as_ref().map(|c| c.plugins_dir.clone()),
             records: records.into_iter().map(|r| (r.id, r.publisher)).collect(),
+            placements: placements
+                .iter()
+                .map(|p| (p.plugin_id.clone(), p.clone()))
+                .collect(),
+            runtime_names: s
+                .store
+                .plugin_runtimes()
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.runtime_id, (r.name, r.kind)))
+                .collect(),
+            placed_pins: placements
+                .iter()
+                .filter(|p| !p.publisher.is_empty())
+                .map(|p| (p.plugin_id.clone(), p.publisher.clone()))
+                .collect(),
             placed: placements.into_iter().map(|p| p.plugin_id).collect(),
             packages,
             removed: mp.removed_ids().into_iter().collect(),
@@ -6191,6 +6451,11 @@ impl InstalledPublishers {
         match self.records.get(id) {
             Some(p) if p.is_empty() => Installed::Unpinned,
             Some(p) => Installed::Pinned(p.clone()),
+            // Placed from a source: pinned to that source and publisher, as
+            // one installed here is.
+            None if self.placed_pins.contains_key(id) => {
+                Installed::Pinned(self.placed_pins[id].clone())
+            }
             None if self.placed.contains(id) => Installed::Placed,
             None if self.known.contains(id) => Installed::Declared,
             None => Installed::Nothing,
@@ -6255,10 +6520,19 @@ pub async fn install_plugin(
 
     // A package must come from the publisher of what it installs over, unless
     // the operator replaces the publisher on purpose.
-    let replace_publisher = body
-        .get("replace_publisher")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // A plugin from another source (not homeCore's own registry).
+    let from_source: Option<String> = body
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|st| !st.is_empty() && *st != crate::sources::OFFICIAL_ID)
+        .map(str::to_string);
+    // Never for a source's plugin: its updates come from the same source and
+    // publisher, or not at all.
+    let replace_publisher = from_source.is_none()
+        && body
+            .get("replace_publisher")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let installed = std::sync::Arc::new(InstalledPublishers::take(&s, &mp).await);
     // Which copy: `instance` updates one already there (`plugin.zwave-2`),
     // `new_instance` adds another, neither is the package under its own id.
@@ -6271,8 +6545,7 @@ pub async fn install_plugin(
         (None, Some(true)) => InstallAs::NewInstance,
         _ => InstallAs::Default,
     };
-    let configs =
-        crate::plugin_config_store::PluginConfigStore::new(ctx.config_plugins_dir.clone());
+    let configs = ctx.config_store();
     let choose = {
         let installed = std::sync::Arc::clone(&installed);
         let install_as = install_as.clone();
@@ -6307,7 +6580,175 @@ pub async fn install_plugin(
     // A downloaded temp file must outlive the blocking install that reads it.
     let mut _download_guard: Option<tempfile::NamedTempFile> = None;
     let origin;
-    let archive_path = if let Some(id) = body.get("id").and_then(Value::as_str) {
+    // Where the package came from, for the answer and so for the audit: the
+    // source's id and name, and the address it was downloaded from.
+    let came_from: (Option<String>, String, Option<String>);
+    let archive_path = if let (Some(id), Some(source_id)) = (
+        body.get("id").and_then(Value::as_str),
+        from_source.as_deref(),
+    ) {
+        let Some(sources) = s.sources.clone() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "plugin sources are not set up on this server" })),
+            )
+                .into_response();
+        };
+        // homeCore's own ids are homeCore's: they are read before a source's
+        // plugin is taken, and without them nothing is.
+        if let Some(reg) = &s.registry {
+            match reg.index().await {
+                Ok(idx) => sources.note_official(&idx),
+                Err(e) => {
+                    tracing::warn!(
+                        plugin_id = %id,
+                        source = %source_id,
+                        "Did not install {id} from the source {source_id}: homeCore's own                          registry could not be read ({e:#}), so it could not be checked that                          the id is not one of homeCore's own. Try again"
+                    );
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": format!(
+                                "homeCore's own source could not be read ({e:#}), so it could                                  not be checked that {id} is not one of its plugins; nothing                                  was installed. Try again"
+                            ),
+                            "code": "official_unreadable",
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        let accept_risk = body
+            .get("accept_risk")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let found = match sources
+            .resolve(
+                source_id,
+                id,
+                body.get("version").and_then(Value::as_str),
+                s.homecore_version,
+            )
+            .await
+        {
+            Ok(f) => f,
+            Err(p) => {
+                tracing::warn!(
+                    plugin_id = %id,
+                    source = %source_id,
+                    code = %p.code,
+                    "Did not install {id} from the source {source_id}: {p}"
+                );
+                return (p.status(), Json(p.body())).into_response();
+            }
+        };
+        listed_single = found.single;
+        // What it would install over must have come from the same source and
+        // publisher. Another copy beside it is a new plugin, and may.
+        if install_as != InstallAs::NewInstance {
+            let over = match &install_as {
+                InstallAs::Instance(i) => i.clone(),
+                _ => id.to_string(),
+            };
+            if let Err(c) = crate::plugin_install::check_publisher(
+                &over,
+                &installed.of(&over),
+                &found.origin,
+                false,
+            ) {
+                tracing::warn!(
+                    plugin_id = %over,
+                    source = %source_id,
+                    "Did not install {id} from {}: {over} is installed from {}, and an update                      must come from the same source and publisher. Remove {over} first to                      install this one",
+                    found.source_name,
+                    publisher_words(&s, &c.installed)
+                );
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!(
+                            "{over} is installed from {}; this one is from {}. An update must                              come from the same source and publisher, so it was not installed.                              Remove {over} first to install this one",
+                            publisher_words(&s, &c.installed),
+                            publisher_words(&s, &c.offered)
+                        ),
+                        "code": "other_publisher",
+                        "plugin_id": c.id,
+                        "installed_publisher": c.installed,
+                        "offered_publisher": c.offered,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        let instance = match choose(id, listed_single, &found.origin) {
+            Ok(i) => i,
+            Err(e) => return instance_refused(&e),
+        };
+        // Where it runs: here, or on a plugin runtime when it is written in
+        // another language. Decided before the person is asked to agree, so
+        // what they agree to says where.
+        let on_core = match crate::source_runtime::install(
+            &s,
+            &mp,
+            &ctx,
+            &sources,
+            &found,
+            id,
+            &instance,
+            body.get("runtime_id").and_then(Value::as_str),
+            accept_risk,
+        )
+        .await
+        {
+            crate::source_runtime::Outcome::OnCore(artifact) => artifact,
+            crate::source_runtime::Outcome::Answered(response) => return *response,
+        };
+        let f = match found.client.download_artifact(&on_core).await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    plugin_id = %id,
+                    source = %source_id,
+                    url = %on_core.url,
+                    "Did not install {id} {} from {}: its package could not be had or is not                      the one the source's signed list names ({e:#}). Nothing was changed; try                      again",
+                    found.version.version,
+                    found.source_name
+                );
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": format!("the package could not be downloaded: {e:#}"),
+                        "code": "download_failed",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        // Where a package from another source came from is worth a line of
+        // its own: it is the one install homeCore did not build or review.
+        tracing::info!(
+            plugin_id = %id,
+            source = %source_id,
+            url = %on_core.url,
+            sha256 = %on_core.sha256,
+            bytes = on_core.size,
+            "Downloaded {id} {}, listed by {}, from {} ({} bytes): its sha256 matches the list \
+             the source signed. Unpacking it next",
+            found.version.version,
+            found.source_name,
+            on_core.url,
+            on_core.size
+        );
+        let p = f.path().to_string_lossy().into_owned();
+        _download_guard = Some(f);
+        origin = found.origin.clone();
+        came_from = (
+            Some(source_id.to_string()),
+            found.source_name.clone(),
+            Some(on_core.url.clone()),
+        );
+        p
+    } else if let Some(id) = body.get("id").and_then(Value::as_str) {
         let Some(reg) = s.registry.clone() else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -6540,6 +6981,7 @@ pub async fn install_plugin(
                         })
                         .collect(),
                     topics,
+                    None,
                 ) {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -6582,6 +7024,8 @@ pub async fn install_plugin(
                         "placed_on": runtime_id,
                         "plugin_id": instance,
                         "version": pv.version,
+                        "source_name": crate::sources::OFFICIAL_REGISTRY,
+                        "from": art.url,
                         "interpreter": format!("{} {}", interp.kind, interp.version),
                         "engines": engines
                             .iter()
@@ -6639,7 +7083,13 @@ pub async fn install_plugin(
         };
         let p = f.path().to_string_lossy().into_owned();
         _download_guard = Some(f);
-        origin = crate::plugin_install::InstallOrigin::registry(id, &art.key_id);
+        origin = crate::plugin_install::InstallOrigin::registry(id, &art.key_id)
+            .with_listed_asks(pv.asks.clone());
+        came_from = (
+            Some(crate::sources::OFFICIAL_ID.to_string()),
+            crate::sources::OFFICIAL_REGISTRY.to_string(),
+            Some(art.url.clone()),
+        );
         p
     } else if let Some(p) = body
         .get("path")
@@ -6647,6 +7097,7 @@ pub async fn install_plugin(
         .filter(|p| !p.trim().is_empty())
     {
         origin = crate::plugin_install::InstallOrigin::local();
+        came_from = (None, "an uploaded package".to_string(), None);
         p.to_string()
     } else {
         return (
@@ -6677,6 +7128,13 @@ pub async fn install_plugin(
                 ),
         )
     };
+
+    // What each plugin runs now, to say which version an update replaced.
+    let ran_before: std::collections::HashMap<String, String> = mp
+        .records()
+        .into_iter()
+        .map(|r| (r.id, r.version))
+        .collect();
 
     // Unpack + copy + write config off the async runtime.
     let ctx_inner = (*ctx).clone();
@@ -6741,12 +7199,60 @@ pub async fn install_plugin(
     if let Some(was) = mp.enabled_of(&record.id) {
         record.enabled = was;
     }
+    // An update from the same publisher runs as the one before it did: an
+    // admin who turned containment off (or a plugin installed before there
+    // was any) is not put back under it by an update. A new publisher starts
+    // from its own default.
+    if let Some(before) = mp
+        .record(&record.id)
+        .filter(|r| r.publisher == record.publisher)
+    {
+        record.contained = before.contained;
+        record.uncontained_by = before.uncontained_by;
+        record.uncontained_at = before.uncontained_at;
+    }
     if let Err(e) = mp.install(record.clone()) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("installed but failed to record: {e}") })),
         )
             .into_response();
+    }
+    // Settings adopted from the shared folder (kept by an older homeCore's
+    // uninstall): move them and the plugin's other files into its own folder
+    // now, unless something is running on them. A plugin homeCore already
+    // supervises is moved when homeCore next starts, before it runs.
+    let mut not_moved: Option<String> = None;
+    if !ctx.config_store().in_own_folder(&record.id)
+        && !s.plugin_commands.read().await.contains_key(&record.id)
+    {
+        let layout = crate::plugin_layout::Layout {
+            shared_config: ctx.config_plugins_dir.clone(),
+            shared_logs: ctx
+                .config_plugins_dir
+                .parent()
+                .unwrap_or(&ctx.config_plugins_dir)
+                .join("logs"),
+            plugins_dir: ctx.plugins_dir.clone(),
+        };
+        match crate::plugin_layout::migrate_plugin(&layout, &mp, &[], &record.id) {
+            crate::plugin_layout::Outcome::Failed(why) => {
+                tracing::error!(
+                    plugin_id = %record.id,
+                    "Installed {}, but could not move its kept settings and files into its \
+                     own folder: {why}. It runs on its old files in {} meanwhile; homeCore \
+                     tries again at its next start",
+                    record.id,
+                    ctx.config_plugins_dir.display()
+                );
+                not_moved = Some(why);
+            }
+            _ => {
+                if let Some(now) = mp.record(&record.id) {
+                    record.config = now.config;
+                }
+            }
+        }
     }
     bring_back_uninstalled(&s, &record.id).await;
     // An ecosystem profile that is on in this plugin's instance is now in its
@@ -6804,7 +7310,18 @@ pub async fn install_plugin(
         // plugin that is on clears this itself when it starts; one
         // turned off would keep saying it.
         entry.notices.retain(|n| n.code != "needs_reinstall");
+        if ctx.config_store().in_own_folder(&record.id) {
+            entry
+                .notices
+                .retain(|n| n.code != crate::plugin_layout::NOT_MOVED);
+        }
+        if let Some(why) = &not_moved {
+            entry
+                .notices
+                .push(crate::plugin_layout::Summary::notice(why));
+        }
         entry.enabled = record.enabled;
+        entry.contain_as(&record);
     }
     // Already supervised (reinstall / upgrade) → Restart relaunches the new
     // binary (the supervisor reads binary/config from the record). Fresh install
@@ -6873,6 +7390,13 @@ pub async fn install_plugin(
             "binary": record.binary,
             "config": record.config,
             "reinstall": outcome.reinstall,
+            "contained": record.contained,
+            "asks": { "listen": record.listen, "devices": record.devices },
+            "source": crate::sources::source_id_of(&record.source),
+            "source_name": came_from.1,
+            "from": came_from.2,
+            "replaced": ran_before.get(&record.id).filter(|v| **v != record.version),
+            "publisher": record.publisher,
             "activated": activated,
             "note": if activated {
                 "installed and activated"
@@ -6985,14 +7509,25 @@ pub async fn get_plugin(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
+    let hosted_contained = crate::plugin_runtime_handlers::contained_hosted(&s);
     let publishers = match &s.managed_plugins {
         Some(mp) => Some((InstalledPublishers::take(&s, mp).await, mp.clone())),
         None => None,
     };
     let map = s.plugins.read().await;
-    match map.get(&id) {
+    // One placed on a runtime that has never connected has a page too.
+    let waiting = match map.get(&id) {
+        Some(_) => None,
+        None => crate::plugin_runtime_handlers::placed_and_unheard(&s, &map)
+            .into_iter()
+            .find(|r| r.plugin_id == id),
+    };
+    match map.get(&id).or(waiting.as_ref()) {
         Some(rec) => {
-            let mut seen = json!(crate::plugin_runtime_handlers::as_seen(rec, &hosted));
+            let mut placed =
+                crate::plugin_runtime_handlers::as_seen_placed(rec, &hosted, &hosted_contained);
+            crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut placed);
+            let mut seen = json!(placed);
             if let Some((p, mp)) = &publishers {
                 with_identity(&mut seen, &id, p, mp);
             }
@@ -7459,6 +7994,201 @@ async fn restart_on_runtime(
     }
 }
 
+/// Turn containment on or off for one installed plugin (`PATCH /plugins/{id}`
+/// `{"contained": bool}`), save it, and restart the plugin if it is running
+/// so the change holds from now.
+/// Log and audit a change of a plugin's containment, and show it on the
+/// plugin's record.
+/// The answer to a change of containment alone. `containment` is what is in
+/// force for the run that last started, so right after turning it on it is
+/// still null: `containment_pending` says that this is "not started again
+/// yet", not "not contained".
+fn contained_answer(
+    id: &str,
+    contained: bool,
+    containment: Option<crate::Containment>,
+) -> serde_json::Value {
+    json!({
+        "plugin_id": id,
+        "contained": contained,
+        "containment": containment,
+        "containment_pending": contained && containment.is_none(),
+    })
+}
+
+async fn note_contained_change(
+    s: &AppState,
+    claims: &hc_auth::Claims,
+    id: &str,
+    contained: bool,
+    wher: &str,
+) {
+    let by = audit::entry_from_claims(claims, "").actor_label;
+    if contained {
+        tracing::warn!(
+            plugin_id = %id,
+            by = %by,
+            "{by} turned containment on for {id} {wher}: from its next start it is kept to \
+             its own folder. It is restarted now if it is running"
+        );
+    } else {
+        tracing::warn!(
+            plugin_id = %id,
+            by = %by,
+            "{by} turned containment off for {id} {wher}: it now runs with everything the \
+             program that starts it can reach. It is restarted now if it is running"
+        );
+    }
+    {
+        let mut map = s.plugins.write().await;
+        if let Some(rec) = map.get_mut(id) {
+            rec.contained = contained;
+            if !contained {
+                rec.containment = None;
+            }
+        }
+    }
+    let mut audit_e = audit::entry_from_claims(
+        claims,
+        if contained {
+            "plugin.contained"
+        } else {
+            "plugin.uncontained"
+        },
+    )
+    .with_target("plugin", id.to_string());
+    audit_e.detail = json!({ "contained": contained, "where": wher });
+    audit::emit(s, audit_e).await;
+}
+
+async fn set_plugin_contained(
+    s: &AppState,
+    claims: &hc_auth::Claims,
+    id: &str,
+    value: &Value,
+) -> Result<(), Box<axum::response::Response>> {
+    let refuse = |code: StatusCode, why: String| {
+        Box::new((code, Json(json!({ "error": why }))).into_response())
+    };
+    let Some(contained) = value.as_bool() else {
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "`contained` is true or false".into(),
+        ));
+    };
+    if !claims.is_admin() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "only an admin can turn a plugin's containment on or off".into(),
+        ));
+    }
+    let Some(mp) = s.managed_plugins.clone() else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "installed plugins are not kept on this server".into(),
+        ));
+    };
+    // One placed on a plugin runtime may not have started yet, and so not be
+    // known as a plugin: its containment is the placement's all the same.
+    let placed = crate::plugin_runtime_handlers::placement_contained(s, id).is_some();
+    if !placed && !s.plugins.read().await.contains_key(id) {
+        return Err(refuse(StatusCode::NOT_FOUND, "plugin not found".into()));
+    }
+    let Some(before) = mp.record(id) else {
+        // One placed on a plugin runtime: its runtime contains it.
+        let by = audit::entry_from_claims(claims, "").actor_label;
+        return match crate::plugin_runtime_handlers::set_placement_contained(s, id, contained, &by)
+        {
+            Ok(Some(was)) => {
+                if was != contained {
+                    note_contained_change(s, claims, id, contained, "on its plugin runtime").await;
+                }
+                Ok(())
+            }
+            Ok(None) => Err(refuse(
+                StatusCode::CONFLICT,
+                "containment is for plugins homeCore installed or placed on a plugin runtime; \
+                 this one is set up in homecore.toml by hand"
+                    .into(),
+            )),
+            Err(e) => Err(refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not save the change, so nothing was changed: {e}"),
+            )),
+        };
+    };
+    if before.contained == contained {
+        return Ok(());
+    }
+    let by = audit::entry_from_claims(claims, "").actor_label;
+    match mp.set_contained(id, contained, &by) {
+        Ok(true) => {}
+        Ok(false) => return Err(refuse(StatusCode::NOT_FOUND, "plugin not found".into())),
+        Err(e) => {
+            return Err(refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not save the change, so nothing was changed: {e}"),
+            ))
+        }
+    }
+    let by = audit::entry_from_claims(claims, "").actor_label;
+    if contained {
+        tracing::warn!(
+            plugin_id = %id,
+            by = %by,
+            "{by} turned containment on for {id}: from its next start it is kept to its own \
+             folder. It is restarted now if it is running"
+        );
+    } else {
+        tracing::warn!(
+            plugin_id = %id,
+            by = %by,
+            publisher = %before.publisher,
+            "{by} turned containment off for {id}: it now runs with everything homeCore's own \
+             user can reach, including homeCore's settings and other plugins' files. It is \
+             restarted now if it is running"
+        );
+    }
+    {
+        let mut map = s.plugins.write().await;
+        if let Some(rec) = map.get_mut(id) {
+            rec.contained = contained;
+            if !contained {
+                rec.containment = None;
+                rec.notices.retain(|n| n.code != crate::CANNOT_CONTAIN);
+            }
+        }
+    }
+    let mut audit_e = audit::entry_from_claims(
+        claims,
+        if contained {
+            "plugin.contained"
+        } else {
+            "plugin.uncontained"
+        },
+    )
+    .with_target("plugin", id.to_string());
+    audit_e.detail = json!({ "contained": contained });
+    audit::emit(s, audit_e).await;
+    // A running one restarts under the new rule, and one waiting because it
+    // could not be contained gets its start. A stopped one stays stopped.
+    let cmds = s.plugin_commands.read().await;
+    if let Some(tx) = cmds.get(id) {
+        if tx
+            .send(crate::PluginCommand::RestartIfRunning)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                plugin_id = %id,
+                "Containment for {id} was changed and saved, but its supervisor is gone, so it \
+                 was not restarted; the change holds from its next start"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn patch_plugin(
     State(s): State<AppState>,
     PluginsWrite(claims): PluginsWrite,
@@ -7515,6 +8245,43 @@ pub async fn patch_plugin(
             return (
                 StatusCode::OK,
                 Json(json!({ "plugin_id": id, "display_name": mp.name_of(&id) })),
+            )
+                .into_response();
+        }
+    }
+    // Containment: kept to its own folder, or not. An admin's choice alone:
+    // turning it off lets the plugin read everything homeCore can.
+    if let Some(value) = body.get("contained") {
+        match set_plugin_contained(&s, &claims, &id, value).await {
+            Ok(()) => {}
+            Err(refused) => return *refused,
+        }
+        if body.as_object().is_some_and(|o| o.len() == 1) {
+            // On a plugin runtime: the placement says, and its runtime has
+            // not yet said what is in force under the new rule.
+            if let Some(contained) = crate::plugin_runtime_handlers::placement_contained(&s, &id) {
+                let in_force = crate::source_runtime::report_of(&id)
+                    .filter(|r| r.contained == contained)
+                    .and_then(|r| r.in_force)
+                    .map(|f| crate::Containment {
+                        files: f.files,
+                        listening: f.listening,
+                    });
+                return (
+                    StatusCode::OK,
+                    Json(contained_answer(&id, contained, in_force)),
+                )
+                    .into_response();
+            }
+            let map = s.plugins.read().await;
+            let rec = map.get(&id);
+            return (
+                StatusCode::OK,
+                Json(contained_answer(
+                    &id,
+                    rec.is_some_and(|r| r.contained),
+                    rec.and_then(|r| r.containment),
+                )),
             )
                 .into_response();
         }
@@ -9258,6 +10025,20 @@ fn orphan_suspects<'a>(
     )
 }
 
+/// Is everything homeCore knows of `d` newer than the plugin's count?
+///
+/// A plugin counts its devices when it sends a heartbeat, once a minute as a
+/// rule. A device it adds after that is held by homeCore at once but is not
+/// in the count until the next heartbeat, and for that minute the plugin
+/// looked as if it had dropped as many devices as it had just gained: a
+/// plugin given its first two lights was told both "may be gone" while both
+/// answered. Such a device is left out of the comparison. A device from
+/// before the count whose every value changed since is left out too; that
+/// can only hide an orphan until the next heartbeat, never invent one.
+fn newer_than_count(d: &DeviceState, counted_at: chrono::DateTime<chrono::Utc>) -> bool {
+    d.last_seen > counted_at && d.attributes_changed_at.values().all(|t| *t > counted_at)
+}
+
 /// `GET /api/v1/devices/orphaned`
 ///
 /// An *orphaned* device is one homeCore still holds a registration and retained
@@ -9312,9 +10093,14 @@ pub async fn orphaned_devices(State(s): State<AppState>, _: DevicesRead) -> impl
             continue;
         }
 
+        // No heartbeat, no count to compare with.
+        let Some(counted_at) = plugin.last_heartbeat else {
+            continue;
+        };
         let mut owned: Vec<_> = devices
             .iter()
             .filter(|d| d.plugin_id == plugin.plugin_id)
+            .filter(|d| !newer_than_count(d, counted_at))
             .collect();
 
         let core_holds = owned.len();
@@ -11154,6 +11940,34 @@ token = "TOKEN-TWO"
         let found = orphan_suspects(&mut owned, 2).expect("orphans");
         let ids: Vec<&str> = found.iter().map(|d| d.device_id.as_str()).collect();
         assert_eq!(ids, vec!["ghost_older", "ghost_old"]);
+    }
+
+    #[test]
+    fn a_device_added_after_the_count_is_not_compared_with_it() {
+        let counted_at = Utc::now() - chrono::Duration::seconds(30);
+        // Added ten seconds ago, with its first values: newer than the count.
+        let mut added = device_seen_days_ago("added", 0);
+        added
+            .attributes_changed_at
+            .insert("on".into(), Utc::now() - chrono::Duration::seconds(10));
+        assert!(newer_than_count(&added, counted_at));
+        // Added, and nothing said of it yet.
+        assert!(newer_than_count(
+            &device_seen_days_ago("bare", 0),
+            counted_at
+        ));
+        // From before the count and heard since: it was counted.
+        let mut old = device_seen_days_ago("old", 0);
+        old.attributes_changed_at
+            .insert("on".into(), Utc::now() - chrono::Duration::days(3));
+        old.attributes_changed_at
+            .insert("brightness_pct".into(), Utc::now());
+        assert!(!newer_than_count(&old, counted_at));
+        // Not heard since the count: the one an orphan check is about.
+        assert!(!newer_than_count(
+            &device_seen_days_ago("quiet", 90),
+            counted_at
+        ));
     }
 
     #[test]
@@ -14034,5 +14848,375 @@ mod refused_and_kept_tests {
                 .unwrap();
             assert_eq!(kept.attributes["above"], json!(above), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::route_tests::{app, call};
+    use super::*;
+    use crate::managed_plugins::{ManagedPluginStore, ManagedRecord};
+
+    /// A router whose state keeps installed plugins, with one uploaded
+    /// (contained) plugin and one from the registry, both supervised.
+    async fn with_plugins() -> (
+        axum::Router,
+        String,
+        AppState,
+        std::sync::Arc<ManagedPluginStore>,
+        tokio::sync::mpsc::Receiver<crate::PluginCommand>,
+        tempfile::TempDir,
+    ) {
+        let (_, token, state, dir) = app().await;
+        let mp = std::sync::Arc::new(ManagedPluginStore::load(dir.path().join("plugins")));
+        let state = state.with_managed_plugins(mp.clone());
+        let uploaded = ManagedRecord {
+            id: "plugin.shelly".into(),
+            source: "local".into(),
+            publisher: "local".into(),
+            version: "0.1.0".into(),
+            enabled: true,
+            contained: true,
+            listen: vec![8123],
+            devices: vec!["/dev/ttyUSB0".into()],
+            ..Default::default()
+        };
+        let official = ManagedRecord {
+            id: "plugin.hue".into(),
+            source: "registry".into(),
+            publisher: "prod-1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for rec in [&uploaded, &official] {
+            mp.install(rec.clone()).unwrap();
+            let mut live =
+                crate::PluginRecord::managed_seed(rec.id.clone(), None, None, true, None);
+            live.contain_as(rec);
+            state.plugins.write().await.insert(rec.id.clone(), live);
+        }
+        // Declared by hand: a live record with no installed record behind it.
+        state.plugins.write().await.insert(
+            "plugin.byhand".into(),
+            crate::PluginRecord::managed_seed("plugin.byhand".into(), None, None, true, None),
+        );
+        state
+            .plugin_commands
+            .write()
+            .await
+            .insert("plugin.shelly".into(), tx);
+        (
+            crate::router(state.clone(), None),
+            token,
+            state,
+            mp,
+            rx,
+            dir,
+        )
+    }
+
+    /// The list and the single record say whether a plugin is contained,
+    /// what is enforced, and what its package asks for.
+    #[tokio::test]
+    async fn a_plugin_s_record_shows_its_containment() {
+        let (app, token, s, _mp, _rx, _dir) = with_plugins().await;
+        s.plugins
+            .write()
+            .await
+            .get_mut("plugin.shelly")
+            .unwrap()
+            .containment = Some(crate::Containment {
+            files: true,
+            listening: false,
+        });
+
+        let (st, one) = call(&app, &token, "GET", "/api/v1/plugins/plugin.shelly", None).await;
+        assert_eq!(st, StatusCode::OK, "{one}");
+        assert_eq!(one["contained"], json!(true));
+        assert_eq!(
+            one["containment"],
+            json!({ "files": true, "listening": false })
+        );
+        assert_eq!(
+            one["asks"],
+            json!({ "listen": [8123], "devices": ["/dev/ttyUSB0"] })
+        );
+
+        let (st, list) = call(&app, &token, "GET", "/api/v1/plugins", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let of = |id: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["plugin_id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(of("plugin.shelly")["contained"], json!(true));
+        let hue = of("plugin.hue");
+        assert_eq!(hue["contained"], json!(false));
+        assert_eq!(hue["containment"], Value::Null);
+        assert_eq!(hue["asks"], json!({ "listen": [], "devices": [] }));
+    }
+
+    /// An admin turns containment off: it is saved, the live record follows,
+    /// a notice that it could not be contained goes, and the plugin is
+    /// restarted (if running). Turning it on again does the same.
+    #[tokio::test]
+    async fn an_admin_turns_containment_off_and_the_plugin_restarts() {
+        let (app, token, s, mp, mut rx, _dir) = with_plugins().await;
+        s.plugins
+            .write()
+            .await
+            .get_mut("plugin.shelly")
+            .unwrap()
+            .notices
+            .push(hc_types::PluginNotice::error(
+                crate::CANNOT_CONTAIN,
+                "not started",
+            ));
+        let patch = |body: Value| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                call(
+                    &app,
+                    &token,
+                    "PATCH",
+                    "/api/v1/plugins/plugin.shelly",
+                    Some(body),
+                )
+                .await
+            }
+        };
+
+        let (st, body) = patch(json!({ "contained": false })).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["contained"], json!(false));
+        assert!(!mp.record("plugin.shelly").unwrap().contained);
+        {
+            let map = s.plugins.read().await;
+            let rec = &map["plugin.shelly"];
+            assert!(!rec.contained);
+            assert!(rec.notices.is_empty(), "the notice stayed");
+            // What it asks for is kept for when it is contained again.
+            assert_eq!(rec.asks.listen, vec![8123]);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::PluginCommand::RestartIfRunning)
+        ));
+        // Saved: a restart of homeCore reads the same.
+        let reloaded = ManagedPluginStore::load(_dir.path().join("plugins"));
+        assert!(!reloaded.record("plugin.shelly").unwrap().contained);
+
+        // The same again changes nothing and restarts nothing.
+        let (st, _) = patch(json!({ "contained": false })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(rx.try_recv().is_err(), "an unchanged setting restarted it");
+
+        let (st, body) = patch(json!({ "contained": true })).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(mp.record("plugin.shelly").unwrap().contained);
+        assert!(s.plugins.read().await["plugin.shelly"].contained);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::PluginCommand::RestartIfRunning)
+        ));
+
+        let (st, body) = patch(json!({ "contained": "no" })).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    /// Only an admin may, and only for an installed package.
+    #[tokio::test]
+    async fn containment_is_an_admin_s_to_change() {
+        let (app, admin, s, mp, mut rx, _dir) = with_plugins().await;
+        for role in [hc_auth::Role::User, hc_auth::Role::ReadOnly] {
+            let user = hc_auth::user::User {
+                id: uuid::Uuid::new_v4(),
+                username: format!("{role:?}").to_lowercase(),
+                password_hash: String::new(),
+                role,
+                created_at: chrono::Utc::now(),
+                token_version: 0,
+                pin_hash: None,
+            };
+            s.store.create_user(&user).await.unwrap();
+            let token = s
+                .jwt
+                .issue(&user.id.to_string(), &user.username, role, 0)
+                .unwrap();
+            let (st, body) = call(
+                &app,
+                &token,
+                "PATCH",
+                "/api/v1/plugins/plugin.shelly",
+                Some(json!({ "contained": false })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{role:?}: {body}");
+        }
+        assert!(mp.record("plugin.shelly").unwrap().contained);
+        assert!(s.plugins.read().await["plugin.shelly"].contained);
+        assert!(rx.try_recv().is_err(), "a refused change restarted it");
+
+        // A plugin set up by hand has no installed record to contain.
+        let (st, body) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.byhand",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        let (st, _) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.nobody",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    /// Right after containment is turned on the plugin has not started again,
+    /// so what is in force is not known: the answer says so, where a bare
+    /// `containment: null` read as "not contained".
+    #[test]
+    fn the_answer_to_turning_containment_on_says_when_it_is_pending() {
+        let pending = contained_answer("plugin.shelly", true, None);
+        assert_eq!(pending["contained"], true);
+        assert_eq!(pending["containment"], serde_json::Value::Null);
+        assert_eq!(pending["containment_pending"], true);
+        let in_force = contained_answer(
+            "plugin.shelly",
+            true,
+            Some(crate::Containment {
+                files: true,
+                listening: true,
+            }),
+        );
+        assert_eq!(in_force["containment_pending"], false);
+        assert_eq!(in_force["containment"]["files"], true);
+        let off = contained_answer("plugin.shelly", false, None);
+        assert_eq!(off["containment_pending"], false);
+    }
+
+    /// A plugin placed on a plugin runtime is contained by its runtime: the
+    /// change is kept on its placement, which is what the runtime is served,
+    /// and an update or a move keeps it.
+    #[tokio::test]
+    async fn a_plugin_on_a_runtime_is_contained_through_its_placement() {
+        use hc_state::plugin_runtime_store::{PlacementRecord, RuntimeRecord};
+        let (app, admin, s, _mp, _rx, _dir) = with_plugins().await;
+        let rts = s.store.plugin_runtimes();
+        rts.upsert(&RuntimeRecord {
+            runtime_id: "rt-1".into(),
+            name: "Python".into(),
+            kind: "python".into(),
+            abi: "manylinux_2_28".into(),
+            plugin_id: "plugin.python-rt1".into(),
+            key_hash: "hash".into(),
+            homecore_url: "http://homecore.local:8080/".into(),
+            created_at: chrono::Utc::now(),
+            max_plugins: None,
+            arch: None,
+            host_version: None,
+            hostname: None,
+            network_mode: None,
+            source_ip: None,
+            page_port: None,
+            page_url: None,
+            last_seen_at: None,
+        })
+        .unwrap();
+        rts.place(&PlacementRecord {
+            runtime_id: "rt-1".into(),
+            plugin_id: "plugin.mcp".into(),
+            package: String::new(),
+            version: "0.1.0".into(),
+            artifact_url: String::new(),
+            sha256: String::new(),
+            config: String::new(),
+            placed_at: chrono::Utc::now(),
+            interpreter: None,
+            engines: Vec::new(),
+            topics: Vec::new(),
+            contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
+        })
+        .unwrap();
+        s.plugins.write().await.insert(
+            "plugin.mcp".into(),
+            crate::PluginRecord::managed_seed("plugin.mcp".into(), None, None, true, None),
+        );
+
+        let (st, body) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.mcp",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["contained"], true, "{body}");
+        assert!(rts.placement_of("plugin.mcp").unwrap().unwrap().contained);
+        // The list says so from the placement, also after homeCore restarts
+        // and the live record is made anew.
+        s.plugins
+            .write()
+            .await
+            .get_mut("plugin.mcp")
+            .unwrap()
+            .contained = false;
+        let (_, list) = call(&app, &admin, "GET", "/api/v1/plugins", None).await;
+        let mcp = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["plugin_id"] == "plugin.mcp")
+            .unwrap();
+        assert_eq!(mcp["contained"], true, "{mcp}");
+
+        let (st, body) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.mcp",
+            Some(json!({ "contained": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let off = rts.placement_of("plugin.mcp").unwrap().unwrap();
+        assert!(!off.contained);
+        // Who turned it off is kept, and the plugin's record says so.
+        assert!(!off.uncontained_by.is_empty(), "{off:?}");
+        assert!(!off.uncontained_at.is_empty(), "{off:?}");
+        let (_, one) = call(&app, &admin, "GET", "/api/v1/plugins/plugin.mcp", None).await;
+        assert_eq!(one["uncontained_by"], json!(off.uncontained_by), "{one}");
+        assert_eq!(one["uncontained_at"], json!(off.uncontained_at), "{one}");
+
+        // Contained again, nobody is named.
+        let (st, body) = call(
+            &app,
+            &admin,
+            "PATCH",
+            "/api/v1/plugins/plugin.mcp",
+            Some(json!({ "contained": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let on = rts.placement_of("plugin.mcp").unwrap().unwrap();
+        assert!(on.contained && on.uncontained_by.is_empty() && on.uncontained_at.is_empty());
+        let (_, one) = call(&app, &admin, "GET", "/api/v1/plugins/plugin.mcp", None).await;
+        assert!(one.get("uncontained_by").is_none(), "{one}");
     }
 }

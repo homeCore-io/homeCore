@@ -290,6 +290,12 @@ mod tests {
             interpreter: None,
             engines: Vec::new(),
             topics: Vec::new(),
+            contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         }
     }
 

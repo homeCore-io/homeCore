@@ -16,7 +16,10 @@ abi  = "manylinux_2_28"
 create_env = ["uv", "venv", "--quiet", "--python", "{interpreter}/python/bin/python3", "{env}"]
 
 # Offline. The artifact carries every wheel it needs; nothing is downloaded.
+# Wheels only (--only-binary): nothing is built here, so no code a package
+# brings runs while it is installed, which is outside containment.
 install    = ["uv", "pip", "install", "--quiet", "--offline", "--no-index",
+              "--only-binary", ":all:",
               "--find-links", "{wheelhouse}", "--python", "{env}/bin/python",
               "{plugin_wheel}"]
 

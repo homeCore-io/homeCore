@@ -65,6 +65,25 @@ pub struct ManagedRecord {
     /// cannot give itself more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// Whether it runs kept to its own folder (`hc-sandbox`). On for a
+    /// package that did not come from homeCore's registry, unless an admin
+    /// turned it off ([`ManagedPluginStore::set_contained`]); off, as ever,
+    /// for homeCore's own and for a record made before containment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contained: bool,
+    /// TCP ports its package asks to listen on (`plugin.toml` `listen`).
+    /// Like `topics`, kept where core writes so a plugin cannot add its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen: Vec<u16>,
+    /// Device files its package asks for (`plugin.toml` `devices`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+    /// Files and folders it keeps beside its settings that are caches: what
+    /// it can fetch or make again. No backup carries them. From the
+    /// package's `plugin.toml`; empty for one installed before packages
+    /// said (then homeCore's own list of official names is used).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache: Vec<String>,
     /// Its icon, a file beside its program (`icon.svg` or `icon.png`), from
     /// its package and checked at install (`plugin_icon`). Empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -72,7 +91,26 @@ pub struct ManagedRecord {
     /// The icon for dark themes (`icon-dark.svg` or `icon-dark.png`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon_dark: String,
+    /// Who turned containment off, while it is off: the plugin's page says
+    /// so for as long as it runs that way. Empty when contained, and for a
+    /// plugin that never was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_by: String,
+    /// When they did (RFC 3339).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_at: String,
 }
+
+/// The file beside `managed.toml` that keeps each installed plugin's
+/// containment choice: `{"plugin.x": true}`.
+///
+/// `managed.toml` says it too (`contained`), but a homeCore from before
+/// containment rewrites that file without the field, and a house that ran
+/// one for a day came back with every contained plugin uncontained and
+/// nothing said. This file such a homeCore never touches, and a contained
+/// plugin cannot write it (it is not in any plugin's folder). When the two
+/// disagree the plugin runs contained.
+pub const CONTAINMENT_FILE: &str = "containment.json";
 
 impl ManagedRecord {
     /// The package this instance runs: `package`, or its own id for the
@@ -99,6 +137,20 @@ struct ManagedDoc {
     names: std::collections::BTreeMap<String, String>,
 }
 
+/// The installed records in `<config_plugins_dir>/managed.toml`, read and
+/// nothing else: for a backup, which must not move an unusable list aside
+/// the way [`ManagedPluginStore::load`] does. No file is no records.
+pub fn read_records(config_plugins_dir: &std::path::Path) -> Result<Vec<ManagedRecord>, String> {
+    let path = config_plugins_dir.join("managed.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<ManagedDoc>(&text)
+            .map(|doc| doc.records)
+            .map_err(|e| format!("{} is not valid: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{} could not be read: {e}", path.display())),
+    }
+}
+
 /// File-backed store; all mutations persist immediately.
 pub struct ManagedPluginStore {
     path: PathBuf,
@@ -106,6 +158,13 @@ pub struct ManagedPluginStore {
     /// written over it.
     blocked: Option<String>,
     doc: RwLock<ManagedDoc>,
+    /// Plugins `managed.toml` and the containment file disagreed about when
+    /// this was loaded, each with what `managed.toml` said. They are
+    /// contained here; [`Self::reconcile_containment`] saves that.
+    disagreed: Vec<(String, bool)>,
+    /// Why the containment file could not be used, when it is there and
+    /// could not be.
+    choices_unusable: Option<String>,
 }
 
 impl ManagedPluginStore {
@@ -136,11 +195,88 @@ impl ManagedPluginStore {
                 ManagedDoc::default()
             }
         };
+        // The containment choices kept apart from the list. Where they
+        // disagree with it, contained wins.
+        let mut doc = doc;
+        let mut disagreed = Vec::new();
+        let mut choices_unusable = None;
+        let choices_path = path.with_file_name(CONTAINMENT_FILE);
+        match std::fs::read(&choices_path) {
+            Ok(bytes) => {
+                match serde_json::from_slice::<std::collections::BTreeMap<String, bool>>(&bytes) {
+                    Ok(choices) => {
+                        for rec in &mut doc.records {
+                            if let Some(kept) = choices.get(&rec.id) {
+                                if *kept != rec.contained {
+                                    disagreed.push((rec.id.clone(), rec.contained));
+                                    rec.contained = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => choices_unusable = Some(format!("it is not valid: {e}")),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => choices_unusable = Some(format!("it could not be read: {e}")),
+        }
         Self {
             path,
             doc: RwLock::new(doc),
             blocked,
+            disagreed,
+            choices_unusable,
         }
+    }
+
+    /// Where the containment choices are kept, beside the list.
+    pub fn containment_path(&self) -> PathBuf {
+        self.path.with_file_name(CONTAINMENT_FILE)
+    }
+
+    /// Once, when homeCore starts: save what loading settled about
+    /// containment (both files then agree again) and say what was found.
+    /// Returns the plugins kept contained against what `managed.toml` said.
+    pub fn reconcile_containment(&self) -> Vec<String> {
+        if let Some(why) = &self.choices_unusable {
+            tracing::warn!(
+                file = %self.containment_path().display(),
+                "The record of which plugins run contained ({}) can't be used: {why}. \
+                 homeCore goes by the list of installed plugins ({}) alone at this start, \
+                 and writes the record anew from it. If homeCore ran as a version before \
+                 0.3.26 since it was last right, check each uploaded plugin's containment \
+                 on its page",
+                self.containment_path().display(),
+                self.path.display()
+            );
+        }
+        for (id, listed) in &self.disagreed {
+            tracing::warn!(
+                plugin_id = %id,
+                "{id} is kept contained: the list of installed plugins ({}) says it {}, and \
+                 the record of containment choices ({}) says it {}. The two differ after \
+                 homeCore ran as a version before 0.3.26 (which drops the choice from the \
+                 list) or after a backup was restored. When they differ the plugin runs \
+                 contained; an admin can turn that off on its page",
+                self.path.display(),
+                if *listed { "is contained" } else { "is not" },
+                self.containment_path().display(),
+                if *listed { "is not" } else { "is contained" },
+            );
+        }
+        let stale = !self.containment_path().is_file() && !self.records().is_empty();
+        if !self.disagreed.is_empty() || self.choices_unusable.is_some() || stale {
+            if let Err(e) = self.persist() {
+                tracing::warn!(
+                    error = %e,
+                    "Could not save the containment choices to {} and {} ({e}). They hold \
+                     for this run; homeCore settles them again at its next start",
+                    self.path.display(),
+                    self.containment_path().display()
+                );
+            }
+        }
+        self.disagreed.iter().map(|(id, _)| id.clone()).collect()
     }
 
     /// Move an unusable list aside and say so. Returns why nothing may be
@@ -223,6 +359,42 @@ impl ManagedPluginStore {
         self.persist().map(|()| true)
     }
 
+    /// Turn containment on or off for an installed plugin. `false` when the
+    /// id isn't a managed record: only an installed package has one.
+    ///
+    /// `by` is who did it: kept with the time while containment is off, and
+    /// forgotten when it is back on.
+    pub fn set_contained(&self, id: &str, contained: bool, by: &str) -> std::io::Result<bool> {
+        {
+            let mut doc = self.doc.write().unwrap();
+            let Some(rec) = doc.records.iter_mut().find(|r| r.id == id) else {
+                return Ok(false);
+            };
+            rec.contained = contained;
+            if contained {
+                rec.uncontained_by.clear();
+                rec.uncontained_at.clear();
+            } else {
+                rec.uncontained_by = by.to_string();
+                rec.uncontained_at = chrono::Utc::now().to_rfc3339();
+            }
+        }
+        self.persist().map(|()| true)
+    }
+
+    /// Record where an installed plugin's settings file is. `false` when the
+    /// id isn't a managed record.
+    pub fn set_config(&self, id: &str, config: &str) -> std::io::Result<bool> {
+        {
+            let mut doc = self.doc.write().unwrap();
+            let Some(rec) = doc.records.iter_mut().find(|r| r.id == id) else {
+                return Ok(false);
+            };
+            rec.config = config.to_string();
+        }
+        self.persist().map(|()| true)
+    }
+
     /// Give a plugin the name people see ("Z-Wave upstairs"), whether core
     /// installed it, a runtime runs it or homecore.toml declares it. An empty
     /// name goes back to the plugin's own.
@@ -301,6 +473,17 @@ impl ManagedPluginStore {
             return Err(std::io::Error::other(why.clone()));
         }
         let s = toml::to_string_pretty(&*doc).map_err(std::io::Error::other)?;
+        // The containment choices first, kept in step with the list: if
+        // only one of the two writes lands, a plugin newly contained is
+        // contained (the two disagree), and one newly released stays
+        // contained until the change is made again. Never the reverse.
+        let choices: std::collections::BTreeMap<&str, bool> = doc
+            .records
+            .iter()
+            .map(|r| (r.id.as_str(), r.contained))
+            .collect();
+        let json = serde_json::to_vec_pretty(&choices).map_err(std::io::Error::other)?;
+        crate::config_writer::write_atomic(&self.path.with_file_name(CONTAINMENT_FILE), &json)?;
         // Whole or not at all: a plain write truncates first, and a full
         // disk or a kill at that moment left an empty list.
         crate::config_writer::write_atomic(&self.path, s.as_bytes())
@@ -480,6 +663,130 @@ mod tests {
         assert_eq!(reloaded.enabled_of("plugin.static"), None);
     }
 
+    /// Containment and what a package asks for are kept across a restart,
+    /// and a list written before containment reads as "not contained":
+    /// nothing already installed changes how it runs.
+    #[test]
+    fn containment_survives_a_reload_and_older_records_are_not_contained() {
+        let dir = tmp_dir();
+        std::fs::write(
+            dir.join("managed.toml"),
+            "[[managed]]\nid = \"plugin.old\"\nsource = \"local\"\npublisher = \"local\"\n",
+        )
+        .unwrap();
+        let store = ManagedPluginStore::load(dir.clone());
+        assert!(!store.record("plugin.old").unwrap().contained);
+
+        store
+            .install(ManagedRecord {
+                id: "plugin.shelly".into(),
+                source: "local".into(),
+                contained: true,
+                listen: vec![8123],
+                devices: vec!["/dev/ttyUSB0".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let reloaded = ManagedPluginStore::load(dir.clone());
+        let rec = reloaded.record("plugin.shelly").unwrap();
+        assert!(rec.contained);
+        assert_eq!(rec.listen, vec![8123]);
+        assert_eq!(rec.devices, vec!["/dev/ttyUSB0".to_string()]);
+
+        assert!(reloaded
+            .set_contained("plugin.shelly", false, "user:kim")
+            .unwrap());
+        // Who turned it off is kept while it is off, and forgotten after.
+        let off = reloaded.record("plugin.shelly").unwrap();
+        assert_eq!(off.uncontained_by, "user:kim");
+        assert!(!off.uncontained_at.is_empty());
+        assert!(reloaded
+            .set_contained("plugin.shelly", true, "user:kim")
+            .unwrap());
+        assert!(reloaded
+            .record("plugin.shelly")
+            .unwrap()
+            .uncontained_by
+            .is_empty());
+        assert!(reloaded
+            .set_contained("plugin.shelly", false, "user:kim")
+            .unwrap());
+        assert!(
+            !reloaded
+                .set_contained("plugin.static", true, "user:kim")
+                .unwrap(),
+            "not a managed record"
+        );
+        let again = ManagedPluginStore::load(dir);
+        assert!(!again.record("plugin.shelly").unwrap().contained);
+        // Turning it off keeps what it asks for, for when it is turned on.
+        assert_eq!(again.record("plugin.shelly").unwrap().listen, vec![8123]);
+    }
+
+    /// A homeCore from before containment rewrites `managed.toml` without
+    /// the choice. Back on this one, a plugin that was contained still is:
+    /// the choice is kept in a file of its own that the older version never
+    /// writes, and when the two disagree the plugin runs contained. It used
+    /// to come back uncontained, with nothing said.
+    #[test]
+    fn a_contained_plugin_stays_contained_after_an_older_homecore_rewrote_the_list() {
+        let dir = tmp_dir();
+        let store = ManagedPluginStore::load(dir.clone());
+        for (id, contained) in [("plugin.shelly", true), ("plugin.hue", false)] {
+            store
+                .install(ManagedRecord {
+                    id: id.into(),
+                    source: "local".into(),
+                    contained,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(store.reconcile_containment().is_empty());
+        let list = dir.join("managed.toml");
+        let with_choice = std::fs::read_to_string(&list).unwrap();
+        assert!(with_choice.contains("contained = true"));
+
+        // What 0.3.24 writes back: the same list, without the field.
+        std::fs::write(&list, with_choice.replace("contained = true\n", "")).unwrap();
+        let back = ManagedPluginStore::load(dir.clone());
+        assert!(back.record("plugin.shelly").unwrap().contained);
+        assert!(!back.record("plugin.hue").unwrap().contained);
+        // Said once at start, and the list is put right again.
+        assert_eq!(
+            back.reconcile_containment(),
+            vec!["plugin.shelly".to_string()]
+        );
+        assert!(std::fs::read_to_string(&list)
+            .unwrap()
+            .contains("contained = true"));
+        assert!(ManagedPluginStore::load(dir.clone())
+            .reconcile_containment()
+            .is_empty());
+
+        // An admin's change is kept in both, so turning it off holds.
+        assert!(back
+            .set_contained("plugin.shelly", false, "user:kim")
+            .unwrap());
+        let off = ManagedPluginStore::load(dir.clone());
+        assert!(!off.record("plugin.shelly").unwrap().contained);
+        assert!(off.reconcile_containment().is_empty());
+        // The other way round (the list says contained, the choices do not,
+        // as after restoring an older backup's list): contained.
+        std::fs::write(dir.join(CONTAINMENT_FILE), r#"{"plugin.hue": true}"#).unwrap();
+        let differs = ManagedPluginStore::load(dir.clone());
+        assert!(differs.record("plugin.hue").unwrap().contained);
+        // A choices file that cannot be used is said, and written anew from
+        // the list; an uninstalled plugin leaves it.
+        std::fs::write(dir.join(CONTAINMENT_FILE), "not json").unwrap();
+        let broken = ManagedPluginStore::load(dir.clone());
+        assert!(broken.reconcile_containment().is_empty());
+        broken.uninstall("plugin.hue").unwrap();
+        let choices: std::collections::BTreeMap<String, bool> =
+            serde_json::from_slice(&std::fs::read(dir.join(CONTAINMENT_FILE)).unwrap()).unwrap();
+        assert_eq!(choices.keys().collect::<Vec<_>>(), vec!["plugin.shelly"]);
+    }
+
     #[test]
     fn install_clears_tombstone_and_records_the_plugin() {
         let dir = tmp_dir();
@@ -499,8 +806,14 @@ mod tests {
                 enabled: true,
                 installed_at: "2026-07-16".into(),
                 topics: Vec::new(),
+                contained: false,
+                listen: Vec::new(),
+                devices: Vec::new(),
+                cache: vec![],
                 icon: String::new(),
                 icon_dark: String::new(),
+                uncontained_by: String::new(),
+                uncontained_at: String::new(),
             })
             .unwrap();
 

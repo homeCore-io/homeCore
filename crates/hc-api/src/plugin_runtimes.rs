@@ -19,6 +19,40 @@ use std::sync::Arc;
 /// Raise it when core needs something a runtime only does from a later version.
 pub const MIN_HOST_VERSION: &str = "0.2.3";
 
+/// The oldest runtime host a source's plugin is placed on: the first that
+/// unpacks a source's package strictly, runs it only on the interpreter
+/// homeCore names, allows it what homeCore lists and not what its package
+/// says, runs its install steps contained, and reports what containment is
+/// in force.
+pub const SOURCE_MIN_HOST_VERSION: &str = "0.2.13";
+
+/// Why this runtime is not given a source's plugin, when it is not: its host
+/// is older than [`SOURCE_MIN_HOST_VERSION`], or has not said its version
+/// (it has never connected). The sentence names the runtime, its version,
+/// what is needed and how to get it.
+pub fn too_old_for_sources(name: &str, host_version: Option<&str>) -> Option<String> {
+    let update = format!(
+        "Plugins from a source need version {SOURCE_MIN_HOST_VERSION} or later, which keeps them \
+         to their own folder and installs nothing homeCore did not check. Update it: pull the \
+         newer image and restart its container"
+    );
+    match host_version {
+        None => Some(format!(
+            "{name} has not said which version it is (it has not connected yet). {update}, \
+             then try again"
+        )),
+        Some(v)
+            if crate::registry::compare_versions(v, SOURCE_MIN_HOST_VERSION)
+                == std::cmp::Ordering::Less =>
+        {
+            Some(format!(
+                "{name} is version {v}. {update}, then install this"
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
 /// True when a runtime reported a host older than [`MIN_HOST_VERSION`]. A
 /// runtime that has not reported one yet is not called outdated.
 pub fn is_outdated(host_version: Option<&str>) -> bool {
@@ -233,6 +267,9 @@ pub struct BrokerLogins {
     /// `config/plugins`, where core keeps the config of plugins it installs or
     /// places.
     pub config_plugins_dir: PathBuf,
+    /// The install root (`plugins`), where each installed plugin keeps its
+    /// own folder and, in it, its config. `None`: only `config/plugins`.
+    pub plugins_dir: Option<PathBuf>,
     /// Plugins listed in `homecore.toml` with their own config path.
     pub listed: Vec<(String, PathBuf)>,
     /// Topic branches outside `homecore/` that plugins listed in
@@ -371,22 +408,24 @@ impl BrokerLogins {
             .iter()
             .filter_map(|(id, path)| password_in(path).map(|p| (id.clone(), p)))
             .collect();
-        let in_dir = std::fs::read_dir(&self.config_plugins_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let id = path
-                    .file_name()?
-                    .to_str()?
-                    .strip_suffix(".toml")?
-                    .to_string();
-                // The same file `accepts` would read for that name, and no other.
-                (self.config_for(&id).as_deref() == Some(path.as_path()))
-                    .then(|| password_in(&path).map(|p| (id, p)))
-                    .flatten()
-            });
+        // Each installed plugin's own folder, and `config/plugins`.
+        let files = self.config_store().all().unwrap_or_else(|e| {
+            tracing::warn!(
+                dir = %self.config_plugins_dir.display(),
+                error = %e,
+                "Could not list the plugins' config files in {} and the plugins' own folders \
+                 ({e}); plugins not listed in homecore.toml get no broker login from this \
+                 pass, and the next one tries again",
+                self.config_plugins_dir.display()
+            );
+            Vec::new()
+        });
+        let in_dir = files.into_iter().filter_map(|(id, path)| {
+            // The same file `accepts` would read for that name, and no other.
+            (self.config_for(&id).as_deref() == Some(path.as_path()))
+                .then(|| password_in(&path).map(|p| (id, p)))
+                .flatten()
+        });
         for (id, p) in in_dir {
             if !found.iter().any(|(f, _)| f == &id) {
                 found.push((id, p));
@@ -407,7 +446,17 @@ impl BrokerLogins {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             && !plugin_id.starts_with('.');
-        safe.then(|| self.config_plugins_dir.join(format!("{plugin_id}.toml")))
+        // Its own folder when it has one, `config/plugins` otherwise.
+        safe.then(|| self.config_store().path_for(plugin_id))
+    }
+
+    /// Where plugin config files are found, as of now.
+    pub fn config_store(&self) -> crate::PluginConfigStore {
+        let store = crate::PluginConfigStore::new(self.config_plugins_dir.clone());
+        match &self.plugins_dir {
+            Some(dir) => store.with_plugin_folders(dir.clone()),
+            None => store,
+        }
     }
 }
 
@@ -430,6 +479,24 @@ fn password_in(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_s_plugin_needs_a_host_that_holds_it_to_the_rules() {
+        let old = too_old_for_sources("Node upstairs", Some("0.2.12")).expect("refused");
+        assert!(old.starts_with("Node upstairs is version 0.2.12."), "{old}");
+        assert!(old.contains("need version 0.2.13 or later"), "{old}");
+        assert!(
+            old.contains("pull the newer image and restart its container"),
+            "{old}"
+        );
+        let silent = too_old_for_sources("Node upstairs", None).expect("refused");
+        assert!(
+            silent.contains("has not said which version it is"),
+            "{silent}"
+        );
+        assert_eq!(too_old_for_sources("Node upstairs", Some("0.2.13")), None);
+        assert_eq!(too_old_for_sources("Node upstairs", Some("0.10.0")), None);
+    }
 
     #[test]
     fn an_older_host_is_outdated_and_an_unknown_one_is_not() {
@@ -509,6 +576,7 @@ mod tests {
             listed_topics: Vec::new(),
             runtimes: Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
             config_plugins_dir: dir.join("plugins"),
+            plugins_dir: None,
             listed: vec![("plugin.listed".into(), dir.join("listed.toml"))],
             devices: None,
         }

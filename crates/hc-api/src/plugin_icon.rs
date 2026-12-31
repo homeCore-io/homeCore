@@ -362,11 +362,125 @@ pub fn installed_icon_path(
     Some(Path::new(&record.binary).parent()?.join(name))
 }
 
+// ── A placed plugin's icons ─────────────────────────────────────────────────
+//
+// A plugin on a plugin runtime has no program on this computer to keep an
+// icon beside. Its icons are fetched from where it was listed when it is
+// installed, checked against the signed list, and kept in its own folder
+// here, so they are shown whether or not the source can be reached later.
+
+/// The folder a placed plugin's icons are kept in: its own, under `plugins/`.
+fn placed_icon_dir(plugins_dir: &Path, plugin_id: &str) -> Option<PathBuf> {
+    let plain = !plugin_id.is_empty()
+        && plugin_id != "."
+        && plugin_id != ".."
+        && !plugin_id.contains(['/', '\\', '\0']);
+    plain.then(|| plugins_dir.join(plugin_id))
+}
+
+/// The kept icon of a placed plugin for a theme: its path, if it has one.
+/// The dark one when asked and kept, else the usual one.
+pub fn placed_icon_path(plugins_dir: &Path, plugin_id: &str, dark: bool) -> Option<PathBuf> {
+    let dir = placed_icon_dir(plugins_dir, plugin_id)?;
+    let find = |stem: &str| {
+        ["svg", "png"]
+            .iter()
+            .map(|ext| dir.join(format!("{stem}.{ext}")))
+            .find(|p| p.is_file())
+    };
+    let usual = find("icon")?;
+    Some(dark.then(|| find("icon-dark")).flatten().unwrap_or(usual))
+}
+
+/// Take a placed plugin's kept icons away: it was removed, or is being
+/// installed again.
+pub fn forget_placed_icons(plugins_dir: &Path, plugin_id: &str) {
+    let Some(dir) = placed_icon_dir(plugins_dir, plugin_id) else {
+        return;
+    };
+    for name in INSTALLED_NAMES {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                plugin_id, file = %path.display(), error = %e,
+                "The kept icon {} of {plugin_id} could not be removed ({e}); it is left there \
+                 and replaced at the next install",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// Fetch the icons a source (or the registry) lists for a plugin placed on a
+/// runtime, checked against the signed list, and keep them in the plugin's
+/// folder here. Why an icon was left out, if one was: it never stops an
+/// install.
+pub async fn keep_placed_icons(
+    reg: &RegistryClient,
+    package: &str,
+    plugin_id: &str,
+    icon: Option<&IconRef>,
+    icon_dark: Option<&IconRef>,
+    plugins_dir: &Path,
+) -> Option<String> {
+    forget_placed_icons(plugins_dir, plugin_id);
+    let icon = icon?;
+    let dir = placed_icon_dir(plugins_dir, plugin_id)?;
+    let cache = icon_cache_dir(plugins_dir);
+    let without = |why: String| {
+        Some(format!(
+            "Installed without its icon ({why}). The plugin works as usual; installing it \
+             again tries the icon again"
+        ))
+    };
+    let mut keep = Vec::new();
+    match catalog_icon(reg, package, icon, cache.as_deref()).await {
+        Some((kind, bytes)) => keep.push((format!("icon.{}", kind.ext()), bytes)),
+        None => {
+            return without(
+                "it could not be fetched, or is not the one the signed list names".into(),
+            )
+        }
+    }
+    let mut warning = None;
+    if let Some(dark) = icon_dark {
+        match catalog_icon(reg, package, dark, cache.as_deref()).await {
+            Some((kind, bytes)) => keep.push((format!("icon-dark.{}", kind.ext()), bytes)),
+            None => {
+                warning = Some(
+                    "Installed without its icon for dark themes (it could not be fetched, or \
+                     is not the one the signed list names); the usual one is shown there"
+                        .to_string(),
+                )
+            }
+        }
+    }
+    let written = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        for (name, bytes) in &keep {
+            crate::config_writer::write_atomic(&dir.join(name), bytes)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => warning,
+        Ok(Err(e)) => without(format!("it could not be kept on disk: {e:#}")),
+        Err(e) => without(format!("keeping it on disk failed: {e}")),
+    }
+}
+
 /// `?theme=dark|light` on both icon endpoints.
 #[derive(Debug, Default, Deserialize)]
 pub struct IconQuery {
     #[serde(default)]
     pub theme: Option<String>,
+    /// For a Catalog icon: the source that lists the plugin. Absent means
+    /// homeCore's own registry.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 impl IconQuery {
@@ -417,10 +531,27 @@ pub async fn get_plugin_icon(
     Query(q): Query<IconQuery>,
     asked: HeaderMap,
 ) -> Response {
-    let Some(record) = s.managed_plugins.as_ref().and_then(|mp| mp.record(&id)) else {
-        return no_icon("that plugin has no icon");
+    let path = match s.managed_plugins.as_ref().and_then(|mp| mp.record(&id)) {
+        Some(record) => installed_icon_path(&record, q.dark()),
+        // On a plugin runtime: the icons kept here when it was installed.
+        None => match s.store.plugin_runtimes().placement_of(&id) {
+            Ok(Some(_)) => s
+                .plugin_install
+                .as_ref()
+                .and_then(|ctx| placed_icon_path(&ctx.plugins_dir, &id, q.dark())),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::error!(
+                    plugin_id = %id, error = %e,
+                    "The icon of {id} is not shown: whether it is on a plugin runtime could \
+                     not be read ({e}). It is listed with the usual symbol; asked again when \
+                     the page is next opened"
+                );
+                None
+            }
+        },
     };
-    let Some(path) = installed_icon_path(&record, q.dark()) else {
+    let Some(path) = path else {
         return no_icon("that plugin has no icon");
     };
     let read = tokio::task::spawn_blocking(move || {
@@ -457,6 +588,33 @@ pub async fn get_catalog_icon(
     Query(q): Query<IconQuery>,
     asked: HeaderMap,
 ) -> Response {
+    // A source's plugin: its icon comes from that source, by the same path.
+    if let Some(source) = q
+        .source
+        .as_deref()
+        .filter(|st| !st.is_empty() && *st != crate::sources::OFFICIAL_ID)
+    {
+        let Some((client, light, dark)) = s
+            .sources
+            .as_ref()
+            .and_then(|sources| sources.icons_of(source, &id))
+        else {
+            return no_icon("that source lists no such plugin");
+        };
+        let Some(icon) = dark.filter(|_| q.dark()).or(light) else {
+            return no_icon("the source lists no icon for that plugin");
+        };
+        let cache_dir = s
+            .plugin_install
+            .as_ref()
+            .and_then(|ctx| icon_cache_dir(&ctx.plugins_dir));
+        return match catalog_icon(&client, &id, &icon, cache_dir.as_deref()).await {
+            Some((kind, bytes)) => {
+                icon_response(bytes, kind, &icon.sha256.to_ascii_lowercase(), &asked)
+            }
+            None => no_icon("that plugin's icon can't be shown"),
+        };
+    }
     let Some(reg) = &s.registry else {
         return no_icon("no plugin registry is configured");
     };
@@ -929,6 +1087,7 @@ mod tests {
             UrlPath(id.to_string()),
             Query(IconQuery {
                 theme: theme.map(str::to_string),
+                source: None,
             }),
             asked,
         )
@@ -942,6 +1101,7 @@ mod tests {
             UrlPath(id.to_string()),
             Query(IconQuery {
                 theme: theme.map(str::to_string),
+                source: None,
             }),
             HeaderMap::new(),
         )

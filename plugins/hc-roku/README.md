@@ -259,7 +259,7 @@ A Roku that stops answering is homeCore's own Offline alert.
 ## Configuration
 
 `config/config.toml.example` has every setting with what it does. homeCore owns
-the file (`config/plugins/plugin.roku.toml`) and its settings form edits it.
+the file (`plugins/plugin.roku/data/config/plugin.roku.toml`) and its settings form edits it.
 Beside it the plugin keeps `.published-device-ids.json` and `.roku-files/`
 (the channel icons).
 

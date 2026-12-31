@@ -43,9 +43,24 @@ broker through an SDK:
 - it may carry **its own screens and cards**, which the web app loads.
 
 homeCore launches a plugin with its config file path as `argv[1]`, supervises
-it (restart with backoff), and owns that config file
-(`config/plugins/<plugin_id>.toml` under homeCore's home). A plugin installed
-from the registry lives at `plugins/<plugin_id>/<version>/` beside homeCore.
+it (restart with backoff), and owns that config file. Everything of an
+installed plugin is in one folder under homeCore's home (since core 0.3.26):
+
+```text
+plugins/<plugin_id>/
+  <version>/                    its program and screens; an update replaces it
+  data/                         everything it reads and writes
+    config/<plugin_id>.toml     its settings (argv[1]); the device list, lock
+                                and files folder the SDK keeps sit beside it
+    logs/                       its log files
+    tmp/                        its temporary files, when it runs contained
+```
+
+The SDKs find all of it from the config path, so a plugin does nothing to be
+laid out this way. A second copy (`plugin.zwave-2`) has its own folder. A
+plugin listed in homecore.toml by hand keeps the program and config paths its
+operator gave it. See "Where a plugin's files are" in §9 for the move from the
+layout before 0.3.26.
 
 **Every Rust plugin lives in this repository** as a workspace member
 (`plugins/hc-*`), built and tested with the server. Non-Rust plugins
@@ -1082,6 +1097,161 @@ point — not the SDKs, which pass slots through.
 - **Screens**: drive the app against the sandbox in a headless browser and
   look at screenshots at desktop and phone widths; check light and dark.
 
+### Where a plugin's files are
+
+Since core 0.3.26 every plugin homeCore installs keeps its settings, device
+list, saved files and logs in `plugins/<plugin_id>/data/` (the tree in §1).
+Before, all plugins shared `config/plugins/` (settings, and whatever each kept
+beside them) and `config/logs/`.
+
+- **The move is made once, when homeCore starts**, before any plugin runs.
+  Per plugin: its files are copied into its folder and compared with the
+  originals, its settings file is put in place last, and only then are the old
+  files removed. A plugin whose move fails keeps running on its old files,
+  says so on its page (`folder_not_moved`, with the reason), and is tried
+  again at the next start. A start interrupted in the middle is finished or
+  undone by the next one.
+- **A backup is made first**: `homecore-backup-before-plugin-folders-<time>.zip`
+  in the backups folder, without the history. It holds each plugin's settings
+  and what the move is about to move with them (device lists, saved files),
+  not caches or logs. It is made once for the move: a later start that only
+  tries again the plugins that failed makes no other. None is made at the
+  start that put a restored backup in place (that backup is the way back),
+  nor when only older leftovers are cleared from the shared folder. The log
+  says what it is about to do before it starts, and its size and time when
+  done. Data that is compressed already (video, pictures, archives) is stored
+  in a backup as it is, so a large file of it does not hold the start. It
+  appears in the list of kept backups and counts toward how many are kept.
+- **What is moved**: `<id>.toml`; files named for the plugin
+  (`.published-device-ids.<id>.json`); the files and folders official plugins
+  keep under their own names (`.weather-files`, `reolink-files`, WLED's
+  `backups`, …); and its logs (`hc-<name>.log` and the dated ones).
+- **What is not**: `managed.toml`; the settings of a plugin listed in
+  homecore.toml by hand, or placed on a plugin runtime (homeCore keeps only
+  the settings file of those, still in `config/plugins/`); any file that
+  cannot be told to be one installed plugin's; and a log that a plugin listed
+  by hand writes to as well, because it runs the same program. Those stay
+  where they are.
+- **Something in the way**: a file where `plugins/<id>/data` (or its `config`
+  or `logs`) should be a folder fails that plugin's move, and its page names
+  the file. Move or delete it and restart homeCore.
+- **Files on both sides** (a backup made on the new layout restored onto a
+  house still on the old one, or a house that ran an older homeCore for a
+  while) are merged file by file, folders included. A file only one side has
+  is kept. The same file is kept once. Of two that differ, the one written
+  last is in use and the other is kept beside it as
+  `<name>.from-shared-folder` or `<name>.replaced-by-shared-folder`, with a
+  warning in the log naming the plugin and the file; delete it when it is not
+  wanted. A log keeps the plugin's own, with the shared one beside it. In a
+  cache the newer file wins and no second copy is kept.
+- **Backups** carry each plugin's settings under the same name as before
+  (`config/plugins/<id>.toml`), so a backup from either layout restores onto
+  either: restored settings go where the plugin keeps them, and a start
+  moves what is still in the shared folder. A backup also carries the rest of
+  a plugin's `data/` folder (`plugin-data/<id>/…`): the files beside its
+  settings and anything else it wrote there. Not its program, `logs/`, `tmp/`
+  or its caches (§10, "Caches"). For a plugin with no folder of its own
+  (listed by hand, or not moved yet) it carries the files beside its settings
+  that are that plugin's by name (`plugin-beside/<id>/…`).
+- **Uninstalling** removes the plugin's folder whole. With "keep settings"
+  only `data/config/<id>.toml` stays, and installing it again adopts it.
+- **Going back to a homeCore before 0.3.26**: start the older homeCore on
+  the same home folder. It copies each plugin's settings file back into
+  `config/plugins/` itself, so every plugin starts with its settings and
+  broker password. What does **not** come back by itself is everything else in
+  `plugins/<id>/data/`: device lists, saved files (WLED's `backups`, Reolink's
+  snapshots, weather places) and logs. Plugins make their device list again;
+  to keep the rest, stop homeCore and move `plugins/<id>/data/config/*`
+  (except `<id>.toml`) back to `config/plugins/` and `plugins/<id>/data/logs/*`
+  to `config/logs/`. The older homeCore also drops `contained` from
+  `managed.toml`, and runs every plugin uncontained while it is in charge.
+  Restoring the backup made before the move, with the older homeCore, brings
+  the settings back as they were then; that version restores settings files
+  only, not the `plugin-beside/` entries.
+- **Coming back to 0.3.26 or later after that**: nothing is lost. A plugin
+  that was contained is contained again (the choice is also kept in
+  `config/plugins/containment.json`, which the older version leaves alone;
+  when it and `managed.toml` disagree the plugin runs contained, and the log
+  says so). Settings changed while the older version ran are newer than the
+  copy in the plugin's folder, so they are taken into its folder again, with
+  a warning in the log naming the plugin, and a backup first. A shared copy
+  that is older than the plugin's own is removed as a leftover, with a line
+  in the log. Either way the plugin's other files in the shared folders are
+  merged into its folder first (see "Files on both sides").
+
+### Running contained
+
+A package that does not come from homeCore's registry (today: one an admin
+uploads) runs **contained** unless an admin turns that off for it
+(`PATCH /plugins/{id}` with `contained`, since core 0.3.26). homeCore's own
+plugins are not contained unless an admin turns it on. Containment is Linux's
+Landlock, put on the plugin's process before its program runs; whatever the
+plugin starts is under the same rules. Turning it on or off moves nothing: a
+plugin's files are in its own folder either way. The answer to the `PATCH`
+carries `containment_pending: true` until the plugin has started again and
+`containment` says what is in force.
+
+- **What it can reach**: its own folder `plugins/<id>/data/` to read and
+  change (settings, the device list and files beside them, logs, `tmp/`), the
+  folder its program was installed into (its `ui/` too, to read and run),
+  shared libraries (`/usr`, `/lib`, `/lib64`, `/nix/store`), the files a
+  program needs to find machines by name, check certificates and tell the time
+  (`/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/ssl`,
+  `/etc/localtime`, …), and `/dev/null`, `/dev/zero`, `/dev/urandom`.
+- **What it cannot**: anything else. Not homeCore's settings or database, not
+  `config/plugins/` (other plugins' passwords, `managed.toml`), not another
+  plugin's folder, not the home folder, `/tmp`, `/proc`, `/sys` or
+  `/etc/passwd`. It cannot change its own program. On Linux 6.12 and later it
+  also cannot signal a process it did not start.
+- **Its environment is short**: `PATH`, `TZ`, `LANG`, `LANGUAGE`, `LC_*`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR` and `NIX_SSL_CERT_FILE` from homeCore's own
+  when set, plus `HOMECORE_SUPERVISED`, `HOMECORE_PLUGIN_DATA` (its folder),
+  `HOME` (the same folder) and `TMPDIR` (`tmp/` in it, emptied at each
+  start). Nothing else of homeCore's environment reaches it: no key, token or
+  proxy setting. A plugin that is not contained starts with homeCore's whole
+  environment, as before.
+- **The network is not limited**: it connects to any machine and port, and
+  uses UDP freely (discovery works). It is not a firewall.
+- **Listening needs asking**: a TCP port it listens on must be in its
+  package: `listen = [8090]` in `[package.metadata.homecore]` (Rust),
+  `[tool.homecore]` (Python) or `"homecore"` in `package.json` (Node), which
+  the packaging writes into `plugin.toml`. `0` asks for "a free port the
+  system picks". Any other `bind` is refused with "permission denied". On a
+  kernel before Linux 6.7 listening cannot be limited, and the plugin's record
+  says so (`containment.listening` false).
+- **Devices need asking**: `devices = ["/dev/ttyUSB0"]`, each a file under
+  `/dev` named in full. An admin sees both lists before installing. A source's
+  index that lists what a version asks for (`asks`) is binding: a package
+  asking for more than its listing is refused.
+- **Nothing to change in a plugin built on an SDK**: logs, the device list,
+  `with_files_dir` folders and saving settings (a temporary file renamed over
+  them) all land in its folder. Keep anything else you write beside the
+  settings file or in `HOMECORE_PLUGIN_DATA`.
+- **If it cannot be contained** (a kernel before Linux 5.13, Landlock off,
+  macOS or Windows, or its files not yet moved into its folder) the plugin is
+  not started and says why on its page (`cannot_contain`); an admin may then
+  run it without containment.
+- **On a plugin runtime** the runtime contains it, when an admin turns that
+  on (the same `PATCH`; a placement is not contained by default). There its
+  folder is `plugins/<id>/` on the runtime: its installs, `logs/` and `data/`
+  (`HOMECORE_PLUGIN_DATA`). It may change all of that, its own unpacked
+  package included, and read and run its interpreter and engines. The
+  runtime reads `listen` and `devices` from the package. A plugin that cannot
+  be contained there is not started; the runtime's page in homeCore says why
+  (`cannot_contain.<plugin_id>`) and it is tried again every minute.
+- **Testing**: `plugins/hc-plugin-template/tests/contained.rs` runs the
+  template contained with no homeCore and no broker; copy it. Run it for the
+  release target too:
+  `cargo nextest run -p hc-<name> --target x86_64-unknown-linux-musl`. Or
+  install the package into a sandbox homeCore with
+  `POST /plugins/install {"path": "...tar.zst"}`: `GET /plugins/{id}` shows
+  `contained`, what is enforced (`containment`) and what it asked for
+  (`asks`). To see what a program can reach before packaging it, run it by
+  hand:
+  `cargo run -p hc-sandbox --example contained -- --data ./data --config ./data/config/plugin.<name>.toml --program-dir ./dist --listen 8090 -- ./dist/hc-<name> ./data/config/plugin.<name>.toml`
+  (`--runtime-dir` for an interpreter's folder). A "permission denied" on a
+  path or a `bind` is the containment speaking.
+
 ## 10. CI and releasing
 
 - **CI** (`.github/workflows/ci.yml`): fmt, clippy and tests for the whole
@@ -1149,6 +1319,20 @@ point — not the SDKs, which pass slots through.
   homeCore installs the package but never lets it use the branch. homeCore
   never opens a package that runs on a runtime, so for those the registry
   entry carries the branches, and the release workflow sends them.
+- **Ports and devices** (packages run contained, see "Running contained" in
+  §9): `listen = [8090]` and `devices = ["/dev/ttyUSB0"]` in
+  `[package.metadata.homecore]` (Rust), `[tool.homecore]` (Python) or
+  `"homecore"` in `package.json` (Node), carried into `plugin.toml` by the
+  release workflows and `build-*-artifact.sh`.
+- **Caches**: name the files and folders the plugin keeps in its data folder
+  (beside its settings or at the top of `HOMECORE_PLUGIN_DATA`) that it
+  fetches or makes again, such as downloaded map tiles or icons:
+  `cache = [".weather-files"]` in the same place. One plain name each, no
+  paths. No backup carries them (scheduled, by hand, or the one before a
+  move), so a house's backups stay small. Do not name anything the user made
+  or that cannot be fetched again (WLED's `backups` and Reolink's snapshots
+  are not caches). For a second copy of a package homeCore applies the same
+  names with the copy's mark (`.weather-files.weather-2`). Since core 0.3.26.
 - **An engine beside it** (plugins on a runtime): a program the plugin starts
   itself that is too large, or too tied to one CPU, to ship inside it, such
   as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in
@@ -1174,6 +1358,36 @@ point — not the SDKs, which pass slots through.
   `homeCore-io/registry` with the plugin's repository and a release whose
   assets hold the artifact. Anyone can run a registry of their own: point
   `[registry] url` and `public_key` at it.
+- **Listed in another source.** A plugin does not have to be in homeCore's
+  registry. A *source* is a signed list in the registry's format with a
+  `source` block, at an https address; homeCore's community plugins source
+  (`plugins.homecore.io`, repo `homeCore-io/community-plugins`) is one, and its
+  `CONTRIBUTING.md` says how to list a plugin there. What homeCore holds a
+  source's plugin to, so build for it:
+  - It is installed **contained** (see "Running contained"). It runs on
+    homeCore's own computer from a native package (one per platform), or on
+    a Node.js or Python plugin runtime from a runtime package (see "Node.js
+    and Python plugins in a source" under §11). A version with neither a
+    package for the house's platform nor one for an interpreter homeCore
+    has is not offered there.
+  - Its id is `plugin.` and a name of `a-z`, `0-9`, `-` and `_`, not ending
+    in `-<number>` (that is how homeCore names a second copy), and not an id
+    homeCore's own registry lists: that one wins and yours is hidden.
+  - The index lists what each version asks for (`asks`: `devices`, `listen`),
+    and the person installing is shown it. A package whose `plugin.toml`
+    asks for more than its listing said is refused. Absent means nothing.
+  - Packages are fetched over https from the hosts the source allows
+    (`source.artifact_hosts`; without it `github.com` and the source's own
+    host) and held to the `sha256` in the signed index.
+  - The install is pinned to the source and the publisher the source names
+    (`community:<owner>/<repo>`). An update must come from the same source
+    and publisher; from anywhere else it is refused, and the plugin has to
+    be removed first.
+  - A source can withdraw a version or the whole plugin (`withdrawn`:
+    `reason`, `date`). Houses that have it are told the reason; homeCore
+    neither stops nor removes it, and installs it nowhere new.
+  - The icon is carried the registry's way: `icon` and `icon_dark` on the
+    entry, the file beside the index under `icons/`.
 - A core release that changes plugins tags them on the same commit, and gets
   its entry in `homeCore-io.github.io/docs/release-notes.md`, written for the
   people running a house.
@@ -1181,6 +1395,66 @@ point — not the SDKs, which pass slots through.
   an older app shows generic screens; a plugin built on an older SDK can still
   offer newer slots (the SDKs pass slots through). Say in the release notes when
   things must be updated together.
+
+### Sources, for whoever runs the house
+
+The Catalog lists homeCore's own registry and every **source** an admin added
+in **Settings › Plugins › Sources** (or wrote in `homecore.toml`, below).
+homeCore's own source is always there and cannot be removed. No other source is
+added until an admin adds it, the community plugins source included.
+
+- **Adding one.** Paste the source's address (https). homeCore reads the list,
+  its signature and the key published beside it, and shows the source's name,
+  who runs it, its rules and the **fingerprint of its key**. Confirming pins
+  that key: from then on only a list signed with it is used. homeCore does
+  not run a source and has not looked at what is in it; add one only if you
+  trust who runs it.
+  To try a source on your own machine before it has an https address, start
+  homeCore with `HOMECORE_TRIAL_SOURCE_HTTP_ON_LOOPBACK=1`: it then also takes
+  a source at `http://127.0.0.1`, and only there. homeCore warns in its log
+  while that is on; leave it off on a homeCore that runs a house.
+- **A source that changes its key** is refused, with a notice on the Sources
+  page, until an admin confirms the new fingerprint there. Do that only if
+  whoever runs the source says the key changed.
+- **What the Catalog says.** Every card names its source. Plugins from other
+  sources are marked as not reviewed by homeCore, with their author, whether
+  the source is open, and the license. When two sources list one id,
+  homeCore's own wins; between two sources, the one added first.
+- **Installing** a plugin from another source shows where it comes from,
+  where it will run (homeCore, or which plugin runtime) and what it can do,
+  and asks once. It is kept to its own folder (contained), by homeCore or by
+  the runtime it runs on,
+  but it can reach your network and the internet: homeCore cannot limit where
+  a plugin connects. Updates are never automatic.
+- **Withdrawn.** When a source withdraws a plugin or the version you run, the
+  plugin shows a notice with the source's reason. homeCore does not stop or
+  remove it; that is yours to decide.
+- **Turning a source off or removing it** keeps its plugins installed and
+  running. They get no updates and say so. Adding the same source again (the
+  same key) brings the updates back.
+- **A source that fails** (unreachable, a list that is not signed by its key,
+  one older than the last, or none accepted for three days) says so on the
+  Sources page and in the log, keeps showing its last good list, and never
+  hides the other sources. A list older than the last one accepted is
+  refused; if the source really took something back, **Accept its list as it
+  is** on the Sources page takes it.
+- **Backups** carry the sources and the key each is pinned to
+  (`config/plugins/sources.json`).
+
+In `homecore.toml`, for a house set up from files. One written here is
+changed here, not in the app:
+
+```toml
+[[sources]]
+url        = "https://plugins.example.net/index.json"
+name       = "Sam's plugins"          # optional: the source's own name otherwise
+public_key = "<base64 of the source's pubkey.txt>"
+enabled    = true
+```
+
+The API is `GET/POST /sources`, `POST /sources/preview`,
+`PATCH/DELETE /sources/{id}` and `POST /sources/{id}/refresh`, admin only and
+audited (`docs/openapi.yaml`).
 
 ## 11. Other languages
 
@@ -1270,6 +1544,92 @@ category = "Tools"         # where the Catalog groups it
   the target Python), installs the artifact offline and starts it against a
   broker as a release gate (on x86_64), attaches it to the GitHub Release, and notifies
   the registry. Both scripts run on a laptop too.
+
+### Node.js and Python plugins in a source
+
+A source's plugin runs on a plugin runtime the same way homeCore's own do, and
+is held to the same rules as a source's native plugin: the source's signed
+list, its allowed hosts, the publisher pin, what it asks for, withdrawal, and
+containment. What is particular to a runtime package:
+
+- **homeCore fetches it, not the runtime.** homeCore downloads the package
+  from the source's allowed hosts, checks it against the `sha256` in the
+  signed index, reads it, and hands those bytes to the runtime. A runtime is
+  never given an address. Each later time the runtime asks, homeCore finds
+  the package in the source's current list again; a source that is off or
+  removed, or a version withdrawn or no longer listed, is not handed over.
+- **Everything it needs is inside it.** Nothing is installed from a network
+  and no install step of the package's is run. A Node.js package carries its
+  `node_modules` under `app/` (built with `npm ci --omit=dev
+  --ignore-scripts`); nothing runs `npm`. A Python package carries the plugin
+  and every dependency as **wheels** in `wheelhouse/`; anything else there
+  (an sdist, which would have to be built) is refused, and the install is
+  offline with `--only-binary :all:`. A dependency with no wheel for the
+  platform cannot be used.
+- **It runs on homeCore's interpreter.** The package says which series it
+  was built for in its `abi`; the interpreter is the one homeCore's own
+  registry lists for that series. A package cannot bring one or name one:
+  `binary` in its `plugin.toml` is refused, and a build for a series
+  homeCore has no interpreter for is not offered.
+- **Installed contained too.** The runtime's own install steps (making
+  the environment, installing the wheels, checking the entry point) run
+  under the same rules as the plugin will, with the same short environment.
+  A runtime host older than 0.2.13 does none of this, so homeCore gives it
+  no source plugin and says which runtime to update.
+- **Contained on the runtime.** The runtime keeps it to its own folder
+  (`plugins/<id>/` there) with a short environment that has no key of the
+  runtime's, and tells homeCore what is in force; the plugin's page shows
+  that. The admin's switch is the same one. A runtime whose computer cannot
+  contain a process does not start it and says so.
+
+The index lists the build like any other, with where it runs:
+
+```json
+{ "os": "linux", "arch": "x86_64", "runtime": "node", "abi": "node24-glibc_2_28",
+  "url": "https://github.com/…/plugin.thing-1.0.0-node24.tar.zst",
+  "sha256": "…", "size": 123456 }
+```
+
+- `runtime`: `node` or `python` (absent or `native` is a package homeCore
+  runs itself, which has no `abi` and no `engines`).
+- `abi`: the interpreter series, a dash, the platform: `node24-glibc_2_28`,
+  `cp313-manylinux_2_28`. `os` is `linux`.
+- `arch`: `x86_64` or `aarch64`, one entry per architecture. A pure
+  JavaScript package is listed once per architecture with the same `url`.
+- `engines` (optional, at most four): programs homeCore's registry carries
+  that the plugin runs beside itself, each `{ "kind", "series" }`.
+- One build per `runtime`, `abi`, `os` and `arch` in a version.
+
+The package is a `.tar.zst` of plain files, folders and links that stay
+inside it, with `plugin.toml` at the top:
+
+```toml
+id         = "plugin.thing"
+name       = "Thing"
+version    = "1.0.0"          # the version it is listed under
+runtime    = "node"           # as listed
+abi        = "node24-glibc_2_28"   # as listed
+arch       = "any"            # or the architecture it is listed for
+entrypoint = "index.js"       # node: a .js/.mjs/.cjs file under app/
+# Python instead: entrypoint = "hc_thing.main" (a module), and
+# package = "hc-thing" (the wheel in wheelhouse/ that is the plugin)
+ui         = "ui"             # optional: its screens, a folder in the package
+listen     = []               # no more than the index lists under asks
+devices    = []
+```
+
+A package that is another plugin or version than listed, built for another
+runtime, series or architecture, names an entry point outside itself, asks
+for more than its listing, or holds anything but files, folders and links
+within itself is refused at install with the reason, and nothing is placed.
+hc-scripts' `build-node-artifact.sh` and `build-python-artifact.sh` write
+packages in this shape.
+
+The icon the source lists is fetched and kept in homeCore when the plugin is
+installed, and shown from there afterwards.
+
+When no runtime of the kind is added, the Catalog still shows the plugin and
+says which runtime it needs; with several that can run it, the admin chooses.
 
 ## 12. Before you call a plugin done
 

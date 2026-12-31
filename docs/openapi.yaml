@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.25"
+  version: "0.3.26"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -3346,6 +3346,14 @@ paths:
     get:
       operationId: listPlugins
       summary: List registered plugins and their status
+      description: |
+        A plugin placed on a plugin runtime is listed from the moment it is
+        placed (since core 0.3.26), with `status: "starting"` until it first
+        connects, so it can be looked at, let out of its folder or removed
+        before it has ever run; `GET /plugins/{id}` answers for it the same
+        way. When its runtime says it keeps exiting, its record carries a
+        `crash_loop` notice with its last output (the runtime's own record
+        carries the same as `crash_loop.<plugin_id>`).
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3375,7 +3383,10 @@ paths:
         status and nothing else, and `plugin_heartbeat` is dropped for any
         client that has not named it in an `event_types` filter.
 
-        Added in core 0.1.16. Older cores answer `404`.
+        Added in core 0.1.16. Older cores answer `404`. `display_name`,
+        `package_name` (the name its package had when installed), `has_icon`
+        and `has_icon_dark` for an installed package since core 0.3.25, so a
+        list can name and picture a plugin no Catalog lists.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3559,6 +3570,16 @@ paths:
           required: false
           description: "`dark` asks for the icon for dark themes; the usual one is given when there is none."
           schema: { type: string, enum: [light, dark] }
+        - name: source
+          in: query
+          required: false
+          description: |
+            The source that lists the plugin (the entry's `source.id`). Absent
+            or `homecore`: homeCore's own registry. A source's icon goes the
+            same way: fetched by homeCore from beside the source's index,
+            held to the size and sha256 in the signed index, checked, cached.
+            Since 0.3.26.
+          schema: { type: string }
       responses:
         "200":
           description: |
@@ -3651,6 +3672,63 @@ paths:
         copy too, beside it; `replace_publisher` installs over it instead. A
         package the registry marks `single_instance` gets no copy (409).
         `GET /plugins` gives each plugin's `package` and `display_name`.
+
+        Since core 0.3.26 a package that is not from homeCore's registry (an
+        uploaded one) is installed **contained**: when it runs it is kept to
+        its own folder, and may listen only on the TCP ports and open only
+        the devices its `plugin.toml` asks for (`listen`, `devices`; a
+        `devices` entry that is not a file under `/dev` refuses the install).
+        The answer says so (`contained`, `asks`). An update from the same
+        publisher keeps the choice an admin made with `PATCH /plugins/{id}`.
+        Packages from the registry are not contained.
+
+        **From another source** (core 0.3.26): `{id, source}` installs the
+        plugin `id` from the source `source` (`GET /sources`). It needs
+        `accept_risk: true`; without it the answer is 409
+        `risk_not_accepted` with `risk`: the `statement` to show the person
+        installing, and the plugin's `source`, `publisher`, `source_code`,
+        `license`, `repo` and `asks`. The source's index is read fresh and
+        checked against its pinned key first. Refused, each with a `code`:
+        `no_such_source` (404), `source_off`, `official_id` (homeCore's own
+        registry has that id), `other_source` (a source added earlier has it),
+        `withdrawn` (the plugin or the version was withdrawn; `error` gives
+        the reason), `other_publisher` (it would install over a plugin from
+        another source or publisher; `replace_publisher` is not honored for a
+        source's plugin) all 409; `not_listed` (404, or 422 for a version),
+        `no_build` and `needs_newer_core` (422); `official_unreadable`,
+        `download_failed`, and the source's own problem (`bad_signature`,
+        `key_changed`, `rolled_back`, `unreachable`, `bad_index`) 502. A
+        source's plugin is installed contained, may ask for no more than the
+        index listed for that version, and is pinned to its source and
+        publisher (`publisher`, such as `community:dana/hc-shelly`): the
+        answer carries `source` and `publisher`.
+
+        A source's plugin runs on homeCore's own computer when the version
+        has a package for it, else **on a plugin runtime** (a `runtime`
+        build for an interpreter homeCore's own registry has). homeCore
+        downloads the package from the source's allowed hosts, checks it
+        against the signed index and reads it before anything is placed;
+        the runtime is handed those bytes and never an address. Its icons
+        are fetched and kept in homeCore at install, so `GET
+        /plugins/{id}/icon` shows them whether or not the source can be
+        reached later (`warning` says when an icon was left out). The answer
+        is then 202 with `placed_on`, `runtime` (`{id, name, kind}`),
+        `plugin_id`, `version`, `interpreter`, `engines`, `source`,
+        `publisher`, `contained: true` and `asks`. Its `risk_not_accepted`
+        answer names the runtime (`risk.runs_on`). More codes there:
+        `no_runtime` (422; `needs` lists the runtime kinds, none of which is
+        added and connected on a matching platform), `choose_runtime` (409;
+        `runtimes` lists the ids, send `runtime_id`), `runtime_too_old`
+        (409; the runtime's host is older than `needs_host_version`, 0.2.13,
+        the first that holds a source's plugin to these rules, or has never
+        said its version; `runtime` is `{id, name, kind, host_version}` and
+        `error` says how to update it), `runs_elsewhere` (409;
+        installed on homeCore and this version only runs on a runtime, or
+        the other way round), `bad_package` (422; the package is not what
+        the index listed: another plugin, version, runtime, series or
+        architecture, a `binary` of its own, an entry point outside itself,
+        more asked than listed, something to build, or a file outside
+        itself), `topics` and `no_engine` (409), `source_error` (500).
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3664,6 +3742,18 @@ paths:
                 id:
                   type: string
                   description: The registry id, e.g. `plugin.hue`. This or `path`.
+                source:
+                  type: string
+                  description: |
+                    Install `id` from this source (its id in `GET /sources`)
+                    and not from homeCore's own registry. Needs
+                    `accept_risk`. Since 0.3.26.
+                accept_risk:
+                  type: boolean
+                  default: false
+                  description: |
+                    The person installing was shown the risk statement of a
+                    plugin from another source and agreed. Since 0.3.26.
                 path:
                   type: string
                   description: A local artifact to install instead of a registry one.
@@ -3820,16 +3910,54 @@ paths:
   /registry/plugins:
     get:
       operationId: browseRegistry
-      summary: Browse the signed plugin registry
+      summary: The Catalog, from homeCore's registry and every source
       description: |
-        The catalogue this house can install from. Each entry lists its
-        published versions and the signed artifact for each platform.
+        The plugins this house can install: homeCore's own registry first,
+        then each source an admin added (`GET /sources`), in the order they
+        were added. Every entry says which source it is from.
+
+        A source's entry carries, beside the registry's fields: `source`
+        (`{id, name, kind}`; kind is `official`, `community` or `other`),
+        `reviewed` (true only for homeCore's own), `publisher` (what an
+        install is pinned to), `author`, `repo`, `source_code` (`open` or
+        `closed`), `license`, `contact`, `listed`, `asks` (`{devices,
+        listen}` of the newest version), `withdrawn` (`{reason, date}` or
+        null) and `withdrawn_versions`. `versions` holds only the versions
+        this house can install: not withdrawn, with a package for this
+        computer or one for a plugin runtime on an interpreter homeCore has,
+        and of each only those packages. `runs` says where the newest
+        version can run: `{native, runtimes: [{kind, series, platform, arch,
+        engines}]}`. An entry that needs a runtime nobody has added is still
+        listed; installing it answers `no_runtime`.
+
+        `hidden` lists what a source offers and the Catalog does not show,
+        each `{id, name, description, source, code, reason}`: `official_id` (homeCore's own
+        registry has a plugin with that id, which wins), `other_source` (a
+        source added earlier has it; the first added wins), `no_build` (no
+        version for this computer, nor for a plugin runtime on an
+        interpreter homeCore has) and `all_withdrawn` (the source withdrew
+        every version it lists; `reason` says when and why). `description` is what the source says the
+        plugin is, so one installed here that the Catalog no longer shows
+        can still say it.
+
+        `sources` names each source with its `status` (`ok`, `off`,
+        `problem`, `stale`, `not_read`) and `problem` (`{code, message,
+        remedy}`). A source that can't be read is named there and the others
+        are listed all the same; with no source added, an unreadable registry
+        is 502 as before.
+
+        `platform` is the computer homeCore itself runs on (`{os, arch}`, as
+        an artifact's `os` and `arch` say them), for choosing which package's
+        size to show.
+
+        `source`, `reviewed`, `hidden`, `sources` and `platform` since core
+        0.3.26.
       tags: [plugins]
       security:
         - bearerAuth: []
       responses:
         "200":
-          description: Registry catalogue
+          description: The Catalog
           content:
             application/json:
               schema:
@@ -3840,30 +3968,295 @@ paths:
                     type: array
                     items:
                       type: object
-                      description: "`{id, name, description, category, versions: [{version, min_core, artifacts: [{os, arch, runtime, abi, url, sha256, size, key_id}]}], icon?, icon_dark?, has_icon, has_icon_dark}`. `icon` and `icon_dark` are the index's `{path, sha256, size, type}`; `has_icon` and `has_icon_dark` (0.3.25) say whether `GET /plugins/catalog/{id}/icon` has a picture to give."
+                      description: "`{id, name, description, category, versions: [{version, min_core, asks?, artifacts: [{os, arch, runtime, abi, url, sha256, size, key_id}]}], icon?, icon_dark?, has_icon, has_icon_dark, source: {id, name, kind}, reviewed}`, and for a source's plugin the fields above. `icon` and `icon_dark` are the index's `{path, sha256, size, type}`; `has_icon` and `has_icon_dark` (0.3.25) say whether `GET /plugins/catalog/{id}/icon` has a picture to give (with `source` for a source's plugin)."
                       additionalProperties: true
+                  hidden:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  sources:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  platform:
+                    type: object
+                    required: [os, arch]
+                    properties:
+                      os: { type: string, example: linux }
+                      arch: { type: string, example: x86_64 }
         "502":
-          description: The registry couldn't be fetched or verified
+          description: The registry couldn't be fetched or verified, and no other source is added
         "503":
-          description: No registry is configured
+          description: No registry is configured and no source is added
 
   /registry/plugins/{id}:
     get:
       operationId: getRegistryPlugin
-      summary: One registry entry, with its published versions
+      summary: One Catalog entry, with its published versions
       tags: [plugins]
       security:
         - bearerAuth: []
       parameters:
         - $ref: "#/components/parameters/PluginId"
+        - name: source
+          in: query
+          required: false
+          description: The source to look in (`source.id`). Absent, the entry the Catalog shows. Since 0.3.26.
+          schema: { type: string }
       responses:
         "200":
-          description: Registry entry
+          description: Catalog entry
           content:
             application/json:
               schema:
                 type: object
                 additionalProperties: true
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /sources:
+    get:
+      operationId: listStores
+      summary: The plugin sources of this homeCore
+      description: |
+        homeCore's own registry (`homecore`, always there, not removable),
+        then every source an admin added or `homecore.toml` declares
+        (`[[sources]]`), each with how it is doing.
+
+        A source is a signed list of plugins at an https address, in the
+        registry's format with a `source` block. homeCore does not review
+        what a source lists. A source is pinned to the key an admin confirmed
+        when adding it: only a list signed with that key is used. Each
+        source: `id`, `name`, `kind` (`official`, `community`, `other`),
+        `url`, `description`, `rules`, `contact`, `key_id`, `fingerprint`
+        (sha256 of the key, hex) and `fingerprint_short`, `enabled`,
+        `declared` (written in `homecore.toml`; changed there),
+        `removable`, `added_at`, `added_by`, `accepted_at` (when a list was
+        last accepted), `checked_at`, `plugins`, `left_out` (entries refused
+        by themselves), `status` and `problem`.
+
+        `problem.code`: `unreachable`, `bad_signature`, `key_changed` (the
+        source signs with another key; `new_key` carries its fingerprint, to
+        confirm with `PATCH`), `bad_index`, `wrong_source`, `rolled_back`
+        (the list is older than the last one accepted), `stale` (no list
+        accepted for three days, or the list says it was made more than
+        sixty days ago). A source with a problem keeps showing its last good
+        list.
+
+        `suggested` offers homeCore's community plugins source while it is not added.
+
+        Admin only. Added in core 0.3.26.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The sources
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sources, suggested]
+                properties:
+                  sources:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  suggested:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: addStore
+      summary: Add a source, pinned to the key that was confirmed
+      description: |
+        Reads the source again and adds it only if its key still has the
+        `fingerprint` the admin was shown by `POST /sources/preview`. The
+        key is then pinned. 409 `key_not_confirmed` when it differs, 409
+        `already_added`, 422 `bad_url`, 502 when the source can't be read or
+        its list is not signed by its key. Audited (`source.added`).
+
+        Admin only. Added in core 0.3.26.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, fingerprint]
+              properties:
+                url: { type: string, description: "The source's https address, or that of its `index.json`." }
+                fingerprint: { type: string, description: The fingerprint the admin confirmed. }
+      responses:
+        "201":
+          description: The source, as `GET /sources` lists it
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The key is not the one confirmed, or the source is already added
+        "422":
+          description: Not a source address
+        "502":
+          description: The source could not be read or checked
+
+  /sources/preview:
+    post:
+      operationId: previewStore
+      summary: Look at a source before adding it
+      description: |
+        Reads the list at `url`, its signature and the key published beside
+        it (`pubkey.txt`), checks them, and says what the source is:
+        `{url, id, name, kind, description, rules, contact, key_id,
+        fingerprint, fingerprint_short, plugins, skipped, statement}`.
+        Nothing is added. The address must be https; the list is 4 MiB at
+        most. Show the admin the fingerprint and the statement, then
+        `POST /sources` with that fingerprint. Audited (`source.previewed`).
+
+        Admin only. Added in core 0.3.26.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string }
+      responses:
+        "200":
+          description: What the source is
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Already added
+        "422":
+          description: Not a source address
+        "502":
+          description: The source could not be read or checked
+
+  /sources/{id}:
+    patch:
+      operationId: updateStore
+      summary: Turn a source on or off, or confirm its new key
+      description: |
+        `enabled: false` stops listing and installing from the source; what
+        is installed keeps running, gets no updates and says so
+        (`source_gone` notice). `accept_key` pins the key the source now signs
+        with, after an admin confirmed its fingerprint (`new_key` in
+        `GET /sources`); 409 `key_not_confirmed` when the source's key is
+        another. 409 for homeCore's own source (`official`) and for one
+        written in `homecore.toml` (`declared`). Audited.
+
+        Admin only. Added in core 0.3.26.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                accept_key: { type: string, description: The fingerprint of the new key. }
+      responses:
+        "200":
+          description: The source
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Not a source that can be changed here, or the key is not the one confirmed
+        "422":
+          description: Nothing to change was sent
+    delete:
+      operationId: removeStore
+      summary: Remove a source
+      description: |
+        Plugins installed from it stay installed and running; they get no
+        updates and say so. `plugins_kept` names them. The source's id is
+        kept for its key: another source cannot take it. 409 for homeCore's
+        own source and for one written in `homecore.toml`. Audited
+        (`source.removed`).
+
+        Admin only. Added in core 0.3.26.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: "`{removed, plugins_kept}`"
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Not a source that can be removed here
+
+  /sources/{id}/refresh:
+    post:
+      operationId: refreshStore
+      summary: Read a source's list now
+      description: |
+        Answers with the source as `GET /sources` lists it, `problem`
+        included when the list was refused. `accept_changed: true` takes
+        the list as it is now even where it went back (a plugin or a version
+        gone): an admin's word that the source took it away on purpose.
+        Audited (`source.refreshed`).
+
+        Admin only. Added in core 0.3.26.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                accept_changed: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The source
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -3875,8 +4268,10 @@ paths:
         Stops the plugin, deletes every device it reported (rules naming them
         are turned off), forgets its state, withdraws any runtime placement,
         and tombstones it so a static `[[plugins]]` entry doesn't respawn it.
-        Its binaries are always removed; its config too unless
-        `keep_config=true`.
+        Its folder (`plugins/<id>/`: program, saved files, logs) is always
+        removed; its settings file too unless `keep_config=true`, which
+        leaves `plugins/<id>/data/config/<id>.toml` for the next install to
+        adopt.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3943,6 +4338,27 @@ paths:
 
         Both changes are written to the audit log.
 
+        `contained` (since core 0.3.26) turns containment on or off for a
+        plugin homeCore installed or placed on a plugin runtime, and is an
+        admin's alone (403 for anyone else, whatever their scopes). A
+        contained plugin is kept to its own folder
+        (`plugins/<id>/data/`) and the ports and devices its package asks
+        for, and starts with a short environment; turning that off lets it
+        reach everything homeCore's own user can. Nothing is moved either
+        way. The change is saved, logged with who made it, written to the
+        audit log (`plugin.contained`, `plugin.uncontained`), and the plugin
+        is restarted if it is running. A plugin waiting with a
+        `cannot_contain` notice starts. For a plugin on a plugin runtime the
+        change is kept on its placement and its runtime restarts it; one
+        that cannot be contained there is not started, and the runtime's own
+        record carries a `cannot_contain.<plugin_id>` notice. 409 for a
+        plugin set up in `homecore.toml` by hand. Sent alone, the answer is
+        `{plugin_id, contained, containment, containment_pending}`.
+        `containment` is what is in force for the run that last started, so
+        it is still `null` right after turning containment on;
+        `containment_pending: true` says the plugin has not started again
+        yet. Read the plugin again for what is in force.
+
         Requires the `plugins:write` scope.
       tags: [plugins]
       security:
@@ -3969,6 +4385,12 @@ paths:
                     The name people see ("Z-Wave upstairs"), up to 64
                     characters; empty goes back to the plugin's own. Shown as
                     `display_name` in `GET /plugins`. Since 0.3.2.
+                contained:
+                  type: boolean
+                  description: |
+                    Run it kept to its own folder (`true`) or with everything
+                    homeCore's user can reach (`false`). Admin only; restarts
+                    a running plugin. Since core 0.3.26.
       responses:
         "200":
           description: The updated plugin record
@@ -3982,6 +4404,10 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`contained` for a plugin set up in homecore.toml by hand, or `enabled` for one a plugin runtime runs"
+        "422":
+          description: "`contained` is not true or false, or the name is too long"
 
   # ---------------------------------------------------------------------------
   # Webhooks
@@ -4075,7 +4501,11 @@ paths:
         `helper.created|updated|deleted`, `mode.created|updated|deleted`,
         `area.created|updated|deleted|devices_set|merged`,
         `scene.created|updated|deleted|imported`, `alert_rule.*`,
-        `plugin.installed|started|stopped|restarted|config_updated|action_run|devices_removed`,
+        `plugin.installed|started|stopped|restarted|config_updated|action_run|devices_removed`
+        (an install's or update's `detail` says what and from where: `version`,
+        `replaced` when it took the place of another version, `source` and
+        `source_name` ("homeCore's registry", a source's name, "an uploaded
+        package") and `from`, the address the package was downloaded from),
         `plugin_runtime.approved|denied|token_issued`,
         `broker.deny_added|deny_removed` (core 0.1.133; `detail.name` says which
         client id and/or address, as in `DenyEntry.label`) and
@@ -6523,6 +6953,11 @@ paths:
         entirely orphaned. A plugin claiming *more* devices than homeCore holds is
         mid-registration, not orphaned, and is skipped.
 
+        The plugin's count is as old as its last heartbeat. A device homeCore
+        first heard of after that is left out of the comparison until the
+        next heartbeat counts it, so devices a plugin has just added are
+        never suspects.
+
         Requires the `devices:read` scope.
       tags: [devices]
       security:
@@ -7688,6 +8123,73 @@ paths:
                             kind: { type: string, example: python }
                             version: { type: string, example: 3.13.18 }
                             sha256: { type: string }
+                        contained:
+                          type: boolean
+                          description: Whether to keep it to its own folder.
+                        source:
+                          type: boolean
+                          description: |
+                            From a source, not homeCore's registry. The runtime
+                            then unpacks it strictly, runs it only on the
+                            interpreter named here, and allows it `asks` and
+                            nothing its own package says. Since core 0.3.26.
+                        asks:
+                          type: [object, "null"]
+                          description: What a source's plugin may have beyond its folder, from the source's signed index.
+                          properties:
+                            listen: { type: array, items: { type: integer } }
+                            devices: { type: array, items: { type: string } }
+        "404":
+          description: Unknown runtime, or the key does not match
+
+  /plugin-runtimes/{id}/containment:
+    post:
+      operationId: reportPluginRuntimeContainment
+      summary: A runtime says what containment is in force for its plugins
+      description: |
+        Sent whole by the runtime whenever it changes and at each check-in:
+        one entry per plugin it runs or refused to run. homeCore keeps the
+        last report in memory and shows it on each placed plugin
+        (`contained`, `containment`, a `cannot_contain` notice). Entries for
+        plugins not placed on this runtime are ignored. Authenticated by the
+        runtime's own secret. Since core 0.3.26; a runtime that gets 404 or
+        405 from an older homeCore stops sending.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plugins]
+              properties:
+                plugins:
+                  type: array
+                  items:
+                    type: object
+                    required: [plugin_id, contained]
+                    properties:
+                      plugin_id: { type: string }
+                      contained: { type: boolean }
+                      in_force:
+                        type: [object, "null"]
+                        description: What its running process is held to; absent when not contained or not started.
+                        properties:
+                          files: { type: boolean }
+                          listening: { type: boolean }
+                      refused:
+                        type: [string, "null"]
+                        description: Why the runtime could not contain it and did not start it.
+      responses:
+        "204":
+          description: Kept
         "404":
           description: Unknown runtime, or the key does not match
 
@@ -7700,6 +8202,12 @@ paths:
         downloads the interpreter and checks its sha256, and the runtime
         re-checks only `x-hc-sha256`. Only an interpreter one of this runtime's
         own placements names is served. Authenticated by the runtime's secret.
+
+        The checked download is kept in `cache/runtime-downloads/` in the
+        home (since core 0.3.26) and handed over again while its sha256 is
+        still the one the index lists and the bytes still hash to it; engines
+        are kept the same way. A copy no placement has used for a week is
+        deleted.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -10902,8 +11410,24 @@ paths:
           `config/mode_definitions.json`, `config/glue.toml` (virtual
           devices; each optional)
         - `rules/*.ron` (and legacy `*.toml`)
-        - `plugins/<plugin_id>/config.toml` for each registered plugin
-          (optional per plugin)
+        - `config/plugins/*.toml` — each plugin's settings and
+          `managed.toml`. An installed plugin's settings are in its own
+          folder (`plugins/<id>/data/config/<id>.toml`, since core 0.3.26)
+          and are carried under this same name, so an archive restores onto
+          a house of either layout. `config/plugins/containment.json` (which
+          plugins run contained) too
+        - `plugin-data/<plugin_id>/…` — an installed plugin's data folder
+          (`plugins/<id>/data/`): its device list and saved files, beside its
+          settings or elsewhere in it. Not its `logs/`, its `tmp/`, or the
+          files its package names as caches (`cache` in `plugin.toml`).
+          Since core 0.3.26; an older homeCore skips these on restore
+        - `plugin-beside/<plugin_id>/…` — for a plugin with no folder of its
+          own (listed in homecore.toml by hand, or installed before 0.3.26
+          and not moved yet), the files beside its settings that are its by
+          name, without caches. Restored beside that plugin's settings on
+          this host. Since core 0.3.26; an older homeCore skips these
+        - `plugins/<plugin_id>/config.toml` for a plugin listed in
+          homecore.toml that keeps its config elsewhere (optional per plugin)
         - `calendars/*` — the calendars rules check
 
         Not included: the audit log (`audit.db`). The archive is written to a
@@ -12975,13 +13499,26 @@ components:
             configured.
         publisher_label:
           type: string
-          description: The publisher as a person reads it ("homeCore (registry key `prod-1`)", "an uploaded package").
+          description: |
+            The publisher as a person reads it ("homeCore (registry key `prod-1`)",
+            "an uploaded package"). For a plugin from another source, its repo
+            as GitHub spells it and the source by name
+            ("homeCore-io/hc-example-plugin, listed in homeCore community plugins").
         package:
           type: string
           description: |
             The package it runs: its own id, or for a copy the package it is
             a copy of (`plugin.zwave` for `plugin.zwave-2`). Updates are
             matched on this. Since 0.3.2.
+        source:
+          type: [string, "null"]
+          description: |
+            The source it was installed from (its id in `GET /sources`), when
+            that is not homeCore's own registry. Also in `GET /plugins/status`.
+            A plugin whose source withdrew it carries a `withdrawn` notice
+            with the source's reason; one whose source was removed or turned
+            off a `source_gone` notice. Neither is stopped or removed. Since
+            0.3.25.
         display_name:
           type: [string, "null"]
           description: The name the operator gave it (PATCH `name`), if any. Since 0.3.2.
@@ -13010,6 +13547,11 @@ components:
           type: integer
         restart_count:
           type: integer
+          description: |
+            How many times homeCore has started it again since homeCore
+            itself started: after a crash, an update, a settings change or a
+            Restart. Its first start is not one, so a plugin installed a
+            moment ago says 0.
         supports_management:
           type: boolean
         last_heartbeat:
@@ -13029,13 +13571,87 @@ components:
         installed_version:
           type: string
           description: Artifact version for plugins installed from the registry.
+        contained:
+          type: boolean
+          description: |
+            Whether it is kept to its own folder when it runs
+            (`plugins/<id>/data/`: settings, what it saves, logs), its
+            program, and the ports and devices in `asks`. On by default for
+            a package that is not from homeCore's registry; an admin turns
+            it off or on with `PATCH /plugins/{id}`. A contained plugin that
+            cannot be contained on this machine is not started and carries a
+            `cannot_contain` notice. For a plugin on a plugin runtime this is
+            its placement's setting (off by default, on for a source's
+            plugin) and the runtime enforces it and reports back:
+            `containment` is what the runtime last said is in force, `null`
+            until it has, and a `cannot_contain` notice says the runtime
+            could not contain it and did not start it. Since core 0.3.26.
+        runtime:
+          description: |
+            The plugin runtime it is placed on, `{id, name, kind}`; absent
+            when homeCore runs it. Since core 0.3.26.
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            kind: { type: string, example: node }
+        uncontained_by:
+          type: string
+          description: |
+            Who turned its containment off (`user:alex`), while it is off;
+            absent otherwise. Since core 0.3.26.
+        uncontained_at:
+          type: string
+          format: date-time
+          description: When they did. Since core 0.3.26.
+        containment:
+          description: |
+            What is enforced for the run that last started, on this
+            machine's kernel. `null` when it is not contained or has not
+            started. Since core 0.3.26.
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [files, listening]
+              properties:
+                files:
+                  type: boolean
+                  description: Files and folders are limited to its own.
+                listening:
+                  type: boolean
+                  description: |
+                    Listening on TCP ports is limited to `asks.listen`.
+                    `false` on a kernel before Linux 6.7, where it may
+                    listen on any port.
+        asks:
+          type: object
+          description: |
+            What its package asks for beyond its own folder (`plugin.toml`
+            `listen` and `devices`). Since core 0.3.26.
+          properties:
+            listen:
+              type: array
+              description: TCP ports it listens on; `0` is a free port the system picks.
+              items: { type: integer, minimum: 0, maximum: 65535 }
+            devices:
+              type: array
+              description: Device files it opens, each under `/dev`.
+              items: { type: string }
         config_path:
           type: string
         binary_path:
           type: string
         notices:
           type: array
-          description: Empty for plugins built against an SDK predating notices.
+          description: |
+            Empty for plugins built against an SDK predating notices.
+            homeCore adds its own: `cannot_contain` (not started, it could
+            not be contained), and `folder_not_moved` (since core 0.3.26:
+            its settings and files could not be moved into its own folder
+            at this start; it runs on its old files and the move is tried
+            again at the next start. Also, as a warning, when it runs from
+            its own folder but settings or files of its left in the shared
+            folder could not be taken in or removed).
           items:
             $ref: "#/components/schemas/PluginNotice"
         health:
@@ -13162,6 +13778,11 @@ components:
           type: integer
         restart_count:
           type: integer
+          description: |
+            How many times homeCore has started it again since homeCore
+            itself started: after a crash, an update, a settings change or a
+            Restart. Its first start is not one, so a plugin installed a
+            moment ago says 0.
         supports_management:
           type: boolean
         last_heartbeat:
@@ -13179,6 +13800,17 @@ components:
           type: string
         installed_version:
           type: string
+        contained:
+          type: boolean
+          description: As on `PluginRecord`. Since core 0.3.26.
+        containment:
+          description: As on `PluginRecord`; `null` when not contained or not started. Since core 0.3.26.
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                files: { type: boolean }
+                listening: { type: boolean }
         config_path:
           type: string
         notices:

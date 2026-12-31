@@ -72,6 +72,11 @@ pub struct PluginVersion {
     pub min_core: String,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
+    /// What this version asks for beyond its own folder, when the index says
+    /// (a source of other people's plugins does, so the person installing is
+    /// told first). Its package may ask for no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<crate::plugin_install::ListedAsks>,
 }
 
 impl PluginVersion {
@@ -482,6 +487,11 @@ fn http_client(
     }
 }
 
+/// The client small signed files (a source's index, its key) are read with.
+pub(crate) fn small_http_client() -> reqwest::Client {
+    http_client(CONNECT_WITHIN, std::time::Duration::from_secs(30))
+}
+
 /// A client for a remote (or local) signed registry index.
 ///
 /// The index is fetched and signature-checked **fresh on every call** — never
@@ -787,7 +797,11 @@ pub fn icon_url(index_url: &str, path: &str) -> Result<String> {
 
 /// [`fetch_bytes`] for a small file: gives up as soon as it is larger than
 /// `at_most`, without reading the rest.
-async fn fetch_capped(http: &reqwest::Client, url: &str, at_most: u64) -> Result<Vec<u8>> {
+pub(crate) async fn fetch_capped(
+    http: &reqwest::Client,
+    url: &str,
+    at_most: u64,
+) -> Result<Vec<u8>> {
     let too_large = || anyhow!("it is larger than {at_most} bytes");
     if url.starts_with("http://") || url.starts_with("https://") {
         let mut resp = http.get(url).send().await?.error_for_status()?;
@@ -1104,6 +1118,7 @@ mod tests {
                     version: (*v).into(),
                     min_core: String::new(),
                     artifacts: vec![],
+                    asks: None,
                 })
                 .collect(),
         }

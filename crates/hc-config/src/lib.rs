@@ -87,6 +87,9 @@ pub struct AppConfig {
     pub metrics: MetricsSection,
     #[serde(default)]
     pub registry: RegistrySection,
+    /// `[[sources]]`: other plugin sources, beside homeCore's own registry.
+    #[serde(default)]
+    pub sources: Vec<SourceSection>,
     #[serde(default)]
     pub plugin_runtimes: PluginRuntimesSection,
 }
@@ -102,6 +105,26 @@ pub struct RegistrySection {
     /// Base64-encoded ed25519 public key that signs the index.
     #[serde(default)]
     pub public_key: Option<String>,
+}
+
+/// `[[sources]]`: a plugin source beside homeCore's own registry, written here
+/// in place of adding it in Settings, Plugins, Sources. A source is a signed
+/// list of plugins at an https address. homeCore does not review what a
+/// source lists. One written here is changed here, not in the app.
+#[derive(Deserialize, Clone)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceSection {
+    /// The source's address (https), or that of its `index.json`.
+    pub url: String,
+    /// The name it is shown by. Absent: the one the source gives itself.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The source's key (base64 of 32 bytes, as its `pubkey.txt`). Only a
+    /// list signed with it is used.
+    pub public_key: String,
+    /// Off: nothing from it is listed or installed.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// `[plugin_runtimes]` — container-hosted plugins written in other languages.

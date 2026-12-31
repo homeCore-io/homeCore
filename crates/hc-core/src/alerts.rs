@@ -141,6 +141,9 @@ pub struct PluginAlerts {
     /// The plugins homeCore runs itself (its `[[plugins]]`), so health can
     /// say whether homeCore restarts one or someone else has to.
     pub runs: std::collections::BTreeSet<String>,
+    /// Plugins placed on a plugin runtime, with that runtime's name: the
+    /// runtime starts and restarts those, so health says to look there.
+    pub on_runtime: BTreeMap<String, String>,
     /// Plugins refused something that isn't theirs lately, by plugin id: see
     /// [`refusals`].
     pub refused: BTreeMap<String, Refusal>,
@@ -381,6 +384,17 @@ impl PluginAlerts {
 
     /// Who the broker has been knocking off lately, replacing what was held,
     /// and when each was last knocked off.
+    /// Drop what was heard from `plugin_id`'s processes; whether anything
+    /// was held. See [`AlertsHandle::forget_plugin`].
+    pub fn forget(&mut self, plugin_id: &str) -> bool {
+        let a = self.instances.remove(plugin_id).is_some();
+        let b = self.notices.remove(plugin_id).is_some();
+        let c = self.commands.remove(plugin_id).is_some();
+        let d = self.silent.remove(plugin_id).is_some();
+        let e = self.restarts.remove(plugin_id).is_some();
+        a || b || c || d || e
+    }
+
     pub fn record_knocked(&mut self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
         for (id, k) in &knocked {
             let last = self.last_knocked.entry(id.clone()).or_insert(k.last);
@@ -491,6 +505,37 @@ impl AlertsHandle {
     /// The time rules changed: work the alerts out again now.
     pub fn rules_changed(&self) {
         self.wake.notify_one();
+    }
+
+    /// Forget what was heard from a plugin's processes: which copies sent its
+    /// heartbeats and how their connections went, what it last said of
+    /// itself, and how its commands settled. For a plugin that is being
+    /// uninstalled, or installed afresh: the next one under that id is a new
+    /// program, and showed the old one's process id and connection counts
+    /// until its own first heartbeat.
+    pub fn forget_plugin(&self, plugin_id: &str) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) => p.forget(plugin_id),
+            Err(_) => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// The plugins placed on a plugin runtime, each with its runtime's name.
+    /// Wakes the engine if it changed.
+    pub fn set_on_runtime(&self, on_runtime: BTreeMap<String, String>) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) if p.on_runtime != on_runtime => {
+                p.on_runtime = on_runtime;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
     }
 
     /// The plugins homeCore runs itself. Wakes the engine if it changed.

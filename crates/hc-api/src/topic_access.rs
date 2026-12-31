@@ -286,17 +286,8 @@ impl TopicGate {
             .map(|(id, _)| id.clone())
             .collect();
         let mut failed = false;
-        match std::fs::read_dir(&self.logins.config_plugins_dir) {
-            Ok(dir) => {
-                for entry in dir.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|e| e == "toml") {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            plugins.insert(stem.to_string());
-                        }
-                    }
-                }
-            }
+        match self.logins.config_store().all() {
+            Ok(files) => plugins.extend(files.into_iter().map(|(id, _)| id)),
             Err(e) => {
                 failed = true;
                 if !self.load_failed.swap(true, Ordering::Relaxed) {
@@ -644,6 +635,7 @@ mod tests {
                 listed_topics: Vec::new(),
                 runtimes: std::sync::Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
                 config_plugins_dir: plugins_dir.clone(),
+                plugins_dir: None,
                 listed: vec![],
                 devices: None,
             },
@@ -676,6 +668,7 @@ mod tests {
                 listed_topics: Vec::new(),
                 runtimes: std::sync::Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
                 config_plugins_dir: plugins_dir.clone(),
+                plugins_dir: None,
                 listed: vec![],
                 devices: None,
             },

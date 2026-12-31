@@ -114,6 +114,44 @@ pub struct PlacementRecord {
     /// listed them when it was placed (`zigbee2mqtt`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// Whether the runtime runs it contained: kept to its own folder there,
+    /// with a short environment. Off for every placement made before there
+    /// was containment, and until an admin turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contained: bool,
+    /// Where it came from, when that is not homeCore's own registry:
+    /// `source:<id>`. Its package is then served from that source and no other.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Who published it, as the source's signed index said when it was placed
+    /// (`<source>:<publisher>`). An update must come from the same. Empty for
+    /// one from homeCore's own registry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publisher: String,
+    /// What the source's signed index said it asks for beyond its own folder,
+    /// which is what the person installing it agreed to. Its runtime gives it
+    /// these and no more, whatever its package says. None for one from
+    /// homeCore's own registry, whose package says for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<PlacedAsks>,
+    /// Who turned its containment off, while it is off: its page says so.
+    /// Empty while it is contained, and for one never contained.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_by: String,
+    /// When they did (RFC 3339). Empty with `uncontained_by`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_at: String,
+}
+
+/// What a placed plugin may have beyond its own folder when it runs contained.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedAsks {
+    /// TCP ports it listens on.
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    /// Device files it opens (`/dev/ttyUSB0`).
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 impl PlacementRecord {
@@ -381,6 +419,12 @@ mod tests {
             interpreter: None,
             engines: Vec::new(),
             topics: Vec::new(),
+            contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
+            uncontained_by: String::new(),
+            uncontained_at: String::new(),
         }
     }
 

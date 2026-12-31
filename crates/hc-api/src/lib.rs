@@ -49,12 +49,14 @@ pub mod metrics;
 pub mod mode_definition_store;
 pub mod mosquitto_logins;
 pub mod mqtt_logins;
+pub mod pinned_cache;
 pub mod placement;
 pub mod plugin_access;
 pub mod plugin_config_store;
 pub mod plugin_config_watcher;
 pub mod plugin_icon;
 pub mod plugin_install;
+pub mod plugin_layout;
 pub mod plugin_runtime_handlers;
 pub mod plugin_runtimes;
 pub mod profile_handlers;
@@ -63,7 +65,11 @@ pub mod registry;
 pub mod room_lights_handlers;
 pub mod rotation_handlers;
 pub mod rule_file_store;
+pub mod source_runtime;
+pub mod sources;
 pub mod streaming;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod topic_access;
 pub mod ws;
 
@@ -182,6 +188,50 @@ pub struct PluginRecord {
     /// store (distinct from the SDK-reported `version`). Drives "update available".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
+    /// Whether homeCore keeps it to its own folder when it runs
+    /// (`hc-sandbox`): on by default for a package that is not homeCore's
+    /// own, and an admin's to turn off. Since core 0.3.26.
+    #[serde(default)]
+    pub contained: bool,
+    /// What is in force for the run that last started, on this machine's
+    /// kernel. `None` when it is not contained, or has not started.
+    #[serde(default)]
+    pub containment: Option<Containment>,
+    /// What its package asks for beyond its own folder.
+    #[serde(default)]
+    pub asks: PluginAsks,
+}
+
+/// What containment enforces on this machine, so a screen can be honest
+/// about it: an older kernel limits files and not listening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Containment {
+    /// Files and folders are limited to the plugin's own.
+    pub files: bool,
+    /// Listening on TCP ports is limited to the ones it asks for.
+    pub listening: bool,
+}
+
+/// What a plugin's package asks for beyond its own folder. An admin sees
+/// these before installing; a contained plugin gets these and no more.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginAsks {
+    /// TCP ports it listens on; `0` is "a free port the system picks".
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    /// Device files it opens (`/dev/ttyUSB0`).
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+/// The notice homeCore puts on a contained plugin it could not contain, and
+/// so did not start.
+pub const CANNOT_CONTAIN: &str = "cannot_contain";
+
+/// Whether a notice on a running plugin is one homeCore itself put there,
+/// which the plugin's own report of itself must not wipe.
+fn core_notice(code: &str) -> bool {
+    code == plugin_layout::NOT_MOVED || code == sources::WITHDRAWN || code == sources::SOURCE_GONE
 }
 
 /// The volatile half of a [`PluginRecord`] — everything a live view needs to
@@ -227,6 +277,12 @@ pub struct PluginStatus {
     /// [`PluginRecord::notices`].
     #[serde(default)]
     pub notices: Vec<hc_types::PluginNotice>,
+    /// Two short fields a list needs for its "not contained" badge; see
+    /// [`PluginRecord::contained`].
+    #[serde(default)]
+    pub contained: bool,
+    #[serde(default)]
+    pub containment: Option<Containment>,
 }
 
 impl From<&PluginRecord> for PluginStatus {
@@ -248,6 +304,8 @@ impl From<&PluginRecord> for PluginStatus {
             installed_version: r.installed_version.clone(),
             config_path: r.config_path.clone(),
             notices: r.notices.clone(),
+            contained: r.contained,
+            containment: r.containment,
         }
     }
 }
@@ -285,6 +343,22 @@ impl PluginRecord {
             config_descriptor: None,
             ui: None,
             installed_version,
+            contained: false,
+            containment: None,
+            asks: PluginAsks::default(),
+        }
+    }
+
+    /// Take containment and what the package asks for from the installed
+    /// record: what the supervisor reads when it starts the plugin.
+    pub fn contain_as(&mut self, rec: &managed_plugins::ManagedRecord) {
+        self.contained = rec.contained;
+        self.asks = PluginAsks {
+            listen: rec.listen.clone(),
+            devices: rec.devices.clone(),
+        };
+        if !rec.contained {
+            self.containment = None;
         }
     }
 }
@@ -421,6 +495,8 @@ pub struct AppState {
     /// Client for the remote signed plugin registry. `None` when `[registry]`
     /// isn't configured (browse/registry-install then return 503).
     pub registry: Option<Arc<registry::RegistryClient>>,
+    /// The other plugin sources an admin added, and their pinned keys.
+    pub sources: Option<Arc<sources::Sources>>,
     /// Policy for who may enroll as a plugin runtime. Carried on state rather
     /// than read per-request so the gate cannot drift from what the
     /// Configuration screen shows. The records themselves live in `store`.
@@ -574,6 +650,9 @@ pub fn spawn_plugin_registry_listener(
                             ui: None,
                             notices: Vec::new(),
                             installed_version: None,
+                            contained: false,
+                            containment: None,
+                            asks: PluginAsks::default(),
                         });
                     rec.registered_at = timestamp;
                     // A plugin core runs is active when it says so itself, by
@@ -643,13 +722,26 @@ pub fn spawn_plugin_registry_listener(
                             ui: None,
                             notices: Vec::new(),
                             installed_version: None,
+                            contained: false,
+                            containment: None,
+                            asks: PluginAsks::default(),
                         });
                     rec.last_heartbeat = Some(timestamp);
                     rec.supports_management = true;
                     // Replace wholesale rather than merge: the heartbeat is the
                     // plugin's current belief, so a condition it stops
                     // reporting has cleared and must disappear.
+                    // Except what core itself says about the plugin for the
+                    // whole run, which no heartbeat knows of.
+                    let cores: Vec<_> = rec
+                        .notices
+                        .iter()
+                        .filter(|n| core_notice(&n.code))
+                        .cloned()
+                        .collect();
                     rec.notices = notices;
+                    rec.notices.retain(|n| !core_notice(&n.code));
+                    rec.notices.extend(cores);
                     if let Some(v) = version {
                         rec.version = Some(v);
                     }
@@ -702,6 +794,9 @@ pub fn spawn_plugin_registry_listener(
                             ui: None,
                             notices: Vec::new(),
                             installed_version: None,
+                            contained: false,
+                            containment: None,
+                            asks: PluginAsks::default(),
                         });
                     rec.capabilities = Some(capabilities);
                     if config_schema.is_some() {
@@ -993,6 +1088,7 @@ impl AppState {
             mqtt_takeover: None,
             plugin_spawn: None,
             registry: None,
+            sources: None,
             management_rpc: None,
             log_level_handle: None,
             homecore_version: env!("CARGO_PKG_VERSION"),
@@ -1302,6 +1398,11 @@ impl AppState {
         self
     }
 
+    pub fn with_sources(mut self, sources: Arc<sources::Sources>) -> Self {
+        self.sources = Some(sources);
+        self
+    }
+
     pub fn with_management_rpc(mut self, rpc: management_rpc::ManagementRpc) -> Self {
         self.management_rpc = Some(rpc);
         self
@@ -1382,6 +1483,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         .route(
             "/plugin-runtimes/{id}/progress",
             post(plugin_runtime_handlers::report_install_progress),
+        )
+        .route(
+            "/plugin-runtimes/{id}/containment",
+            post(plugin_runtime_handlers::report_containment),
         )
         .route(
             "/plugin-runtimes/{id}/artifacts/{plugin_id}",
@@ -1766,6 +1871,16 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/plugin-runtimes/{id}/reset",
             post(plugin_runtime_handlers::reset_runtime),
         )
+        .route(
+            "/sources",
+            get(sources::list_sources).post(sources::add_source),
+        )
+        .route("/sources/preview", post(sources::preview_source))
+        .route(
+            "/sources/{id}",
+            patch(sources::patch_source).delete(sources::delete_source),
+        )
+        .route("/sources/{id}/refresh", post(sources::refresh_source))
         .route("/registry/plugins", get(handlers::browse_registry))
         .route("/registry/plugins/{id}", get(handlers::get_registry_plugin))
         .route(

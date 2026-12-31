@@ -22,6 +22,8 @@ mod logs;
 mod page;
 mod plugin;
 mod reconcile;
+#[cfg(test)]
+mod source_plugins;
 mod supervisor;
 
 use anyhow::{Context, Result};
@@ -47,13 +49,41 @@ fn report_crash_loop(notices: &plugin_sdk_rs::PluginNotices, plugin_id: &str, lo
     use plugin_sdk_rs::types::PluginNotice;
     let code = format!("crash_loop.{plugin_id}");
     if looping {
-        notices.raise(
-            PluginNotice::error(code, crash_message(plugin_id)).with_remedy(
-                "Check its settings. Its full output is on the runtime's page, under Logs.",
-            ),
-        );
+        let message = crash_message(plugin_id);
+        let remedy = crash_remedy(&message);
+        notices.raise(PluginNotice::error(code, message).with_remedy(remedy));
     } else {
         notices.clear(&code);
+    }
+}
+
+/// Say on the runtime's record in homeCore that a plugin was not started
+/// because it is to run contained and cannot be here (`why`), or take that
+/// away (`None`).
+fn report_cannot_contain(
+    notices: &plugin_sdk_rs::PluginNotices,
+    plugin_id: &str,
+    why: Option<&str>,
+) {
+    use plugin_sdk_rs::types::PluginNotice;
+    let code = format!("cannot_contain.{plugin_id}");
+    match why {
+        Some(why) => notices.raise(
+            PluginNotice::error(
+                code,
+                format!(
+                    "{plugin_id} was not started. It is set to run contained (kept to its \
+                     own folder), and that could not be done on this runtime: {why}."
+                ),
+            )
+            .with_remedy(
+                "An admin can run it without containment from the plugin's page in homeCore. \
+                 It could then read everything this runtime can, including the runtime's key. \
+                 Or run this runtime on Linux 5.13 or later, with a container setup that \
+                 allows Landlock.",
+            ),
+        ),
+        None => notices.clear(&code),
     }
 }
 
@@ -74,6 +104,31 @@ fn crash_message(plugin_id: &str) -> String {
         said = said.chars().take(300).collect::<String>() + "…";
     }
     format!("{plugin_id} keeps exiting and is being restarted. Last output: {said}")
+}
+
+/// What to do about a plugin that keeps exiting. One that was refused
+/// something says so in its last output, and for a plugin kept to its own
+/// folder that is most often the containment at work: a file outside its
+/// folder, or a port it did not ask for.
+fn crash_remedy(message: &str) -> String {
+    const REFUSED: [&str; 5] = [
+        "Permission denied",
+        "PermissionError",
+        "EACCES",
+        "Operation not permitted",
+        "EPERM",
+    ];
+    let logs = "Its full output is on the runtime's page, under Logs.";
+    if REFUSED.iter().any(|r| message.contains(r)) {
+        format!(
+            "It was refused something. A plugin kept to its own folder cannot read files \
+             outside it or open a port its package did not ask for, any free port included; if \
+             this is one, its author has to change that, or you can run it without containment \
+             on its page in homeCore. {logs}"
+        )
+    } else {
+        format!("Check its settings. {logs}")
+    }
 }
 
 /// Best-effort hostname, for the admin's list in homeCore.
@@ -322,6 +377,10 @@ async fn run(
         core_client::CoreClient::new(shared.http.clone(), &key.url, &key.runtime_id, &key.secret);
     let crash_notices = notices.clone();
     let crash_shared = shared.clone();
+    // How each hosted plugin is contained, told to homeCore when it changes
+    // and at every poll besides: homeCore keeps it in memory, so one that
+    // restarted is told again.
+    let contain_states = std::sync::Arc::new(reconcile::ContainStates::default());
     let mut reconciler = reconcile::Reconciler::new(
         shared.data_dir.clone(),
         adapter,
@@ -340,7 +399,12 @@ async fn run(
     // Core writes each hosted plugin's broker address from its own point of
     // view; make it the one this container can dial.
     .with_broker(broker::BrokerHost::new(&key.url, shared.broker_pin.clone()))
-    .with_restarts(restarts.clone());
+    .with_restarts(restarts.clone())
+    .with_contain_reporter({
+        let notices = notices.clone();
+        move |plugin_id, why| report_cannot_contain(&notices, plugin_id, why)
+    })
+    .with_contain_states(contain_states.clone());
     let checkin =
         core_client::CoreClient::new(shared.http.clone(), &key.url, &key.runtime_id, &key.secret);
 
@@ -350,6 +414,27 @@ async fn run(
             .unwrap_or(30)
             .max(5),
     );
+
+    // Telling homeCore how the plugins here are contained: when it changes,
+    // and at every poll. A failure is logged there and tried again.
+    tokio::spawn({
+        let states = contain_states.clone();
+        let teller = core_client::CoreClient::new(
+            shared.http.clone(),
+            &key.url,
+            &key.runtime_id,
+            &key.secret,
+        );
+        async move {
+            loop {
+                tokio::select! {
+                    _ = states.changed() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                teller.containment(&states.all()).await;
+            }
+        }
+    });
 
     // Converge, forever. Core holds the desired state and this is the loop that
     // catches up with it, including everything that happened while the
@@ -534,6 +619,26 @@ fn listen_for_stop() -> tokio::sync::watch::Receiver<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_that_was_refused_something_is_told_what_containment_refuses() {
+        let refused = crash_remedy(
+            "plugin.x keeps exiting and is being restarted. Last output: sock.bind(a) / \
+             PermissionError: [Errno 13] Permission denied",
+        );
+        assert!(
+            refused.contains("a port its package did not ask for, any free port included"),
+            "{refused}"
+        );
+        assert!(refused.contains("run it without containment"), "{refused}");
+        let other = crash_remedy(
+            "plugin.x keeps exiting and is being restarted. Last output: KeyError: 'host'",
+        );
+        assert_eq!(
+            other,
+            "Check its settings. Its full output is on the runtime's page, under Logs."
+        );
+    }
 
     #[test]
     fn an_abi_left_over_from_an_older_image_becomes_its_platform() {

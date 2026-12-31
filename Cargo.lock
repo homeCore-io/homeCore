@@ -1413,6 +1413,7 @@ dependencies = [
  "hc-logging",
  "hc-mqtt-client",
  "hc-notify",
+ "hc-sandbox",
  "hc-scripting",
  "hc-state",
  "hc-time",
@@ -1822,10 +1823,13 @@ name = "hc-plugin-template"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "hc-sandbox",
  "plugin-sdk-rs",
+ "rustls-native-certs",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml 1.1.4+spec-1.1.0",
  "tracing",
@@ -1877,12 +1881,14 @@ dependencies = [
 
 [[package]]
 name = "hc-runtime-host"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
  "chrono",
+ "hc-api",
  "hc-api-types",
+ "hc-sandbox",
  "hex",
  "nix 0.29.0",
  "plugin-sdk-rs",
@@ -1896,7 +1902,16 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zip",
  "zstd",
+]
+
+[[package]]
+name = "hc-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -2128,7 +2143,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "homecore"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -2147,6 +2162,7 @@ dependencies = [
  "hc-logging",
  "hc-mqtt-client",
  "hc-notify",
+ "hc-sandbox",
  "hc-state",
  "hc-time",
  "hc-topic-map",

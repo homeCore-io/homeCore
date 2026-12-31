@@ -282,10 +282,18 @@ fn build_effective_plugins(
             continue;
         }
         out.retain(|p| p.id != rec.id);
+        // Its settings are in its own folder once they are there, whatever
+        // the record still says: the file's place is what homeCore goes by.
+        let configs = hc_api::PluginConfigStore::for_home(base);
+        let config = if configs.in_own_folder(&rec.id) {
+            configs.path_for(&rec.id).to_string_lossy().into_owned()
+        } else {
+            rec.config
+        };
         let mut entry = PluginEntry {
             id: rec.id,
             binary: rec.binary,
-            config: rec.config,
+            config,
             enabled: rec.enabled,
             topics: rec.topics,
         };
@@ -480,7 +488,7 @@ async fn main() -> Result<()> {
     // anything below opens the databases or reads the rules. If it brought a
     // homecore.toml, that is the config this start runs with.
     let staged_restore = {
-        let central = hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
+        let central = hc_api::PluginConfigStore::for_home(&base_dir);
         let paths_by = |config: &AppConfig| hc_api::backup::BackupPaths {
             state_db_path: PathBuf::from(&config.storage.state_db_path),
             // Nothing has it open yet.
@@ -768,6 +776,7 @@ async fn main() -> Result<()> {
 
     // The staged restore, applied before the store opened, goes in the audit
     // now there is one to write to.
+    let just_restored = matches!(staged_restore, Some(Ok(_)));
     if let Some(outcome) = staged_restore {
         let mut e = hc_state::AuditEntry::success(
             hc_state::AuditActorType::System,
@@ -1058,6 +1067,7 @@ async fn main() -> Result<()> {
         alerts.clone(),
         plugin_commands.clone(),
         plugin_registry.clone(),
+        store.clone(),
         shutdown_rx.clone(),
     );
     plugin_health_watch::spawn_silence(
@@ -1220,6 +1230,85 @@ async fn main() -> Result<()> {
             );
         }
     }
+    // TRANSITION(third-party-plugins): see `hc_api::plugin_layout` for what
+    // to remove with this block.
+    // Each installed plugin keeps its settings, files and logs in its own
+    // folder (`plugins/<id>/data`). A house from before that has them in the
+    // shared `config/plugins` and `config/logs`: move them now, before any
+    // plugin starts and before anything watches those folders. One that
+    // cannot be moved keeps running on its old files and says so.
+    let plugin_home = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
+    let plugin_layout = hc_api::plugin_layout::Layout::of_home(&plugin_home);
+    // The containment choices are kept in two files; settle them once, and
+    // say which plugins stay contained against what the list says.
+    managed_plugins.reconcile_containment();
+    let plugins_not_moved: Vec<(String, hc_types::PluginNotice)> = {
+        // Plugins declared by hand keep their files where they are, and an
+        // installed plugin's move must not take theirs.
+        let by_hand: Vec<hc_api::plugin_layout::Who> = config
+            .plugins
+            .iter()
+            .filter(|p| managed_plugins.record(&p.id).is_none())
+            .map(|p| hc_api::plugin_layout::Who::by_hand(&p.id, &p.binary))
+            .collect();
+        // A backup first, so the house as it was can be put back. Without
+        // the history: the move leaves it alone, and copying it takes
+        // minutes on a large house.
+        let kept_dir = {
+            let d = PathBuf::from(&config.backup.dir);
+            if d.is_absolute() {
+                d
+            } else {
+                base_dir.join(d)
+            }
+        };
+        let configs = hc_api::PluginConfigStore::for_home(&base_dir);
+        let backup_paths = hc_api::backup::BackupPaths {
+            state_db_path: PathBuf::from(&config.storage.state_db_path),
+            state_db: Some(store.state_db()),
+            history_db_path: PathBuf::from(&config.storage.history_db_path),
+            with_history: false,
+            config_path: config_path.clone(),
+            config_dir: base_dir.join("config"),
+            rules_dir: PathBuf::from(&config.rules.dir),
+            plugin_configs: config
+                .plugins
+                .iter()
+                .map(|p| hc_api::backup::PluginConfigEntry {
+                    id: p.id.clone(),
+                    path: if configs.exists(&p.id) {
+                        configs.path_for(&p.id)
+                    } else {
+                        PathBuf::from(&p.config)
+                    },
+                })
+                .collect(),
+            plugins_store: Some(configs),
+            profiles_dir: Some(PathBuf::from(&config.profiles.dir)),
+            calendars_dir: Some(PathBuf::from(&config.calendars.dir)),
+            kept: None,
+        };
+        let make_backup = |file: &std::path::Path| -> Result<u64, String> {
+            std::fs::create_dir_all(&kept_dir)
+                .map_err(|e| format!("could not make {} ({e})", kept_dir.display()))?;
+            hc_api::backup::write_backup_file(&backup_paths, file).map_err(|e| format!("{e:#}"))
+        };
+        hc_api::plugin_layout::migrate_at_start(
+            &plugin_layout,
+            &managed_plugins,
+            hc_api::plugin_layout::AtStart {
+                by_hand: &by_hand,
+                backup_file: kept_dir.join(format!(
+                    "homecore-backup-before-plugin-folders-{}.zip",
+                    chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+                )),
+                make_backup: &make_backup,
+                just_restored,
+            },
+        )
+        .notices()
+    };
+
     // Every installed plugin can log in to the broker: one whose config has
     // no password (written before installs minted one) is given its own now,
     // before it starts. Unnoticed while the broker was anonymous; refused the
@@ -1230,6 +1319,13 @@ async fn main() -> Result<()> {
             path.to_path_buf()
         } else {
             base_dir.join(path)
+        };
+        // In its own folder when it is there, whatever the record says.
+        let configs = hc_api::PluginConfigStore::for_home(&plugin_home);
+        let path = if configs.in_own_folder(&rec.id) {
+            configs.path_for(&rec.id)
+        } else {
+            path
         };
         match hc_api::plugin_config_store::ensure_broker_password(&path) {
             Ok(true) => {
@@ -1277,9 +1373,13 @@ async fn main() -> Result<()> {
         runtimes: store.plugin_runtimes(),
         devices: Some(Arc::clone(&device_logins)),
         config_plugins_dir: install_base.join("config").join("plugins"),
+        plugins_dir: Some(install_base.join("plugins")),
+        // An installed plugin's config is looked up as it is needed, in its
+        // own folder: only those listed in homecore.toml are fixed here.
         listed: config
             .plugins
             .iter()
+            .filter(|p| managed_plugins.record(&p.id).is_none())
             .map(|p| {
                 let path = std::path::PathBuf::from(&p.config);
                 let path = if path.is_absolute() {
@@ -1449,8 +1549,7 @@ async fn main() -> Result<()> {
         // secrets); homecore.toml is NOT rewritten — its `config` field stays as
         // the import source. A plugin with nothing to import falls back to its
         // legacy path verbatim, so this is a no-op for anything unexpected.
-        let plugin_config_store =
-            hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
+        let plugin_config_store = hc_api::PluginConfigStore::for_home(&base_dir);
         let plugin_config_paths = centralize_plugin_configs(
             &plugin_config_store,
             config
@@ -1497,6 +1596,9 @@ async fn main() -> Result<()> {
                         ui: None,
                         notices: Vec::new(),
                         installed_version: None,
+                        contained: false,
+                        containment: None,
+                        asks: hc_api::PluginAsks::default(),
                     });
             }
             // Stamp installed_version from what core keeps on disk — the
@@ -1509,6 +1611,18 @@ async fn main() -> Result<()> {
                 if let Some(pr) = map.get_mut(&p.id) {
                     if let Some(v) = managed_plugins.installed_version(&p.id, &p.binary) {
                         pr.installed_version = Some(v);
+                    }
+                    // Whether it runs contained, and what its package asks
+                    // for: an installed package's record says. A plugin
+                    // listed in homecore.toml by hand runs as it always has.
+                    if let Some(rec) = managed_plugins.record(&p.id) {
+                        pr.contain_as(&rec);
+                    }
+                    // One whose files could not be moved into its own folder
+                    // at this start says so on its page.
+                    if let Some((_, notice)) = plugins_not_moved.iter().find(|(id, _)| *id == p.id)
+                    {
+                        pr.notices.push(notice.clone());
                     }
                 }
             }
@@ -1532,6 +1646,11 @@ async fn main() -> Result<()> {
                     binary: PathBuf::from(&p.binary),
                     config: PathBuf::from(effective_config(p)),
                     enabled: p.enabled,
+                    data_dir: hc_api::plugin_install::plugin_data_dir(
+                        &install_base.join("plugins"),
+                        &p.id,
+                    ),
+                    probe: hc_sandbox::probe,
                 })
                 .collect();
             plugin_manager::spawn_all(
@@ -1552,6 +1671,7 @@ async fn main() -> Result<()> {
         let cmds = plugin_commands.clone();
         let bus = pub_bus.clone();
         let sd = shutdown_rx.clone();
+        let plugins_dir = install_base.join("plugins");
         tokio::spawn(async move {
             while let Some(req) = plugin_spawn_rx.recv().await {
                 info!(
@@ -1561,10 +1681,12 @@ async fn main() -> Result<()> {
                 );
                 plugin_manager::spawn_one(
                     plugin_manager::PluginProcess {
+                        data_dir: hc_api::plugin_install::plugin_data_dir(&plugins_dir, &req.id),
                         id: req.id,
                         binary: PathBuf::from(req.binary),
                         config: PathBuf::from(req.config),
                         enabled: req.enabled,
+                        probe: hc_sandbox::probe,
                     },
                     plugins.clone(),
                     cmds.clone(),
@@ -1601,7 +1723,7 @@ async fn main() -> Result<()> {
     // an API PUT) restarts that plugin so it re-reads its config. Bound at
     // function scope so the watcher lives for the whole run.
     let _plugin_config_watcher = hc_api::PluginConfigWatcher::start(
-        hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins")),
+        hc_api::PluginConfigStore::for_home(&base_dir),
         plugin_commands.clone(),
         config.plugins.iter().map(|p| p.id.clone()).collect(),
     )?;
@@ -1757,8 +1879,7 @@ async fn main() -> Result<()> {
     // Back up the authoritative (central) config file for each plugin, falling
     // back to the legacy path for anything not migrated. Migration ran during
     // plugin startup above, so central files already exist by now.
-    let backup_config_store =
-        hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
+    let backup_config_store = hc_api::PluginConfigStore::for_home(&base_dir);
     let plugin_configs: Vec<hc_api::backup::PluginConfigEntry> = config
         .plugins
         .iter()
@@ -1909,6 +2030,47 @@ async fn main() -> Result<()> {
         }
         _ => app_state,
     };
+
+    // The other plugin sources: the ones an admin added, and homecore.toml's.
+    let app_state = match app_state.plugin_install.clone() {
+        Some(install) => {
+            let declared: Vec<hc_api::sources::DeclaredSource> = config
+                .sources
+                .iter()
+                .map(|st| hc_api::sources::DeclaredSource {
+                    url: st.url.clone(),
+                    name: st.name.clone(),
+                    public_key: st.public_key.clone(),
+                    enabled: st.enabled,
+                })
+                .collect();
+            let policy = hc_api::sources::Policy::from_env();
+            if policy.loopback_http() {
+                warn!(
+                    "{} is set, so a plugin source may be plain http on 127.0.0.1 (and nowhere \
+                     else). That is for trying a source being built on this machine; unset it \
+                     and restart homeCore for a house people live in",
+                    hc_api::sources::TRIAL_HTTP_ENV
+                );
+            }
+            let sources = std::sync::Arc::new(hc_api::sources::Sources::open_with(
+                &install.config_plugins_dir,
+                &declared,
+                policy,
+            ));
+            let ids = sources.ids();
+            if !ids.is_empty() {
+                info!(
+                    sources = ?ids,
+                    "Plugin sources beside homeCore's own: {}. Their plugins are listed in the                      Catalog as not reviewed by homeCore, each checked against its source's                      pinned key",
+                    ids.join(", ")
+                );
+            }
+            app_state.with_sources(sources)
+        }
+        None => app_state,
+    };
+    hc_api::sources::spawn_refresher(app_state.clone());
 
     // Sessions ended before a restart stay ended.
     app_state.load_ended_sessions().await;

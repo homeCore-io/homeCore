@@ -265,6 +265,33 @@ fn touched(body: &Value) -> Value {
     Value::Object(out)
 }
 
+/// What was installed and where it came from, out of the install's answer:
+/// the version, the one it replaced when it is an update, the source by id
+/// and name, the address the package was downloaded from, and the runtime it
+/// was placed on. An upload has a name ("an uploaded package") and no address.
+fn installed_from(detail: &mut Value, answer: &Value) {
+    for key in [
+        "version",
+        "replaced",
+        "source",
+        "source_name",
+        "from",
+        "placed_on",
+    ] {
+        match answer.get(key) {
+            Some(v) if !v.is_null() => detail[key] = v.clone(),
+            _ => {}
+        }
+    }
+    // homeCore's own registry has no id in the answer's `source`; say it here.
+    if detail.get("source").is_none()
+        && detail.get("source_name").and_then(Value::as_str)
+            == Some(crate::sources::OFFICIAL_REGISTRY)
+    {
+        detail["source"] = json!(crate::sources::OFFICIAL_ID);
+    }
+}
+
 fn is_json(req_or_resp: &axum::http::HeaderMap) -> bool {
     req_or_resp
         .get(header::CONTENT_TYPE)
@@ -343,7 +370,7 @@ pub async fn record(State(s): State<AppState>, req: Request, next: Next) -> Resp
     };
 
     let target = id.clone().or_else(|| {
-        ["id", "device_id", "installed", "user"]
+        ["id", "device_id", "installed", "plugin_id", "user"]
             .iter()
             .find_map(|k| made.get(*k).and_then(Value::as_str))
             .map(str::to_string)
@@ -355,6 +382,9 @@ pub async fn record(State(s): State<AppState>, req: Request, next: Next) -> Resp
         .or_else(|| named(&sent));
     if let Some(n) = &name {
         detail["name"] = json!(n);
+    }
+    if change.event == "plugin.installed" {
+        installed_from(&mut detail, &made);
     }
     if let (Some(old), Some(new)) = (&was, named(&sent)) {
         if *old != new {
@@ -374,6 +404,52 @@ pub async fn record(State(s): State<AppState>, req: Request, next: Next) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_says_what_was_installed_and_from_where() {
+        let mut d = json!({ "fields": ["accept_risk", "id", "source"] });
+        installed_from(
+            &mut d,
+            &json!({
+                "installed": "plugin.example",
+                "version": "0.1.1",
+                "replaced": "0.1.0",
+                "source": "community",
+                "source_name": "homeCore community plugins",
+                "from": "https://github.com/dana/hc-shelly/releases/download/v0.1.1/p.tar.zst",
+                "binary": "/not/copied",
+            }),
+        );
+        assert_eq!(d["version"], "0.1.1");
+        assert_eq!(d["replaced"], "0.1.0");
+        assert_eq!(d["source"], "community");
+        assert_eq!(d["source_name"], "homeCore community plugins");
+        assert!(d["from"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://github.com/"));
+        assert!(d.get("binary").is_none());
+
+        // From homeCore's own registry: named, with its id; a first install
+        // replaces nothing.
+        let mut d = json!({});
+        installed_from(
+            &mut d,
+            &json!({ "version": "0.3.13", "source": null, "replaced": null,
+                     "source_name": crate::sources::OFFICIAL_REGISTRY, "from": "https://x/y" }),
+        );
+        assert_eq!(d["source"], crate::sources::OFFICIAL_ID);
+        assert!(d.get("replaced").is_none());
+
+        // An upload: a name, no address.
+        let mut d = json!({});
+        installed_from(
+            &mut d,
+            &json!({ "version": "1.0.0", "source_name": "an uploaded package" }),
+        );
+        assert_eq!(d["source_name"], "an uploaded package");
+        assert!(d.get("from").is_none() && d.get("source").is_none());
+    }
 
     #[test]
     fn changes_are_known_by_route_and_uses_are_not() {
