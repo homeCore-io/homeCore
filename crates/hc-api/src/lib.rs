@@ -53,6 +53,7 @@ pub mod placement;
 pub mod plugin_access;
 pub mod plugin_config_store;
 pub mod plugin_config_watcher;
+pub mod plugin_icon;
 pub mod plugin_install;
 pub mod plugin_runtime_handlers;
 pub mod plugin_runtimes;
@@ -1713,6 +1714,11 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             get(handlers::get_plugin_file),
         )
         .route("/plugins/install", post(handlers::install_plugin))
+        .route("/plugins/{id}/icon", get(plugin_icon::get_plugin_icon))
+        .route(
+            "/plugins/catalog/{id}/icon",
+            get(plugin_icon::get_catalog_icon),
+        )
         .route(
             "/plugin-runtimes",
             get(plugin_runtime_handlers::list_runtimes).post(plugin_runtime_handlers::add_runtime),

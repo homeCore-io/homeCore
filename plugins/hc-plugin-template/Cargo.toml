@@ -6,6 +6,16 @@ license     = "MIT OR Apache-2.0"
 description = "Starting point for a homeCore plugin"
 repository  = "https://github.com/homeCore-io/homeCore"
 
+[package.metadata.homecore]
+# What the Catalog shows (docs/plugin-development.md §10). `name` is the name
+# people see, `category` where the Catalog groups it.
+name     = "Plugin template"
+category = "Other"
+# The plugin's icon, and the one for dark themes: SVG or PNG, a path in this
+# folder. Draw your own; these two are a plain plug.
+icon      = "icon.svg"
+icon_dark = "icon-dark.svg"
+
 [[bin]]
 name = "hc-plugin-template"
 path = "src/main.rs"
