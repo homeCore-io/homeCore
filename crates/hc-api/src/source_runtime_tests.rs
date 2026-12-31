@@ -1240,11 +1240,34 @@ async fn a_placed_plugin_that_never_connected_is_listed_and_says_why_it_is_not_r
         "crash_loop"
     );
 
+    // A runtime that is not connected said it of what was placed then.
+    lab.state
+        .plugins
+        .write()
+        .await
+        .get_mut(&runtime_plugin)
+        .unwrap()
+        .status = "offline".into();
+    assert_eq!(get().await.1["notices"], json!([]));
+    lab.state
+        .plugins
+        .write()
+        .await
+        .get_mut(&runtime_plugin)
+        .unwrap()
+        .status = "active".into();
+    assert_eq!(get().await.1["notices"][0]["code"], "crash_loop");
+
     // And it can be removed without ever having run.
     let (status, said) = lab.uninstall("plugin.thing").await;
     assert!(status.is_success(), "{said}");
     assert!(one(lab.plugins().await).is_none());
     assert_eq!(get().await.0, StatusCode::NOT_FOUND);
+
+    // Installed again, it does not start out as "keeps exiting".
+    let (status, placed) = lab.install(install_body(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{placed}");
+    assert_eq!(get().await.1["notices"], json!([]));
 }
 
 /// The interpreter a runtime is handed is downloaded and checked once, kept,

@@ -6046,6 +6046,7 @@ pub async fn deregister_plugin(
             Ok(gone) => {
                 crate::source_runtime::forget(&id);
                 crate::plugin_runtime_handlers::sweep_pinned(&s);
+                crate::plugin_runtime_handlers::forget_runtime_word(&s, &p.runtime_id, &id).await;
                 if let Some(ctx) = &s.plugin_install {
                     crate::plugin_icon::forget_placed_icons(&ctx.plugins_dir, &id);
                 }

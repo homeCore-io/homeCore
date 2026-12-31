@@ -168,6 +168,19 @@ pub fn placed_and_unheard(
 /// record; the plugin's page is where a person looks.
 pub const KEEPS_EXITING: &str = "crash_loop";
 
+/// Forget what a runtime said of a plugin that is being taken off it, so the
+/// next one placed under that id does not start out as "keeps exiting".
+pub async fn forget_runtime_word(state: &AppState, runtime_id: &str, plugin_id: &str) {
+    let runtime_plugin = match store(state).get(runtime_id) {
+        Ok(Some(r)) => r.plugin_id,
+        _ => return,
+    };
+    let code = format!("{KEEPS_EXITING}.{plugin_id}");
+    if let Some(rec) = state.plugins.write().await.get_mut(&runtime_plugin) {
+        rec.notices.retain(|n| n.code != code);
+    }
+}
+
 /// Add what its runtime says of a placed plugin to the plugin's own record:
 /// that it keeps exiting, with its last output.
 pub fn with_runtime_word(
@@ -180,8 +193,11 @@ pub fn with_runtime_word(
         return;
     };
     let code = format!("{KEEPS_EXITING}.{}", rec.plugin_id);
+    // Only what a connected runtime says now: one that is not connected
+    // last said it about whatever was placed then.
     if let Some(n) = live
         .get(&runtime)
+        .filter(|r| r.status == "active")
         .and_then(|r| r.notices.iter().find(|n| n.code == code))
     {
         let mut mine = n.clone();
