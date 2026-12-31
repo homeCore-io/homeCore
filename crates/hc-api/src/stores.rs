@@ -52,7 +52,7 @@ pub const COMMUNITY_URL: &str = "https://store.homecore.io/index.json";
 /// The key homeCore's community store signs its list with. A list at that
 /// address signed with any other is not the community store, whatever key is
 /// published beside it. A new key for the store arrives with a homeCore update.
-pub const COMMUNITY_KEY: &str = "YMDz4L1hf9aB4crLHeiU4guBIVx/Vvcv4eIiTCdKJ/g=";
+pub const COMMUNITY_KEY: &str = "cpf7jPoYaNLmtnlfvAiJqYrfwiNX4wQfXHQFuFMIyMY=";
 
 /// Notice on an installed plugin its store has withdrawn.
 pub const WITHDRAWN: &str = "withdrawn";
