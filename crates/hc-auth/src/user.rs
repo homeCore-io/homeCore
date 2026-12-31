@@ -186,6 +186,94 @@ impl Role {
     }
 }
 
+/// A homeCore user account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: Uuid,
+    pub username: String,
+    /// Argon2id hash of the plaintext password.
+    pub password_hash: String,
+    pub role: Role,
+    pub created_at: DateTime<Utc>,
+    /// Generation counter for issued access tokens. Every JWT carries the
+    /// value that was current when it was minted (`Claims::tv`); the auth
+    /// middleware rejects a token whose `tv` no longer matches. Bumping this
+    /// is therefore how a session is invalidated server-side — a password
+    /// change or admin reset does exactly that.
+    ///
+    /// `serde(default)` so user records written before this field existed
+    /// load as version 0. That is deliberate: upgrading the binary must not
+    /// log everyone out, only a subsequent password change should.
+    #[serde(default)]
+    pub token_version: u64,
+    /// Argon2id hash of the person's PIN, if they set one — how they unlock
+    /// the full app at a display for a few minutes (H5). Unique in the house:
+    /// the PIN alone says who is at the display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_hash: Option<String>,
+}
+
+/// What a display key may do (H3, D7): see the house and use it — read
+/// everything a person can read, command devices, run scenes — and nothing
+/// else. Never an admin, never an author; no users, plugins or keys, and no
+/// renaming, moving or deleting devices (`devices:write`), which displays
+/// made before 0.1.81 held: their stored scopes are not what they are given
+/// (see the API key check).
+pub fn display_scopes() -> Vec<String> {
+    let mut v: Vec<String> = Role::ReadOnly.scopes();
+    v.push("devices:command".into());
+    v.push("scenes:run".into());
+    v
+}
+
+/// Scopes a past release granted that nothing checks any more.
+///
+/// Dashboards, skins and the asset store left core when the client that used
+/// them was retired (the current app keeps pages, themes and images in its own
+/// server). Keys made before then still hold these in their stored scope
+/// lists, and so do sessions minted by an older build. They are harmless —
+/// no route asks for them — so they are still *read* without complaint, and a
+/// key that carries them keeps working on its other scopes. They are never
+/// written again: no role grants them, and a request to put one on a key drops
+/// it rather than refusing the whole request (a client editing an old key
+/// sends back the list it was shown).
+pub const RETIRED_SCOPES: &[&str] = &[
+    "dashboards:read",
+    "dashboards:write",
+    "skins:read",
+    "skins:write",
+];
+
+/// Whether `scope` is one of [`RETIRED_SCOPES`].
+pub fn is_retired_scope(scope: &str) -> bool {
+    RETIRED_SCOPES.contains(&scope)
+}
+
+/// Public-facing user record (no password hash).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub id: Uuid,
+    pub username: String,
+    pub role: Role,
+    pub created_at: DateTime<Utc>,
+    /// Whether they have set a PIN (H5) — never the PIN or its hash. An admin
+    /// sees it to know whether there is one to clear.
+    #[serde(default)]
+    pub has_pin: bool,
+}
+
+impl From<&User> for UserInfo {
+    fn from(u: &User) -> Self {
+        Self {
+            id: u.id,
+            username: u.username.clone(),
+            role: u.role,
+            created_at: u.created_at,
+            has_pin: u.pin_hash.is_some(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod role_tests {
     use super::*;
@@ -395,94 +483,6 @@ mod role_tests {
         for r in Role::all() {
             let serde = serde_json::to_string(&r).unwrap();
             assert_eq!(format!("\"{}\"", r.wire()), serde);
-        }
-    }
-}
-
-/// A homeCore user account.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct User {
-    pub id: Uuid,
-    pub username: String,
-    /// Argon2id hash of the plaintext password.
-    pub password_hash: String,
-    pub role: Role,
-    pub created_at: DateTime<Utc>,
-    /// Generation counter for issued access tokens. Every JWT carries the
-    /// value that was current when it was minted (`Claims::tv`); the auth
-    /// middleware rejects a token whose `tv` no longer matches. Bumping this
-    /// is therefore how a session is invalidated server-side — a password
-    /// change or admin reset does exactly that.
-    ///
-    /// `serde(default)` so user records written before this field existed
-    /// load as version 0. That is deliberate: upgrading the binary must not
-    /// log everyone out, only a subsequent password change should.
-    #[serde(default)]
-    pub token_version: u64,
-    /// Argon2id hash of the person's PIN, if they set one — how they unlock
-    /// the full app at a display for a few minutes (H5). Unique in the house:
-    /// the PIN alone says who is at the display.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin_hash: Option<String>,
-}
-
-/// What a display key may do (H3, D7): see the house and use it — read
-/// everything a person can read, command devices, run scenes — and nothing
-/// else. Never an admin, never an author; no users, plugins or keys, and no
-/// renaming, moving or deleting devices (`devices:write`), which displays
-/// made before 0.1.81 held: their stored scopes are not what they are given
-/// (see the API key check).
-pub fn display_scopes() -> Vec<String> {
-    let mut v: Vec<String> = Role::ReadOnly.scopes();
-    v.push("devices:command".into());
-    v.push("scenes:run".into());
-    v
-}
-
-/// Scopes a past release granted that nothing checks any more.
-///
-/// Dashboards, skins and the asset store left core when the client that used
-/// them was retired (the current app keeps pages, themes and images in its own
-/// server). Keys made before then still hold these in their stored scope
-/// lists, and so do sessions minted by an older build. They are harmless —
-/// no route asks for them — so they are still *read* without complaint, and a
-/// key that carries them keeps working on its other scopes. They are never
-/// written again: no role grants them, and a request to put one on a key drops
-/// it rather than refusing the whole request (a client editing an old key
-/// sends back the list it was shown).
-pub const RETIRED_SCOPES: &[&str] = &[
-    "dashboards:read",
-    "dashboards:write",
-    "skins:read",
-    "skins:write",
-];
-
-/// Whether `scope` is one of [`RETIRED_SCOPES`].
-pub fn is_retired_scope(scope: &str) -> bool {
-    RETIRED_SCOPES.contains(&scope)
-}
-
-/// Public-facing user record (no password hash).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserInfo {
-    pub id: Uuid,
-    pub username: String,
-    pub role: Role,
-    pub created_at: DateTime<Utc>,
-    /// Whether they have set a PIN (H5) — never the PIN or its hash. An admin
-    /// sees it to know whether there is one to clear.
-    #[serde(default)]
-    pub has_pin: bool,
-}
-
-impl From<&User> for UserInfo {
-    fn from(u: &User) -> Self {
-        Self {
-            id: u.id,
-            username: u.username.clone(),
-            role: u.role,
-            created_at: u.created_at,
-            has_pin: u.pin_hash.is_some(),
         }
     }
 }

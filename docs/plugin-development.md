@@ -1115,9 +1115,13 @@ beside them) and `config/logs/`.
   in the backups folder, without the history. It holds each plugin's settings
   and what the move is about to move with them (device lists, saved files),
   not caches or logs. It is made once for the move: a later start that only
-  tries again the plugins that failed makes no other. The log says what it is
-  doing before it starts, and its size and time when done. It appears in the
-  list of kept backups and counts toward how many are kept.
+  tries again the plugins that failed makes no other. None is made at the
+  start that put a restored backup in place (that backup is the way back),
+  nor when only older leftovers are cleared from the shared folder. The log
+  says what it is about to do before it starts, and its size and time when
+  done. Data that is compressed already (video, pictures, archives) is stored
+  in a backup as it is, so a large file of it does not hold the start. It
+  appears in the list of kept backups and counts toward how many are kept.
 - **What is moved**: `<id>.toml`; files named for the plugin
   (`.published-device-ids.<id>.json`); the files and folders official plugins
   keep under their own names (`.weather-files`, `reolink-files`, WLED's
@@ -1131,6 +1135,15 @@ beside them) and `config/logs/`.
 - **Something in the way**: a file where `plugins/<id>/data` (or its `config`
   or `logs`) should be a folder fails that plugin's move, and its page names
   the file. Move or delete it and restart homeCore.
+- **Files on both sides** (a backup made on the new layout restored onto a
+  house still on the old one, or a house that ran an older homeCore for a
+  while) are merged file by file, folders included. A file only one side has
+  is kept. The same file is kept once. Of two that differ, the one written
+  last is in use and the other is kept beside it as
+  `<name>.from-shared-folder` or `<name>.replaced-by-shared-folder`, with a
+  warning in the log naming the plugin and the file; delete it when it is not
+  wanted. A log keeps the plugin's own, with the shared one beside it. In a
+  cache the newer file wins and no second copy is kept.
 - **Backups** carry each plugin's settings under the same name as before
   (`config/plugins/<id>.toml`), so a backup from either layout restores onto
   either: restored settings go where the plugin keeps them, and a start
@@ -1160,10 +1173,11 @@ beside them) and `config/logs/`.
   `config/plugins/containment.json`, which the older version leaves alone;
   when it and `managed.toml` disagree the plugin runs contained, and the log
   says so). Settings changed while the older version ran are newer than the
-  copy in the plugin's folder, so they and the plugin's other files in the
-  shared folders are taken into its folder again, with a warning in the log
-  naming the plugin. A shared copy that is older than the plugin's own is
-  removed as a leftover, with a line in the log.
+  copy in the plugin's folder, so they are taken into its folder again, with
+  a warning in the log naming the plugin, and a backup first. A shared copy
+  that is older than the plugin's own is removed as a leftover, with a line
+  in the log. Either way the plugin's other files in the shared folders are
+  merged into its folder first (see "Files on both sides").
 
 ### Running contained
 

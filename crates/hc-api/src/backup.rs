@@ -1186,11 +1186,82 @@ fn copy_in<W: Write + Seek>(
     archive_name: &str,
     opts: SimpleFileOptions,
 ) -> anyhow::Result<()> {
-    let large = f.metadata().map(|m| m.len()).unwrap_or(0) >= u64::from(u32::MAX);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let large = len >= u64::from(u32::MAX);
+    // Data that is compressed already (pictures, video, archives, anything
+    // encrypted) goes in as it is: deflating it again saves nothing and is
+    // the slowest thing a backup does, at a few tens of MB a second. A
+    // 400 MB file of it beside a plugin's settings held a start for minutes.
+    let opts = if already_compressed(f, len) {
+        opts.compression_method(zip::CompressionMethod::Stored)
+    } else {
+        opts
+    };
     zip.start_file(archive_name, opts.large_file(large))?;
-    std::io::copy(f, zip)
-        .map_err(|e| anyhow::anyhow!("failed to copy {} into the backup: {e}", path.display()))?;
+    // A large buffer: the default 8 KiB makes a hundred thousand small
+    // writes of a large file.
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => anyhow::bail!("failed to read {} for the backup: {e}", path.display()),
+        };
+        zip.write_all(&buf[..n]).map_err(|e| {
+            anyhow::anyhow!("failed to copy {} into the backup: {e}", path.display())
+        })?;
+    }
     Ok(())
+}
+
+/// Files under this size are deflated without a look: it costs nothing.
+const SAMPLE_FROM: u64 = 256 * 1024;
+
+/// Whether a file's bytes are as good as random, so deflating them is work
+/// for nothing: three samples of it (start, middle, end) each use nearly
+/// all 8 bits a byte. Text, TOML, JSON, SQLite and redb files are far
+/// below that. The file is left at its start. One that cannot be sampled
+/// is deflated, as before.
+fn already_compressed(f: &mut std::fs::File, len: u64) -> bool {
+    use std::io::SeekFrom;
+    const SAMPLE: usize = 64 * 1024;
+    if len < SAMPLE_FROM {
+        return false;
+    }
+    let mut dense = true;
+    let mut buf = vec![0u8; SAMPLE];
+    for at in [0, len / 2, len - SAMPLE as u64] {
+        let read = f
+            .seek(SeekFrom::Start(at))
+            .and_then(|_| f.read_exact(&mut buf));
+        if read.is_err() {
+            dense = false;
+            break;
+        }
+        let mut seen = [0u32; 256];
+        for b in &buf {
+            seen[*b as usize] += 1;
+        }
+        let bits: f64 = seen
+            .iter()
+            .filter(|n| **n > 0)
+            .map(|n| {
+                let p = f64::from(*n) / SAMPLE as f64;
+                -p * p.log2()
+            })
+            .sum();
+        if bits < 7.5 {
+            dense = false;
+            break;
+        }
+    }
+    // Back to the start, whatever was found; a file that cannot be rewound
+    // would be copied from the middle, so that fails the copy that follows.
+    match f.seek(SeekFrom::Start(0)) {
+        Ok(_) => dense,
+        Err(_) => false,
+    }
 }
 
 fn add_file_opt<W: Write + Seek>(
@@ -2499,6 +2570,32 @@ fn extract_restore_from<R: Read + Seek>(
         );
     }
     clean_up(journal_path, &journal);
+    // A plugin whose folder this restore filled has a logs folder too: no
+    // backup carries one, and a contained plugin cannot make it.
+    if let Some(dir) = paths.plugins_store.as_ref().and_then(|s| s.plugins_dir()) {
+        let mut ids: Vec<&str> = journal
+            .restored
+            .iter()
+            .filter_map(|name| {
+                let id = match name.strip_prefix(PLUGIN_DATA) {
+                    Some(rest) => rest.split_once('/')?.0,
+                    None => name.strip_prefix(CENTRAL_PLUGINS)?.strip_suffix(".toml")?,
+                };
+                dir.join(id)
+                    .join(crate::plugin_config_store::DATA_DIR_NAME)
+                    .is_dir()
+                    .then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            crate::plugin_layout::ensure_logs_dir(
+                Some(&crate::plugin_config_store::plugin_data_dir(dir, id)),
+                id,
+            );
+        }
+    }
 
     Ok(json!({
         "restored": journal.restored,
@@ -4187,5 +4284,155 @@ mod tests {
             destination(&paths, Path::new("plugin-data/plugin.a/x.json")),
             None
         );
+    }
+
+    /// A backup made on the new layout, restored onto a house still on the
+    /// old one: the plugins' data lands in their folders while their
+    /// settings stay in the shared one. The start that follows used to
+    /// refuse every such plugin for good ("is already there, and would be
+    /// written over"). Now it merges the two and moves them.
+    #[test]
+    fn a_new_layout_backup_restored_onto_an_old_layout_house_is_moved() {
+        use crate::plugin_layout::{self, tests as layout};
+        let newer = layout::old_house();
+        let summary = plugin_layout::migrate_all(&newer.layout, &newer.managed());
+        assert!(summary.failed.is_empty(), "{summary:?}");
+        let mut src = make_paths(&newer.home, vec![]);
+        src.plugins_store = Some(newer.store());
+        let bytes = build_zip(&src).unwrap();
+
+        // The house it is restored onto: the old layout, one file changed.
+        let old = layout::old_house();
+        let shared = old.home.join("config/plugins");
+        fs::write(shared.join(".weather-places.json"), "[\"as it was here\"]").unwrap();
+        let mut paths = make_paths(&old.home, vec![]);
+        paths.plugins_store = Some(old.store());
+        extract_restore(&paths, &bytes).unwrap();
+        let weather = old.home.join("plugins/plugin.weather/data");
+        assert!(shared.join("plugin.weather.toml").is_file());
+        assert!(!weather.join("config/plugin.weather.toml").exists());
+        assert!(weather.join("config/.weather-places.json").is_file());
+        assert!(shared.join(".weather-places.json").is_file());
+
+        let managed = old.managed();
+        let summary = plugin_layout::migrate_all(&old.layout, &managed);
+        assert!(summary.failed.is_empty(), "{summary:?}");
+        assert_eq!(summary.moved.len(), layout::HOUSE.len(), "{summary:?}");
+        assert!(!plugin_layout::needed(&old.layout, &managed));
+        // The restored file (written last) is in use; the house's own copy
+        // is kept beside it, not dropped.
+        assert_eq!(
+            fs::read(weather.join("config/.weather-places.json")).unwrap(),
+            b"[]"
+        );
+        assert_eq!(
+            fs::read(weather.join("config/.weather-places.json.from-shared-folder")).unwrap(),
+            b"[\"as it was here\"]"
+        );
+        // A file that was the same on both sides is there once.
+        let ids = weather.join("config/.published-device-ids.plugin.weather.json");
+        assert_eq!(fs::read(&ids).unwrap(), b"[\"plugin.weather\"]");
+        assert!(!weather
+            .join("config/.published-device-ids.plugin.weather.json.from-shared-folder")
+            .exists());
+        assert!(!shared.join(".weather-places.json").exists());
+        assert!(!shared.join("plugin.weather.toml").exists());
+        let again = plugin_layout::migrate_all(&old.layout, &managed);
+        assert_eq!(again.already_there.len(), layout::HOUSE.len(), "{again:?}");
+    }
+
+    /// A restore makes each restored plugin's logs folder: no backup
+    /// carries one, and a contained plugin cannot make it. A restored
+    /// plugin had none until it was installed again.
+    #[test]
+    fn a_restored_plugin_has_its_logs_folder() {
+        use crate::plugin_layout::{self, tests as layout};
+        let house = layout::old_house();
+        let summary = plugin_layout::migrate_all(&house.layout, &house.managed());
+        assert!(summary.failed.is_empty(), "{summary:?}");
+        let mut src = make_paths(&house.home, vec![]);
+        src.plugins_store = Some(house.store());
+        let bytes = build_zip(&src).unwrap();
+        assert!(!zip_names(&bytes).iter().any(|n| n.contains("/logs/")));
+
+        // Onto an empty host, and onto the house itself with the folder gone.
+        let dst = tempdir().unwrap();
+        let home = dst.path().canonicalize().unwrap();
+        let mut paths = make_paths(&home, vec![]);
+        paths.plugins_store = Some(crate::PluginConfigStore::for_home(&home));
+        extract_restore(&paths, &bytes).unwrap();
+        fs::remove_dir_all(house.home.join("plugins/plugin.hue/data/logs")).unwrap();
+        let mut same_house = make_paths(&house.home, vec![]);
+        same_house.plugins_store = Some(house.store());
+        extract_restore(&same_house, &bytes).unwrap();
+        for logs in [
+            home.join("plugins/plugin.weather/data/logs"),
+            home.join("plugins/plugin.zwave-2/data/logs"),
+            house.home.join("plugins/plugin.hue/data/logs"),
+        ] {
+            assert!(logs.is_dir(), "{}", logs.display());
+        }
+        // Not for a plugin that has no folder here.
+        assert!(!home.join("plugins/plugin.byhand").exists());
+    }
+
+    /// Bytes with no pattern to them, the same every run.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// A large file that is compressed already (a video, an archive, a
+    /// picture) goes into the backup as it is; deflating it again was the
+    /// slowest thing a backup did, and saved nothing. Text and databases
+    /// are deflated as before, and small files without a look.
+    #[test]
+    fn data_that_is_compressed_already_is_stored_as_it_is() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("plugins/plugin.a/data");
+        fs::create_dir_all(data.join("config")).unwrap();
+        fs::write(data.join("config/plugin.a.toml"), "x = 1\n").unwrap();
+        let video = noise(1 << 20);
+        let text = "{\"reading\": 21.5, \"room\": \"kitchen\"}\n".repeat(30_000);
+        // Compressed in the middle only: still worth deflating.
+        let mut mixed = text.clone().into_bytes();
+        mixed[..100_000].copy_from_slice(&video[..100_000]);
+        fs::write(data.join("clip.mp4"), &video).unwrap();
+        fs::write(data.join("readings.json"), &text).unwrap();
+        fs::write(data.join("mixed.bin"), &mixed).unwrap();
+        fs::write(data.join("small.bin"), &video[..1000]).unwrap();
+        let mut paths = make_paths(dir.path(), vec![]);
+        paths.plugins_store = Some(crate::PluginConfigStore::for_home(dir.path()));
+        let bytes = build_zip(&paths).unwrap();
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut entry = |name: &str| {
+            let mut file = archive
+                .by_name(&format!("plugin-data/plugin.a/{name}"))
+                .unwrap();
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            (file.compression(), content)
+        };
+        let (how, content) = entry("clip.mp4");
+        assert_eq!(how, zip::CompressionMethod::Stored);
+        assert_eq!(content, video);
+        let (how, content) = entry("readings.json");
+        assert_eq!(how, zip::CompressionMethod::Deflated);
+        assert_eq!(content, text.as_bytes());
+        let (how, content) = entry("mixed.bin");
+        assert_eq!(how, zip::CompressionMethod::Deflated);
+        assert_eq!(content, mixed);
+        assert_eq!(entry("small.bin").0, zip::CompressionMethod::Deflated);
+        // The whole archive is hardly larger than the one file in it that
+        // does not shrink.
+        assert!(bytes.len() < video.len() + 300_000, "{}", bytes.len());
     }
 }

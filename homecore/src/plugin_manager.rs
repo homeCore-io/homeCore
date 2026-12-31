@@ -370,15 +370,6 @@ async fn supervise(
             None
         };
         note_cannot_contain(&plugins, &entry.id, None).await;
-        {
-            let mut map = plugins.write().await;
-            if let Some(rec) = map.get_mut(&entry.id) {
-                rec.containment = sandbox.as_ref().map(|s| hc_api::Containment {
-                    files: s.applied().files,
-                    listening: s.applied().listening,
-                });
-            }
-        }
         if let Some(sandbox) = &sandbox {
             let on = sandbox.applied();
             info!(
@@ -454,7 +445,24 @@ async fn supervise(
         if let Some(sandbox) = &sandbox {
             sandbox.confine(command.as_std_mut());
         }
-        let mut child = match command.spawn() {
+        let spawned = command.spawn();
+        // What is in force is said once a run has started under it, and not
+        // before: a plugin whose program is missing, or that could not be
+        // started, has nothing in force. (It used to be said from the rules
+        // made above, so a plugin that never ran read as contained.)
+        {
+            let mut map = plugins.write().await;
+            if let Some(rec) = map.get_mut(&entry.id) {
+                rec.containment = match (&spawned, &sandbox) {
+                    (Ok(_), Some(s)) => Some(hc_api::Containment {
+                        files: s.applied().files,
+                        listening: s.applied().listening,
+                    }),
+                    _ => None,
+                };
+            }
+        }
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 // A program that is not there is its own case, said on the
@@ -1324,6 +1332,9 @@ fn contain(
             tmp.display()
         )
     })?;
+    // Its logs folder too: contained, it cannot make it itself. A restored
+    // or moved plugin may not have one yet.
+    hc_api::plugin_layout::ensure_logs_dir(Some(&entry.data_dir), &entry.id);
     hc_sandbox::plugin_policy(&plugin_places(binary, config, &entry.data_dir, asks))
         .prepare_on(&support)
         .map_err(|e| e.to_string())
@@ -2338,6 +2349,66 @@ mod contain_tests {
             assert!(t.elapsed() < Duration::from_secs(5), "the notice stayed");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+
+    /// A contained plugin that could not be started (its program may not be
+    /// run) has nothing in force: its record says so. It used to say
+    /// `files: true, listening: true` from the rules made before the start,
+    /// for a plugin that never ran. Its logs folder is made for it.
+    #[tokio::test]
+    async fn a_contained_plugin_that_never_started_reports_no_containment() {
+        if let hc_sandbox::Support::Unsupported(why) = hc_sandbox::probe() {
+            eprintln!("SKIPPED: this machine cannot contain a process: {why}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, config, data_dir) = fake_plugin(dir.path());
+        // There, but not a program anyone may run.
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let plugins = Arc::new(RwLock::new(HashMap::from([(
+            "plugin.test".to_string(),
+            contained_record(&binary, &config),
+        )])));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary,
+                config: config.clone(),
+                enabled: true,
+                data_dir: data_dir.clone(),
+                ..PluginProcess::default()
+            },
+            cmd_rx,
+            Arc::clone(&plugins),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+        let t = Instant::now();
+        loop {
+            {
+                let map = plugins.read().await;
+                let rec = &map["plugin.test"];
+                if rec.status == "offline" && rec.restart_count >= 1 {
+                    assert!(rec.contained);
+                    assert_eq!(rec.containment, None, "it never ran");
+                    assert!(
+                        !rec.notices.iter().any(|n| n.code == hc_api::CANNOT_CONTAIN),
+                        "{:?}",
+                        rec.notices
+                    );
+                    break;
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "it was never tried");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(data_dir.join("logs").is_dir());
+        assert!(!PathBuf::from(format!("{}.ran", config.display())).exists());
 
         shutdown_tx.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(10), task).await;

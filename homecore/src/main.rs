@@ -776,6 +776,7 @@ async fn main() -> Result<()> {
 
     // The staged restore, applied before the store opened, goes in the audit
     // now there is one to write to.
+    let just_restored = matches!(staged_restore, Some(Ok(_)));
     if let Some(outcome) = staged_restore {
         let mut e = hc_state::AuditEntry::success(
             hc_state::AuditActorType::System,
@@ -1301,6 +1302,7 @@ async fn main() -> Result<()> {
                     chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
                 )),
                 make_backup: &make_backup,
+                just_restored,
             },
         )
         .notices()

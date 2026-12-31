@@ -337,6 +337,50 @@ fn is_log_of(name: &str, who: &Who) -> bool {
 struct Item {
     from: PathBuf,
     to: PathBuf,
+    /// What happens when a file of the same name is already there.
+    #[serde(default)]
+    how: How,
+    /// Something was already at `to` when the move was planned (a restored
+    /// backup put it there): the two are merged, and undoing the move
+    /// leaves `to` alone.
+    #[serde(default)]
+    merge: bool,
+}
+
+/// Which of two different files of the same name is in use, one in the
+/// shared folder and one in the plugin's own. The other is never dropped,
+/// but for a cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum How {
+    /// The one written last; the other is kept beside it under a name that
+    /// says where it came from.
+    #[default]
+    Newest,
+    /// The plugin's own (a log it is writing); the shared one is kept
+    /// beside it.
+    KeepOwn,
+    /// The one written last, and the other goes: the plugin fetches a cache
+    /// again.
+    Cache,
+}
+
+/// What merging a plugin's files from the shared folder into its own came to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Merged {
+    /// Only the shared folder had it: copied in.
+    added: usize,
+    /// Both had it, the same: nothing to do.
+    same: usize,
+    /// Both had it, different, and the shared one is in use.
+    shared_won: usize,
+    /// Both had it, different, and the plugin's own is in use.
+    own_won: usize,
+}
+
+impl Merged {
+    fn conflicts(&self) -> usize {
+        self.shared_won + self.own_won
+    }
 }
 
 /// The marker's content: all that a later start needs to finish or undo.
@@ -494,16 +538,57 @@ pub struct AtStart<'a> {
     pub backup_file: PathBuf,
     /// Makes it, and says how many bytes it came to.
     pub make_backup: &'a dyn Fn(&Path) -> Result<u64, String>,
+    /// This start put a restored backup in place: no backup of that is made.
+    pub just_restored: bool,
 }
 
-/// What a start does about the layout: a backup first (once per move, not
-/// once per start), then [`migrate_all`].
+/// What a start has to do about plugins' files, by how many plugins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pending {
+    /// Still in the shared folder: to be moved into their own.
+    pub moving: usize,
+    /// In their own folder, with newer settings in the shared one (an older
+    /// homeCore ran since): to be taken in again.
+    pub taking_back: usize,
+    /// In their own folder, with an older copy left in the shared one: to
+    /// be cleared away. Nothing in use changes.
+    pub leftovers: usize,
+}
+
+/// What [`migrate_all`] would find to do now.
+pub fn pending(layout: &Layout, managed: &ManagedPluginStore) -> Pending {
+    let mut todo = Pending::default();
+    for rec in managed.records() {
+        let id = rec.id.as_str();
+        if crate::plugin_config_store::slug(id) != id {
+            continue;
+        }
+        let own = own_config_path(&layout.plugins_dir, id);
+        let shared = layout.shared_config.join(format!("{id}.toml"));
+        match read_marker(&marker_path(layout, id)) {
+            Ok(Some(plan)) if plan.refresh => todo.taking_back += 1,
+            Ok(Some(_)) => todo.moving += 1,
+            _ if !shared.is_file() => {}
+            _ if !own.is_file() => todo.moving += 1,
+            _ => match (written(&shared), written(&own)) {
+                (Ok(theirs), Ok(ours)) if theirs > ours => todo.taking_back += 1,
+                _ => todo.leftovers += 1,
+            },
+        }
+    }
+    todo
+}
+
+/// What a start does about the layout: a backup first when files in use
+/// are about to change (once per move, not once per start), then
+/// [`migrate_all`].
 pub fn migrate_at_start(
     layout: &Layout,
     managed: &ManagedPluginStore,
     start: AtStart<'_>,
 ) -> Summary {
     let note = layout.shared_config.join(BACKED_UP);
+    let todo = pending(layout, managed);
     if !needed(layout, managed) {
         tracing::debug!(
             "Every installed plugin keeps its files in its own folder under {}; nothing to move",
@@ -512,19 +597,52 @@ pub fn migrate_at_start(
         forget_backup(&note);
         return Summary::default();
     }
-    match std::fs::read_to_string(&note) {
-        Ok(made) => tracing::info!(
+    let plugins = |n: usize| if n == 1 { "plugin" } else { "plugins" };
+    let moving = format!(
+        "moving {} installed {}' files into their own folders",
+        todo.moving,
+        plugins(todo.moving)
+    );
+    let taking = format!(
+        "taking the settings and files of {} {} back into their own folders from the shared \
+         one, where an older homeCore wrote them",
+        todo.taking_back,
+        plugins(todo.taking_back)
+    );
+    let what = match (todo.moving, todo.taking_back) {
+        (0, 0) => None,
+        (_, 0) => Some(moving),
+        (0, _) => Some(taking),
+        _ => Some(format!("{moving}, and {taking}")),
+    };
+    let made = std::fs::read_to_string(&note);
+    match (what, made) {
+        // Only older leftovers to clear: nothing in use changes.
+        (None, _) => tracing::info!(
+            plugins = todo.leftovers,
+            "Older copies of {} {}' settings are left in {} and are cleared away now. Nothing \
+             in use changes (a file only the shared folder has is kept), so no backup is made \
+             first",
+            todo.leftovers,
+            plugins(todo.leftovers),
+            layout.shared_config.display()
+        ),
+        (Some(what), _) if start.just_restored => tracing::info!(
+            "No backup is made before {what}: this start put a restored backup in place, and \
+             that backup is the way back"
+        ),
+        (Some(what), Ok(made)) => tracing::info!(
             backup = %made.trim(),
-            "Plugins' files are still to be moved into their own folders after an earlier \
-             start. The backup made before that move began ({}) stands; no other is made",
+            "Still {what}, after an earlier start. The backup made before that began ({}) \
+             stands; no other is made",
             made.trim()
         ),
-        Err(e) => {
+        (Some(what), Err(e)) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
                     file = %note.display(),
                     error = %e,
-                    "Could not read {} ({e}), which says whether the backup before moving \
+                    "Could not read {} ({e}), which says whether the backup before changing \
                      plugins' files was made. One is made now",
                     note.display()
                 );
@@ -533,10 +651,9 @@ pub fn migrate_at_start(
             tracing::info!(
                 file = %start.backup_file.display(),
                 plugin_bytes = about,
-                "Making a backup of the house's settings at {} before moving each installed \
-                 plugin's files into its own folder: the settings, the state, and about {} of \
-                 plugins' files (no history, no caches). homeCore goes on starting when it is \
-                 done",
+                "Making a backup of the house's settings at {} before {what}: the settings, \
+                 the state, and about {} of plugins' files (no history, no caches). homeCore \
+                 goes on starting when it is done",
                 start.backup_file.display(),
                 human(about)
             );
@@ -547,7 +664,7 @@ pub fn migrate_at_start(
                         file = %start.backup_file.display(),
                         bytes,
                         seconds = began.elapsed().as_secs_f64(),
-                        "Made the backup before the move: {}, {}, in {:.1} s",
+                        "Made the backup before {what}: {}, {}, in {:.1} s",
                         start.backup_file.display(),
                         human(bytes),
                         began.elapsed().as_secs_f64()
@@ -561,8 +678,8 @@ pub fn migrate_at_start(
                             file = %note.display(),
                             error = %e,
                             "Could not write {} ({e}), which keeps a later start from making \
-                             this backup again. If plugins are still to be moved then, another \
-                             backup is made",
+                             this backup again. If plugins' files are still to be changed \
+                             then, another backup is made",
                             note.display()
                         );
                     }
@@ -570,9 +687,8 @@ pub fn migrate_at_start(
                 Err(e) => tracing::warn!(
                     file = %start.backup_file.display(),
                     error = %e,
-                    "Could not make a backup at {} before moving each installed plugin's files \
-                     into its own folder ({e}). The move goes ahead: it copies and checks every \
-                     file before removing the old one",
+                    "Could not make a backup at {} before {what} ({e}). It goes ahead: every \
+                     file is copied and checked before the old one is removed",
                     start.backup_file.display()
                 ),
             }
@@ -845,12 +961,13 @@ fn migrate_one(
     }
 
     let who = Who::of(rec);
+    let skip = caches(&rec.cache, &who);
     if own.is_file() {
         point_record(managed, rec, &own);
         if shared.is_file() {
             // In its own folder, with settings in the shared one too: an
             // older homeCore ran on this house meanwhile, or left them.
-            return settle_both(layout, &who, others, &shared, &own, &marker, at);
+            return settle_both(layout, &who, others, &skip, &shared, &own, &marker, at);
         }
         return Outcome::AlreadyThere;
     }
@@ -858,16 +975,18 @@ fn migrate_one(
         return Outcome::NothingToMove;
     }
 
-    let plan = match plan_for(layout, &who, others, &shared, &own, false) {
+    let mut plan = match plan_for(layout, &who, others, &skip, &shared, &own) {
         Ok(p) => p,
         Err(e) => return Outcome::Failed(e),
     };
-    if let Some(taken) = plan.items.iter().find(|i| i.to.exists()) {
-        return Outcome::Failed(format!(
-            "{} is already there, and would be written over",
-            taken.to.display()
-        ));
+    // Something already where a file of its goes: a backup made on the new
+    // layout was restored onto this house, which put the plugin's data in
+    // its folder and left its settings here. The two are merged, file by
+    // file. (This used to fail the move, at every start.)
+    for item in &mut plan.items {
+        item.merge = std::fs::symlink_metadata(&item.to).is_ok();
     }
+    let mut merged = Merged::default();
 
     // 1. The marker, before anything is copied.
     if let Err(e) = write_marker(&marker, &plan) {
@@ -886,20 +1005,40 @@ fn migrate_one(
 
     // 2. Everything but the settings, copied and compared.
     for item in &plan.items {
-        if let Err(e) = copy_whole(&item.from, &item.to) {
-            return fail_and_undo(
-                &plan,
-                &marker,
+        let copied = if item.merge {
+            merge(id, &item.from, &item.to, item.how, &mut merged)
+        } else {
+            copy_whole(&item.from, &item.to).map_err(|e| {
                 format!(
                     "copying {} to {} failed ({e})",
                     item.from.display(),
                     item.to.display()
-                ),
-            );
+                )
+            })
+        };
+        if let Err(why) = copied {
+            return fail_and_undo(&plan, &marker, why);
         }
         step!(Step::Copied);
     }
-    for item in &plan.items {
+    if merged != Merged::default() {
+        tracing::info!(
+            plugin_id = %id,
+            added = merged.added,
+            same = merged.same,
+            conflicts = merged.conflicts(),
+            "{id}'s folder {} already held files of its (a restored backup put them there). \
+             Merged with those in {}: {} only there were added, {} were the same, {} differed \
+             (the one written last is in use and the other is kept beside it)",
+            plugin_data_dir(&layout.plugins_dir, id).display(),
+            layout.shared_config.display(),
+            merged.added,
+            merged.same,
+            merged.conflicts()
+        );
+    }
+    // A merged item was compared file by file as it went.
+    for item in plan.items.iter().filter(|i| !i.merge) {
         if let Err(e) = same(&item.from, &item.to) {
             return fail_and_undo(
                 &plan,
@@ -1002,12 +1141,15 @@ fn written(path: &Path) -> std::io::Result<std::time::SystemTime> {
 /// A plugin with settings in its own folder and in the shared one. The one
 /// written last is the one in use: a newer shared file means an older
 /// homeCore ran here since (it copies the settings back and its plugins
-/// write there), so it and the plugin's other files there are taken in
-/// again. An older one is what such a run, or an unfinished clean-up, left.
+/// write there), so it is taken in again. An older one is what such a run,
+/// or an unfinished clean-up, left. Either way the plugin's other files
+/// there are merged into its folder, file by file, before they go.
+#[allow(clippy::too_many_arguments)]
 fn settle_both(
     layout: &Layout,
     who: &Who,
     others: &[Who],
+    skip: &[String],
     shared: &Path,
     own: &Path,
     marker: &Path,
@@ -1026,12 +1168,14 @@ fn settle_both(
             ))
         }
     };
-    let mut plan = match plan_for(layout, who, others, shared, own, true) {
+    let mut plan = match plan_for(layout, who, others, skip, shared, own) {
         Ok(p) => p,
         Err(e) => return Outcome::Unsettled(e),
     };
+    plan.refresh = newer;
     if newer {
-        plan.refresh = true;
+        // The settings are replaced: marked, so a start stopped halfway is
+        // done again.
         if let Err(e) = write_marker(marker, &plan) {
             return Outcome::Unsettled(format!("could not write {} ({e})", marker.display()));
         }
@@ -1040,48 +1184,8 @@ fn settle_both(
             Interrupt::Stop => return Outcome::Stopped,
             Interrupt::Fail(why) => return Outcome::Unsettled(why),
         }
-        return take_back(layout, &plan, marker, at);
     }
-
-    // Older, or written at the same moment: leftovers. What the plugin's
-    // folder has is kept; what only the shared folder has is moved in, so
-    // the one copy of a file is never the one removed.
-    let (mut removed, mut moved_in) = (0, 0);
-    for item in &plan.items {
-        let done = if std::fs::symlink_metadata(&item.to).is_ok() {
-            removed += 1;
-            remove_whole(&item.from).map_err(|e| e.to_string())
-        } else {
-            moved_in += 1;
-            replace(&item.from, &item.to)
-                .and_then(|()| remove_whole(&item.from).map_err(|e| e.to_string()))
-        };
-        if let Err(e) = done {
-            return Outcome::Unsettled(format!(
-                "the leftover {} could not be cleared away ({e})",
-                item.from.display()
-            ));
-        }
-    }
-    for old in [&plan.settings.from].into_iter().chain(&plan.discard) {
-        if let Err(e) = remove_whole(old) {
-            return Outcome::Unsettled(format!(
-                "the leftover {} could not be removed ({e})",
-                old.display()
-            ));
-        }
-    }
-    tracing::info!(
-        plugin_id = %id,
-        removed,
-        moved_in,
-        "{id} keeps its settings in its own folder ({}), written last. The older copy in {} \
-         was a leftover and is removed, with {removed} other files of its there that its \
-         folder already has; {moved_in} that it did not have were moved in",
-        own.display(),
-        layout.shared_config.display()
-    );
-    Outcome::LeftoversRemoved
+    take_back(layout, &plan, marker, at)
 }
 
 /// Put `from` in place of `to`, whole or not at all: copied beside it under
@@ -1118,9 +1222,139 @@ fn replace(from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
-/// Take a plugin's newer settings and files in from the shared folder,
-/// over those in its own. Its marker is written; stopped anywhere, the next
-/// start does it again from the top, which comes to the same.
+/// What the loser of two different files of one name is kept as.
+const FROM_SHARED: &str = "from-shared-folder";
+const REPLACED: &str = "replaced-by-shared-folder";
+
+/// A name beside `at` to keep a file under: `<name>.<mark>`, or with a
+/// number when that is taken. `None` when `content` is already kept under
+/// one of those names (this was done at an earlier start).
+fn kept_name(at: &Path, mark: &str, content: Option<&Path>) -> Option<PathBuf> {
+    let name = at.file_name()?.to_string_lossy().into_owned();
+    for n in 1.. {
+        let candidate = at.with_file_name(match n {
+            1 => format!("{name}.{mark}"),
+            n => format!("{name}.{mark}-{n}"),
+        });
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Some(candidate);
+        }
+        if content.is_some_and(|c| same(c, &candidate).is_ok() && same(&candidate, c).is_ok()) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Merge `from` (a file or folder of a plugin's in a shared folder) into
+/// `to` (the same in its own folder), copying only: `from` stays, for the
+/// caller to remove once all is in. A file only `from` has is copied. Two
+/// folders are merged file by file. Two files that are the same are left.
+/// Two that differ are settled by `how`, and the one not in use is kept
+/// beside the other (but in a cache), with a warning. Done twice, it comes
+/// to the same.
+fn merge(id: &str, from: &Path, to: &Path, how: How, n: &mut Merged) -> Result<(), String> {
+    let look = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not look at {} ({e})", p.display())),
+    };
+    let Some(theirs) = look(from)? else {
+        return Ok(());
+    };
+    // Links and special files are not copied, as in a first move.
+    if !(theirs.is_file() || theirs.is_dir()) {
+        return Ok(());
+    }
+    let Some(ours) = look(to)? else {
+        n.added += 1;
+        return replace(from, to);
+    };
+    if theirs.is_dir() && ours.is_dir() {
+        let entries = std::fs::read_dir(from)
+            .map_err(|e| format!("could not list {} ({e})", from.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("could not list {} ({e})", from.display()))?;
+            merge(id, &entry.path(), &to.join(entry.file_name()), how, n)?;
+        }
+        return Ok(());
+    }
+    if theirs.is_file() && ours.is_file() && same(from, to).is_ok() {
+        n.same += 1;
+        return Ok(());
+    }
+    // Different. Which was written last?
+    let when = |m: &std::fs::Metadata, p: &Path| {
+        m.modified()
+            .map_err(|e| format!("when {} was last written cannot be read ({e})", p.display()))
+    };
+    let shared_newer = how != How::KeepOwn && when(&theirs, from)? > when(&ours, to)?;
+    if how == How::Cache {
+        if shared_newer {
+            n.shared_won += 1;
+            return replace(from, to);
+        }
+        n.own_won += 1;
+        return Ok(());
+    }
+    if shared_newer {
+        n.shared_won += 1;
+        // The plugin's own copy steps aside, then the shared one comes in.
+        // Stopped between the two, the next start finds nothing at `to` and
+        // copies the shared one in.
+        let Some(kept) = kept_name(to, REPLACED, None) else {
+            return Err(format!("no free name to keep {} under", to.display()));
+        };
+        std::fs::rename(to, &kept).map_err(|e| {
+            format!(
+                "could not keep {} as {} ({e})",
+                to.display(),
+                kept.display()
+            )
+        })?;
+        replace(from, to)?;
+        tracing::warn!(
+            plugin_id = %id,
+            file = %to.display(),
+            kept = %kept.display(),
+            "{id} had two different copies of {}: its own, and one in the shared folder ({}) \
+             that was written later. The later one is now in use, and its own earlier copy is \
+             kept as {}; delete that once it is not wanted",
+            to.display(),
+            from.display(),
+            kept.display()
+        );
+    } else {
+        n.own_won += 1;
+        if let Some(kept) = kept_name(to, FROM_SHARED, Some(from)) {
+            replace(from, &kept)?;
+            tracing::warn!(
+                plugin_id = %id,
+                file = %to.display(),
+                kept = %kept.display(),
+                "{id} had two different copies of {}: its own, and one in the shared folder \
+                 ({}) that {}. Its own stays in use, and the shared one is kept as {}; delete \
+                 that once it is not wanted",
+                to.display(),
+                from.display(),
+                if how == How::KeepOwn {
+                    "is a log from before it had its own folder"
+                } else {
+                    "was not written later"
+                },
+                kept.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Take what a plugin that is in its own folder still has in the shared
+/// ones: its other files are merged into its folder, and with `refresh`
+/// (the shared settings were written last) the settings replace its own.
+/// Then the shared copies go. With `refresh` a marker is written; stopped
+/// anywhere, the next start does it again from the top, which comes to the
+/// same.
 fn take_back(
     layout: &Layout,
     plan: &Plan,
@@ -1129,10 +1363,14 @@ fn take_back(
 ) -> Outcome {
     let id = plan.plugin_id.as_str();
     let held = |why: String| {
-        Outcome::Unsettled(format!(
-            "{why}. {id} goes on with the settings in its own folder, so what was changed \
-             while an older homeCore ran is not in use yet"
-        ))
+        Outcome::Unsettled(if plan.refresh {
+            format!(
+                "{why}. {id} goes on with the settings in its own folder, so what was changed \
+                 while an older homeCore ran is not in use yet"
+            )
+        } else {
+            why
+        })
     };
     macro_rules! step {
         ($step:expr) => {
@@ -1143,17 +1381,18 @@ fn take_back(
             }
         };
     }
-    // Once the old files start to go, every copy has been made: one whose
+    // Once the old files start to go, everything is in: an item whose
     // original is gone was done by an earlier start.
-    for item in plan.items.iter().chain([&plan.settings]) {
-        if std::fs::symlink_metadata(&item.from).is_err() {
-            continue;
-        }
-        if let Err(e) = replace(&item.from, &item.to) {
+    let mut merged = Merged::default();
+    for item in &plan.items {
+        if let Err(e) = merge(id, &item.from, &item.to, item.how, &mut merged) {
             return held(e);
         }
-        if item != &plan.settings {
-            step!(Step::Copied);
+        step!(Step::Copied);
+    }
+    if plan.refresh && plan.settings.from.is_file() {
+        if let Err(e) = replace(&plan.settings.from, &plan.settings.to) {
+            return held(e);
         }
     }
     step!(Step::Switched);
@@ -1166,7 +1405,7 @@ fn take_back(
     {
         if let Err(e) = remove_whole(old) {
             return held(format!(
-                "the newer files are in place, but {} could not be removed ({e})",
+                "its files are in its own folder, but {} could not be removed ({e})",
                 old.display()
             ));
         }
@@ -1175,23 +1414,48 @@ fn take_back(
     if let Err(e) = std::fs::remove_file(marker) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return held(format!(
-                "the newer files are in place, but the marker {} could not be removed ({e})",
+                "its files are in its own folder, but the marker {} could not be removed ({e})",
                 marker.display()
             ));
         }
     }
-    tracing::warn!(
-        plugin_id = %id,
-        files = plan.items.len() + 1,
-        "{id} had settings in {} written after those in its own folder: an older homeCore ran \
-         on this house since it was moved, and it and its plugins write there. Those settings \
-         and {} other files of its were taken into its folder {} in place of the older ones, \
-         and removed from the shared folders. Logs it wrote there are kept beside its own",
-        layout.shared_config.display(),
-        plan.items.len(),
-        plugin_data_dir(&layout.plugins_dir, id).display()
-    );
-    Outcome::TakenBack
+    let own = plugin_data_dir(&layout.plugins_dir, id);
+    if plan.refresh {
+        tracing::warn!(
+            plugin_id = %id,
+            added = merged.added,
+            same = merged.same,
+            conflicts = merged.conflicts(),
+            "{id} had settings in {} written after those in its own folder: an older homeCore \
+             ran on this house since it was moved, and it and its plugins write there. Those \
+             settings are in use again, in its folder {}. Its other files there were merged \
+             into its folder ({} added, {} the same, {} that differed: the one written last \
+             is in use and the other kept beside it), and the shared copies are removed",
+            layout.shared_config.display(),
+            own.display(),
+            merged.added,
+            merged.same,
+            merged.conflicts()
+        );
+        Outcome::TakenBack
+    } else {
+        tracing::info!(
+            plugin_id = %id,
+            added = merged.added,
+            same = merged.same,
+            conflicts = merged.conflicts(),
+            "{id} keeps its settings in its own folder {}, written last. The older copy in {} \
+             was a leftover and is removed. Its other files there were merged into its folder \
+             first ({} added, {} the same, {} that differed: the one written last is in use \
+             and the other kept beside it)",
+            own.display(),
+            layout.shared_config.display(),
+            merged.added,
+            merged.same,
+            merged.conflicts()
+        );
+        Outcome::LeftoversRemoved
+    }
 }
 
 /// Point the record at the new settings file, remove the old files and the
@@ -1206,6 +1470,7 @@ fn finish(
 ) -> Outcome {
     let id = rec.id.as_str();
     point_record(managed, rec, &plan.settings.to);
+    ensure_logs_dir(plan.settings.to.parent().and_then(Path::parent), id);
     match at(id, Step::Recorded) {
         Interrupt::No => {}
         Interrupt::Stop => return Outcome::Stopped,
@@ -1264,6 +1529,24 @@ fn finish(
     Outcome::Moved
 }
 
+/// A plugin's logs folder is there before it runs: one that is contained
+/// cannot make it. Said, not failed, when it cannot be made.
+pub fn ensure_logs_dir(data_dir: Option<&Path>, id: &str) {
+    let Some(logs) = data_dir.map(|d| d.join("logs")) else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&logs) {
+        tracing::warn!(
+            plugin_id = %id,
+            path = %logs.display(),
+            error = %e,
+            "Could not make {id}'s logs folder {} ({e}). It starts all the same, and writes \
+             no log file until the folder is there",
+            logs.display()
+        );
+    }
+}
+
 /// Save the new settings path on the record, if it is not there already.
 fn point_record(managed: &ManagedPluginStore, rec: &ManagedRecord, own: &Path) {
     let path = own.to_string_lossy().into_owned();
@@ -1297,7 +1580,8 @@ fn fail_and_undo(plan: &Plan, marker: &Path, why: String) -> Outcome {
 
 /// Take away what a move copied before its switch, and its marker.
 fn undo(plan: &Plan, marker: &Path) -> std::io::Result<()> {
-    for item in &plan.items {
+    // What was there before the move stays: only what it copied goes.
+    for item in plan.items.iter().filter(|i| !i.merge) {
         remove_whole(&item.to)?;
     }
     if let Some(dir) = plan.settings.to.parent() {
@@ -1305,7 +1589,7 @@ fn undo(plan: &Plan, marker: &Path) -> std::io::Result<()> {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().ends_with(".moving") {
-                    std::fs::remove_file(entry.path())?;
+                    remove_whole(&entry.path())?;
                 }
             }
         }
@@ -1321,11 +1605,10 @@ fn plan_for(
     layout: &Layout,
     who: &Who,
     others: &[Who],
+    // Its caches, by name.
+    skip: &[String],
     shared: &Path,
     own: &Path,
-    // The plugin is in its own folder already: a log with the name of one
-    // it has there is kept under another.
-    again: bool,
 ) -> Result<Plan, String> {
     let id = who.id.as_str();
     let data = plugin_data_dir(&layout.plugins_dir, id);
@@ -1392,18 +1675,17 @@ fn plan_for(
                 );
                 continue;
             }
-            let mut dest = to.join(&name);
-            let mut n = 1;
-            while again && logs && std::fs::symlink_metadata(&dest).is_ok() {
-                dest = to.join(match n {
-                    1 => format!("{name}.from-shared-folder"),
-                    n => format!("{name}.from-shared-folder-{n}"),
-                });
-                n += 1;
-            }
             items.push(Item {
+                to: to.join(&name),
                 from: path,
-                to: dest,
+                how: if logs {
+                    How::KeepOwn
+                } else if skip.contains(&name) {
+                    How::Cache
+                } else {
+                    How::Newest
+                },
+                merge: false,
             });
         }
     }
@@ -1414,6 +1696,8 @@ fn plan_for(
         settings: Item {
             from: shared.to_path_buf(),
             to: own.to_path_buf(),
+            how: How::Newest,
+            merge: false,
         },
         items,
         discard,
@@ -1925,31 +2209,144 @@ pub(crate) mod tests {
         }
     }
 
-    /// A real failure, not a pretended one: something is already where a
-    /// file of the plugin's is to go. Nothing is written over and nothing of
-    /// the plugin's is removed.
+    /// Something is already where a file of the plugin's is to go (a backup
+    /// made on the new layout was restored onto a house still on the old
+    /// one). The move used to refuse, at every start, for good. Now the two
+    /// are merged: the same file is one file, of two that differ the one
+    /// written last is in use and the other is kept beside it, and files
+    /// only one side has are all kept.
     #[test]
-    fn a_file_already_in_the_way_fails_the_move_and_is_not_written_over() {
+    fn files_already_in_the_plugin_s_folder_are_merged_with_the_move() {
         let house = old_house();
-        let before = house.files();
-        let in_the_way =
-            plugin_data_dir(&house.layout.plugins_dir, "plugin.yolink").join("logs/hc-yolink.log");
-        put(in_the_way.clone(), "already here");
+        let cfg = house.layout.shared_config.clone();
+        let own = plugin_data_dir(&house.layout.plugins_dir, "plugin.wled");
+        // The same in both places.
+        put(
+            own.join("config/.published-device-ids.plugin.wled.json"),
+            "[\"plugin.wled\"]",
+        );
+        // A folder on both sides: one file the same, one only there, one
+        // only here, one newer there, one newer here.
+        put(own.join("config/backups/strip.json"), "wled");
+        put(own.join("config/backups/only-own.json"), "own");
+        put(cfg.join("backups/only-shared.json"), "shared");
+        put(own.join("config/backups/shared-newer.json"), "own, older");
+        put(cfg.join("backups/shared-newer.json"), "shared, newer");
+        written_at(&own.join("config/backups/shared-newer.json"), -3600);
+        put(own.join("config/backups/own-newer.json"), "own, newer");
+        put(cfg.join("backups/own-newer.json"), "shared, older");
+        written_at(&cfg.join("backups/own-newer.json"), -3600);
+        // A log it already has there.
+        put(own.join("logs/hc-wled.log"), "already here");
+
         let summary = migrate_all(&house.layout, &house.managed());
-        assert_eq!(summary.failed.len(), 1, "{summary:?}");
-        assert_eq!(summary.failed[0].0, "plugin.yolink");
-        assert!(summary.failed[0].1.contains("hc-yolink.log"));
-        assert_eq!(fs::read_to_string(&in_the_way).unwrap(), "already here");
-        let now = house.files();
-        for name in [
-            "config/plugins/plugin.yolink.toml",
-            "config/plugins/.yolink-state.json",
-            "config/plugins/.published-device-ids.plugin.yolink.json",
-            "config/logs/hc-yolink.log",
+        assert!(summary.failed.is_empty(), "{summary:?}");
+        assert_eq!(summary.moved.len(), HOUSE.len(), "{summary:?}");
+        let read = |p: &str| fs::read_to_string(own.join(p)).unwrap();
+        assert!(read("config/plugin.wled.toml").contains("pw-plugin.wled"));
+        assert_eq!(
+            read("config/.published-device-ids.plugin.wled.json"),
+            "[\"plugin.wled\"]"
+        );
+        assert_eq!(read("config/backups/strip.json"), "wled");
+        assert_eq!(read("config/backups/only-own.json"), "own");
+        assert_eq!(read("config/backups/only-shared.json"), "shared");
+        assert_eq!(read("config/backups/shared-newer.json"), "shared, newer");
+        assert_eq!(
+            read("config/backups/shared-newer.json.replaced-by-shared-folder"),
+            "own, older"
+        );
+        assert_eq!(read("config/backups/own-newer.json"), "own, newer");
+        assert_eq!(
+            read("config/backups/own-newer.json.from-shared-folder"),
+            "shared, older"
+        );
+        assert_eq!(read("logs/hc-wled.log"), "already here");
+        assert_eq!(
+            read("logs/hc-wled.log.from-shared-folder"),
+            "log of plugin.wled"
+        );
+        // Nothing but those, and nothing left in the shared folders.
+        let mut names: Vec<String> = fs::read_dir(own.join("config/backups"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "only-own.json",
+                "only-shared.json",
+                "own-newer.json",
+                "own-newer.json.from-shared-folder",
+                "shared-newer.json",
+                "shared-newer.json.replaced-by-shared-folder",
+                "strip.json",
+            ]
+        );
+        assert!(!cfg.join("backups").exists());
+        assert!(!cfg.join("plugin.wled.toml").exists());
+        assert!(!needed(&house.layout, &house.managed()));
+        assert!(own.join("logs").is_dir());
+    }
+
+    /// That merge stopped or failed at any step: what was in the plugin's
+    /// folder before is never removed by undoing the move, and the next
+    /// start ends with the same files, each kept copy once.
+    #[test]
+    fn a_merging_move_stopped_anywhere_ends_the_same() {
+        for (stop_at, how) in [
+            (Step::Marked, Interrupt::Stop),
+            (Step::Copied, Interrupt::Stop),
+            (Step::Copied, Interrupt::Fail("the disk is full".into())),
+            (Step::Verified, Interrupt::Fail("the disk is full".into())),
+            (Step::Switched, Interrupt::Stop),
+            (Step::Cleared, Interrupt::Stop),
         ] {
-            assert_eq!(now.get(name), before.get(name), "{name}");
+            let house = old_house();
+            let cfg = house.layout.shared_config.clone();
+            let own = plugin_data_dir(&house.layout.plugins_dir, "plugin.wled");
+            put(own.join("config/backups/only-own.json"), "own");
+            put(own.join("config/backups/strip.json"), "own, newer");
+            written_at(&cfg.join("backups/strip.json"), -3600);
+            let first = migrate_all_with(&house.layout, &house.managed(), &[], &|id, step| {
+                if id == "plugin.wled" && step == stop_at {
+                    how.clone()
+                } else {
+                    Interrupt::No
+                }
+            });
+            let what = format!("{stop_at:?} {how:?}");
+            assert!(!first.moved.contains(&"plugin.wled".to_string()), "{what}");
+            let read = |p: &str| fs::read_to_string(own.join(p)).unwrap();
+            assert_eq!(read("config/backups/only-own.json"), "own", "{what}");
+            assert_eq!(read("config/backups/strip.json"), "own, newer", "{what}");
+
+            let next = migrate_all(&house.layout, &house.managed());
+            assert!(next.failed.is_empty(), "{what}: {next:?}");
+            assert!(next.moved.contains(&"plugin.wled".to_string()), "{what}");
+            let mut names: Vec<String> = fs::read_dir(own.join("config/backups"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "only-own.json",
+                    "strip.json",
+                    "strip.json.from-shared-folder"
+                ],
+                "{what}"
+            );
+            assert_eq!(read("config/backups/strip.json"), "own, newer", "{what}");
+            assert_eq!(
+                read("config/backups/strip.json.from-shared-folder"),
+                "wled",
+                "{what}"
+            );
+            assert!(!cfg.join("backups").exists(), "{what}");
         }
-        assert!(!house.store().in_own_folder("plugin.yolink"));
     }
 
     /// After the switch a failure does not un-move the plugin: it lives in
@@ -2196,6 +2593,10 @@ pub(crate) mod tests {
             cfg.join(".published-device-ids.plugin.weather.json"),
             "stale",
         );
+        written_at(
+            &cfg.join(".published-device-ids.plugin.weather.json"),
+            -3600,
+        );
         fs::remove_file(own.join("config/.weather-places.json")).unwrap();
         put(cfg.join(".weather-places.json"), "the only copy");
         assert!(needed(&house.layout, &house.managed()));
@@ -2215,6 +2616,11 @@ pub(crate) mod tests {
         assert_eq!(
             read(own.join("config/.weather-places.json")),
             "the only copy"
+        );
+        // The stale copy is not in use, and not dropped either.
+        assert_eq!(
+            read(own.join("config/.published-device-ids.plugin.weather.json.from-shared-folder")),
+            "stale"
         );
         for gone in [
             "plugin.weather.toml",
@@ -2279,6 +2685,7 @@ pub(crate) mod tests {
                     by_hand: &[],
                     backup_file: house.home.join(format!("backups/before-{n}.zip")),
                     make_backup: &make,
+                    just_restored: false,
                 },
             )
         };
@@ -2326,6 +2733,7 @@ pub(crate) mod tests {
                     by_hand: &[],
                     backup_file: house.home.join("backups/before.zip"),
                     make_backup: &fail,
+                    just_restored: false,
                 },
             );
             assert_eq!(summary.failed.len(), 1);
@@ -2422,5 +2830,162 @@ pub(crate) mod tests {
             .join(".published-device-ids.plugin.byhand.json")
             .is_file());
         assert!(!needed(&house.layout, &house.managed()));
+    }
+
+    /// After a downgrade, a folder the plugin keeps (WLED's `backups`) is
+    /// merged file by file, not replaced whole: writing one file under the
+    /// older homeCore used to cost every older file in the plugin's folder.
+    /// The same when only older leftovers are cleared. A cache folder gets
+    /// the newer files and keeps no second copies.
+    #[test]
+    fn folders_are_merged_file_by_file_when_taken_back() {
+        for shared_settings_newer in [true, false] {
+            let house = old_house();
+            migrate_all(&house.layout, &house.managed());
+            let cfg = house.layout.shared_config.clone();
+            for (id, folder) in [
+                ("plugin.wled", "backups"),
+                ("plugin.weather", ".weather-files"),
+            ] {
+                let own = plugin_data_dir(&house.layout.plugins_dir, id).join("config");
+                put(own.join(folder).join("a.txt"), "a");
+                put(own.join(folder).join("b.txt"), "b, own and older");
+                written_at(&own.join(folder).join("b.txt"), -3600);
+                put(own.join(folder).join("deep/d.txt"), "d");
+                put(cfg.join(folder).join("b.txt"), "b, shared and newer");
+                put(cfg.join(folder).join("c.txt"), "c");
+                put(cfg.join(folder).join("deep/e.txt"), "e");
+                put(cfg.join(format!("{id}.toml")), "written under 0.3.24");
+                written_at(
+                    &cfg.join(format!("{id}.toml")),
+                    if shared_settings_newer { 60 } else { -3600 },
+                );
+            }
+            let summary = migrate_all(&house.layout, &house.managed());
+            assert!(summary.unsettled.is_empty(), "{summary:?}");
+            let settled = if shared_settings_newer {
+                &summary.taken_back
+            } else {
+                &summary.leftovers_removed
+            };
+            assert_eq!(settled.len(), 2, "{summary:?}");
+
+            let list = |dir: PathBuf| {
+                let mut names: Vec<String> = fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                names
+            };
+            let wled = plugin_data_dir(&house.layout.plugins_dir, "plugin.wled").join("config");
+            assert_eq!(
+                list(wled.join("backups")),
+                [
+                    "a.txt",
+                    "b.txt",
+                    "b.txt.replaced-by-shared-folder",
+                    "c.txt",
+                    "deep",
+                    "strip.json"
+                ]
+            );
+            let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+            assert_eq!(read(wled.join("backups/a.txt")), "a");
+            assert_eq!(read(wled.join("backups/b.txt")), "b, shared and newer");
+            assert_eq!(
+                read(wled.join("backups/b.txt.replaced-by-shared-folder")),
+                "b, own and older"
+            );
+            assert_eq!(read(wled.join("backups/strip.json")), "wled");
+            assert_eq!(list(wled.join("backups/deep")), ["d.txt", "e.txt"]);
+            assert_eq!(
+                read(wled.join("plugin.wled.toml")) == "written under 0.3.24",
+                shared_settings_newer
+            );
+            // A cache: every file, the newer of two, no second copy.
+            let weather =
+                plugin_data_dir(&house.layout.plugins_dir, "plugin.weather").join("config");
+            assert_eq!(
+                list(weather.join(".weather-files")),
+                ["a.txt", "b.txt", "c.txt", "deep", "radar"]
+            );
+            assert_eq!(
+                read(weather.join(".weather-files/b.txt")),
+                "b, shared and newer"
+            );
+            assert!(!cfg.join("backups").exists() && !cfg.join(".weather-files").exists());
+            assert!(!needed(&house.layout, &house.managed()));
+        }
+    }
+
+    /// A backup is made before a start changes files in use, and worded for
+    /// what it is about to do; none when only older leftovers are cleared,
+    /// and none at the start that put a restored backup in place.
+    #[test]
+    fn a_backup_is_made_only_when_files_in_use_are_about_to_change() {
+        let made = std::cell::Cell::new(0);
+        let make = |_: &Path| -> Result<u64, String> {
+            made.set(made.get() + 1);
+            Ok(1)
+        };
+        let start = |house: &House, just_restored: bool| {
+            migrate_at_start(
+                &house.layout,
+                &house.managed(),
+                AtStart {
+                    by_hand: &[],
+                    backup_file: house.home.join("backups/before.zip"),
+                    make_backup: &make,
+                    just_restored,
+                },
+            )
+        };
+        let house = old_house();
+        assert_eq!(
+            pending(&house.layout, &house.managed()),
+            Pending {
+                moving: HOUSE.len(),
+                ..Pending::default()
+            }
+        );
+        // The start after a restore: moved, without a backup of the backup.
+        let summary = start(&house, true);
+        assert_eq!(summary.moved.len(), HOUSE.len());
+        assert_eq!(made.get(), 0);
+
+        // Older leftovers only: cleared, no backup.
+        let cfg = house.layout.shared_config.clone();
+        put(cfg.join("plugin.hue.toml"), "an old copy");
+        written_at(&cfg.join("plugin.hue.toml"), -3600);
+        assert_eq!(
+            pending(&house.layout, &house.managed()),
+            Pending {
+                leftovers: 1,
+                ..Pending::default()
+            }
+        );
+        let summary = start(&house, false);
+        assert_eq!(summary.leftovers_removed, vec!["plugin.hue".to_string()]);
+        assert_eq!(made.get(), 0);
+        assert!(!cfg.join(BACKED_UP).exists());
+
+        // Newer settings from an older homeCore: files in use change, so a
+        // backup first, once.
+        after_an_older_homecore(&house);
+        assert_eq!(
+            pending(&house.layout, &house.managed()),
+            Pending {
+                taking_back: 1,
+                ..Pending::default()
+            }
+        );
+        let summary = start(&house, false);
+        assert_eq!(summary.taken_back, vec!["plugin.weather".to_string()]);
+        assert_eq!(made.get(), 1);
+        assert!(!cfg.join(BACKED_UP).exists());
+        // Nothing left: nothing made.
+        assert_eq!(start(&house, false), Summary::default());
+        assert_eq!(made.get(), 1);
     }
 }
