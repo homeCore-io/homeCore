@@ -370,6 +370,27 @@ config  = "plugins/hc-matter/config/config.toml"
 enabled = false
 
 # ---------------------------------------------------------------------------
+# Plugin stores
+#
+# A store is a signed list of plugins at an https address. The Catalog shows
+# homeCore's own store, which is always on, and every store listed here or
+# added in Settings › Plugins › Stores. No other store is used until one is
+# added, the homeCore community store (store.homecore.io) included.
+#
+# Plugins from another store are not reviewed by homeCore. They run kept to
+# their own folder, but can reach your network and the internet.
+#
+# `public_key` pins the store's signing key: a list signed with any other key
+# is refused. A store written here is changed here, not in the app.
+# Docs: https://homecore.io/docs/plugins/stores
+# ---------------------------------------------------------------------------
+# [[stores]]
+# url        = "https://plugins.example.net/index.json"
+# name       = "Sam's plugins"          # optional: the store's own name otherwise
+# public_key = "<base64 of the store's pubkey.txt>"
+# enabled    = true
+
+# ---------------------------------------------------------------------------
 # Notifications
 #
 # Named channels used by Notify rule actions.
