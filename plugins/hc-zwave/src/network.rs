@@ -107,7 +107,7 @@ impl Radio {
         if dead {
             return "poor";
         }
-        let ratio = (self.sent >= 10).then(|| self.failed as f64 / self.sent as f64);
+        let ratio = (self.sent >= 10).then_some(self.failed as f64 / self.sent as f64);
         if self.rssi.is_none() && ratio.is_none() && self.rtt_ms.is_none() {
             return "unknown";
         }
