@@ -2043,9 +2043,19 @@ async fn main() -> Result<()> {
                     enabled: st.enabled,
                 })
                 .collect();
-            let stores = std::sync::Arc::new(hc_api::stores::Stores::open(
+            let policy = hc_api::stores::Policy::from_env();
+            if policy.loopback_http() {
+                warn!(
+                    "{} is set, so a plugin store may be plain http on 127.0.0.1 (and nowhere \
+                     else). That is for trying a store being built on this machine; unset it \
+                     and restart homeCore for a house people live in",
+                    hc_api::stores::TRIAL_HTTP_ENV
+                );
+            }
+            let stores = std::sync::Arc::new(hc_api::stores::Stores::open_with(
                 &install.config_plugins_dir,
                 &declared,
+                policy,
             ));
             let ids = stores.ids();
             if !ids.is_empty() {

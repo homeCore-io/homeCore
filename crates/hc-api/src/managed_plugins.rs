@@ -91,6 +91,14 @@ pub struct ManagedRecord {
     /// The icon for dark themes (`icon-dark.svg` or `icon-dark.png`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon_dark: String,
+    /// Who turned containment off, while it is off: the plugin's page says
+    /// so for as long as it runs that way. Empty when contained, and for a
+    /// plugin that never was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_by: String,
+    /// When they did (RFC 3339).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uncontained_at: String,
 }
 
 /// The file beside `managed.toml` that keeps each installed plugin's
@@ -353,13 +361,23 @@ impl ManagedPluginStore {
 
     /// Turn containment on or off for an installed plugin. `false` when the
     /// id isn't a managed record: only an installed package has one.
-    pub fn set_contained(&self, id: &str, contained: bool) -> std::io::Result<bool> {
+    ///
+    /// `by` is who did it: kept with the time while containment is off, and
+    /// forgotten when it is back on.
+    pub fn set_contained(&self, id: &str, contained: bool, by: &str) -> std::io::Result<bool> {
         {
             let mut doc = self.doc.write().unwrap();
             let Some(rec) = doc.records.iter_mut().find(|r| r.id == id) else {
                 return Ok(false);
             };
             rec.contained = contained;
+            if contained {
+                rec.uncontained_by.clear();
+                rec.uncontained_at.clear();
+            } else {
+                rec.uncontained_by = by.to_string();
+                rec.uncontained_at = chrono::Utc::now().to_rfc3339();
+            }
         }
         self.persist().map(|()| true)
     }
@@ -675,9 +693,28 @@ mod tests {
         assert_eq!(rec.listen, vec![8123]);
         assert_eq!(rec.devices, vec!["/dev/ttyUSB0".to_string()]);
 
-        assert!(reloaded.set_contained("plugin.shelly", false).unwrap());
+        assert!(reloaded
+            .set_contained("plugin.shelly", false, "user:kim")
+            .unwrap());
+        // Who turned it off is kept while it is off, and forgotten after.
+        let off = reloaded.record("plugin.shelly").unwrap();
+        assert_eq!(off.uncontained_by, "user:kim");
+        assert!(!off.uncontained_at.is_empty());
+        assert!(reloaded
+            .set_contained("plugin.shelly", true, "user:kim")
+            .unwrap());
+        assert!(reloaded
+            .record("plugin.shelly")
+            .unwrap()
+            .uncontained_by
+            .is_empty());
+        assert!(reloaded
+            .set_contained("plugin.shelly", false, "user:kim")
+            .unwrap());
         assert!(
-            !reloaded.set_contained("plugin.static", true).unwrap(),
+            !reloaded
+                .set_contained("plugin.static", true, "user:kim")
+                .unwrap(),
             "not a managed record"
         );
         let again = ManagedPluginStore::load(dir);
@@ -728,7 +765,9 @@ mod tests {
             .is_empty());
 
         // An admin's change is kept in both, so turning it off holds.
-        assert!(back.set_contained("plugin.shelly", false).unwrap());
+        assert!(back
+            .set_contained("plugin.shelly", false, "user:kim")
+            .unwrap());
         let off = ManagedPluginStore::load(dir.clone());
         assert!(!off.record("plugin.shelly").unwrap().contained);
         assert!(off.reconcile_containment().is_empty());
@@ -773,6 +812,8 @@ mod tests {
                 cache: vec![],
                 icon: String::new(),
                 icon_dark: String::new(),
+                uncontained_by: String::new(),
+                uncontained_at: String::new(),
             })
             .unwrap();
 

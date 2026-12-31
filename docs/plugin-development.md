@@ -1406,6 +1406,10 @@ added until an admin adds it, the community store included.
   that key: from then on only a list signed with it is used. homeCore does
   not run a store and has not looked at what is in it; add one only if you
   trust who runs it.
+  To try a store on your own machine before it has an https address, start
+  homeCore with `HOMECORE_TRIAL_STORE_HTTP_ON_LOOPBACK=1`: it then also takes
+  a store at `http://127.0.0.1`, and only there. homeCore warns in its log
+  while that is on; leave it off on a homeCore that runs a house.
 - **A store that changes its key** is refused, with a notice on the Stores
   page, until an admin confirms the new fingerprint there. Do that only if
   whoever runs the store says the key changed.

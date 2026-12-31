@@ -3375,7 +3375,10 @@ paths:
         status and nothing else, and `plugin_heartbeat` is dropped for any
         client that has not named it in an `event_types` filter.
 
-        Added in core 0.1.16. Older cores answer `404`.
+        Added in core 0.1.16. Older cores answer `404`. `display_name`,
+        `package_name` (the name its package had when installed), `has_icon`
+        and `has_icon_dark` for an installed package since core 0.3.25, so a
+        list can name and picture a plugin no Catalog lists.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3901,7 +3904,12 @@ paths:
         are listed all the same; with no store added, an unreadable registry
         is 502 as before.
 
-        `store`, `reviewed`, `hidden` and `stores` since core 0.3.25.
+        `platform` is the computer homeCore itself runs on (`{os, arch}`, as
+        an artifact's `os` and `arch` say them), for choosing which package's
+        size to show.
+
+        `store`, `reviewed`, `hidden`, `stores` and `platform` since core
+        0.3.25.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3926,6 +3934,12 @@ paths:
                   stores:
                     type: array
                     items: { type: object, additionalProperties: true }
+                  platform:
+                    type: object
+                    required: [os, arch]
+                    properties:
+                      os: { type: string, example: linux }
+                      arch: { type: string, example: x86_64 }
         "502":
           description: The registry couldn't be fetched or verified, and no other store is added
         "503":
@@ -13437,6 +13451,15 @@ components:
             its placement's setting, off by default, and the runtime
             enforces it; `containment` and `asks` are then not known here.
             Since core 0.3.25.
+        uncontained_by:
+          type: string
+          description: |
+            Who turned its containment off (`user:alex`), while it is off;
+            absent otherwise. Since core 0.3.25.
+        uncontained_at:
+          type: string
+          format: date-time
+          description: When they did. Since core 0.3.25.
         containment:
           description: |
             What is enforced for the run that last started, on this

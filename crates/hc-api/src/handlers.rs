@@ -5238,8 +5238,15 @@ fn with_identity(
     seen["store"] = json!(record
         .as_ref()
         .and_then(|r| crate::stores::store_of(&r.source).map(str::to_string)));
+    // The name its package had when installed, for when no Catalog lists it.
+    seen["package_name"] = json!(record.as_ref().map(|r| r.name.clone()));
     seen["has_icon"] = json!(record.as_ref().is_some_and(|r| !r.icon.is_empty()));
     seen["has_icon_dark"] = json!(record.as_ref().is_some_and(|r| !r.icon_dark.is_empty()));
+    // Who turned its containment off and when, while it is off.
+    if let Some(r) = record.as_ref().filter(|r| !r.uncontained_by.is_empty()) {
+        seen["uncontained_by"] = json!(r.uncontained_by);
+        seen["uncontained_at"] = json!(r.uncontained_at);
+    }
 }
 
 /// A registry plugin as the Catalog is given it: the index's entry, with
@@ -5558,6 +5565,25 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
                 .collect()
         })
         .unwrap_or_default();
+    // Its name and whether it has an icon, from what was installed: a list
+    // shows both for a plugin no Catalog lists (an uploaded one, one whose
+    // store was removed) as its own page does.
+    let installed: HashMap<String, (Option<String>, String, bool, bool)> = s
+        .managed_plugins
+        .as_ref()
+        .map(|mp| {
+            mp.records()
+                .into_iter()
+                .map(|r| {
+                    let named = mp.name_of(&r.id);
+                    (
+                        r.id,
+                        (named, r.name, !r.icon.is_empty(), !r.icon_dark.is_empty()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let map = s.plugins.read().await;
     let list: Vec<serde_json::Value> = map
         .values()
@@ -5567,6 +5593,12 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
             ));
             if let Some(store) = stores.get(&r.plugin_id) {
                 seen["store"] = json!(store);
+            }
+            if let Some((name, package_name, icon, icon_dark)) = installed.get(&r.plugin_id) {
+                seen["display_name"] = json!(name);
+                seen["package_name"] = json!(package_name);
+                seen["has_icon"] = json!(icon);
+                seen["has_icon_dark"] = json!(icon_dark);
             }
             with_health(&s, &r.plugin_id, seen)
         })
@@ -6143,6 +6175,9 @@ async fn merged_catalog(s: &AppState) -> Result<Value, Box<axum::response::Respo
         "plugins": plugins,
         "hidden": hidden,
         "stores": catalog_stores(s, official_problem.as_deref()),
+        // What this homeCore runs on: which of a version's packages it would
+        // install, so the app shows that one's size.
+        "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
     }))
 }
 
@@ -6995,6 +7030,8 @@ pub async fn install_plugin(
         .filter(|r| r.publisher == record.publisher)
     {
         record.contained = before.contained;
+        record.uncontained_by = before.uncontained_by;
+        record.uncontained_at = before.uncontained_at;
     }
     if let Err(e) = mp.install(record.clone()) {
         return (
@@ -7891,7 +7928,8 @@ async fn set_plugin_contained(
     if before.contained == contained {
         return Ok(());
     }
-    match mp.set_contained(id, contained) {
+    let by = audit::entry_from_claims(claims, "").actor_label;
+    match mp.set_contained(id, contained, &by) {
         Ok(true) => {}
         Ok(false) => return Err(refuse(StatusCode::NOT_FOUND, "plugin not found".into())),
         Err(e) => {

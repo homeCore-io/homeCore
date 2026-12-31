@@ -13,6 +13,30 @@ const ARCH: &str = std::env::consts::ARCH;
 const TEST: Policy = Policy {
     loopback_http: true,
 };
+/// Plain http is for a trial on this machine, asked for by name, and reaches
+/// nowhere else.
+#[test]
+fn plain_http_is_only_for_a_trial_and_only_this_machine() {
+    assert!(!Policy::default().loopback_http());
+    for off in [None, Some(""), Some("0"), Some("true"), Some("yes")] {
+        assert!(!Policy::trial(off).loopback_http(), "{off:?}");
+    }
+    let trial = Policy::trial(Some("1"));
+    assert!(trial.loopback_http());
+    assert!(check_url("http://127.0.0.1:18191/index.json", trial, None).is_ok());
+    for elsewhere in [
+        "http://localhost:18191/index.json",
+        "http://10.0.0.5/index.json",
+        "http://127.0.0.2/index.json",
+        "http://[::1]/index.json",
+        "http://store.example.net/index.json",
+    ] {
+        let why = check_url(elsewhere, trial, None).unwrap_err();
+        assert!(why.contains("not https"), "{elsewhere}: {why}");
+    }
+    assert!(check_url("http://127.0.0.1:18191/index.json", Policy::default(), None).is_err());
+}
+
 const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="20" fill="#28a"/></svg>"##;
 
 fn b64(bytes: &[u8]) -> String {
@@ -739,6 +763,29 @@ async fn a_store_is_added_by_confirming_its_key() {
     // Kept across a restart, key and all.
     let again = Stores::open_with(&dir.path().join("config/plugins"), &[], TEST);
     assert_eq!(again.record("community").unwrap().key, public(&k));
+    // Its list too: a store that can't be reached at start still has its
+    // plugins listed, from the list last accepted.
+    let listed = |s: &Stores| {
+        s.list()
+            .into_iter()
+            .find(|v| v["id"] == "community")
+            .map(|v| v["plugins"].clone())
+            .unwrap()
+    };
+    assert_eq!(listed(&stores), json!(0));
+    assert_eq!(listed(&again), json!(0));
+    // A kept list that was changed on disk is not used.
+    let kept = dir
+        .path()
+        .join("config/plugins/store-lists/community.index.json");
+    let mut bytes = std::fs::read(&kept).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&kept, bytes).unwrap();
+    let tampered = Stores::open_with(&dir.path().join("config/plugins"), &[], TEST);
+    assert_eq!(listed(&tampered), Value::Null);
+    // Removing the store removes its kept list.
+    stores.remove("community").unwrap();
+    assert!(!kept.exists());
 }
 
 #[tokio::test]
@@ -1745,6 +1792,16 @@ async fn a_withdrawn_plugin_is_said_and_left_alone() {
         .as_deref()
         .unwrap()
         .contains("has not stopped or removed it"));
+    // It names the version to move to.
+    assert!(
+        got[0]
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("Update it to 0."),
+        "{:?}",
+        got[0].remedy
+    );
     // Still installed, still on.
     let rec = mp.record("plugin.template").unwrap();
     assert_eq!((rec.version.as_str(), rec.enabled), ("0.1.0", true));

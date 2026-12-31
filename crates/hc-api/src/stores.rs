@@ -132,11 +132,36 @@ impl std::fmt::Display for Problem {
     }
 }
 
-/// What may be fetched. Always https outside tests.
+/// What may be fetched. Always https, but for a trial on this machine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Policy {
-    /// Tests serve a store from this machine over plain http.
+    /// Tests and trials serve a store from this machine over plain http.
     pub(crate) loopback_http: bool,
+}
+
+/// The variable that lets a store be `http://127.0.0.1` ([`Policy::from_env`]).
+pub const TRIAL_HTTP_ENV: &str = "HOMECORE_TRIAL_STORE_HTTP_ON_LOOPBACK";
+
+impl Policy {
+    /// https only, unless homeCore was started with [`TRIAL_HTTP_ENV`] set
+    /// to `1`: then a store, its packages and its icons may also be plain
+    /// http on `127.0.0.1`, and nowhere else. For trying a store being built
+    /// on the machine homeCore runs on; off unless asked for, and said in
+    /// the log when on.
+    pub fn from_env() -> Self {
+        Self::trial(std::env::var(TRIAL_HTTP_ENV).ok().as_deref())
+    }
+
+    fn trial(value: Option<&str>) -> Self {
+        Self {
+            loopback_http: value == Some("1"),
+        }
+    }
+
+    /// Whether plain http to this machine is allowed.
+    pub fn loopback_http(&self) -> bool {
+        self.loopback_http
+    }
 }
 
 /// The `store` block of an index: the store about itself.
@@ -978,6 +1003,9 @@ pub struct Preview {
     key: String,
     #[serde(skip)]
     index: StoreIndex,
+    /// The list and its signature as fetched, kept when the store is added.
+    #[serde(skip)]
+    raw: (Vec<u8>, Vec<u8>),
 }
 
 /// A plugin a store offers, checked and ready to download.
@@ -1007,7 +1035,8 @@ impl Stores {
         Self::open_with(dir, declared, Policy::default())
     }
 
-    pub(crate) fn open_with(dir: &Path, declared: &[DeclaredStore], policy: Policy) -> Self {
+    /// As [`Stores::open`], with what may be fetched given ([`Policy::from_env`]).
+    pub fn open_with(dir: &Path, declared: &[DeclaredStore], policy: Policy) -> Self {
         let path = dir.join(STORES_FILE);
         let mut saved = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Saved>(&bytes) {
@@ -1130,10 +1159,17 @@ impl Stores {
             forget(&mut saved, &rec.id);
         }
 
+        // Each store starts with the list last accepted from it, so a store
+        // that cannot be reached at start still has its plugins listed and
+        // its withdrawals said.
         let live = saved
             .stores
             .iter()
-            .map(|r| (r.id.clone(), Live::new(r)))
+            .map(|r| {
+                let mut live = Live::new(r);
+                live.index = kept_list(&path, r, policy).map(Arc::new);
+                (r.id.clone(), live)
+            })
             .collect();
         let stores = Self {
             path,
@@ -1166,6 +1202,49 @@ impl Stores {
         }
         let bytes = serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?;
         crate::config_writer::write_atomic(&self.path, &bytes)
+    }
+
+    /// Keep the list just accepted from a store beside the list of stores,
+    /// signature and all, for the next start ([`kept_list`]). Failing to is
+    /// said and is not a reason to refuse the list.
+    fn keep_list(&self, rec: &StoreRecord, bytes: &[u8], sig: &[u8]) {
+        let (list, sig_at) = kept_paths(&self.path, &rec.id);
+        let wrote = list
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| crate::config_writer::write_atomic(&sig_at, sig))
+            .and_then(|()| crate::config_writer::write_atomic(&list, bytes));
+        if let Err(e) = wrote {
+            tracing::warn!(
+                store = %rec.id,
+                file = %list.display(),
+                error = %e,
+                "Could not keep {}'s list in {} ({e}). It is used for this run; after a \
+                 restart its plugins are listed again only once the store has been read. \
+                 Check the folder's permissions and free space",
+                rec.name,
+                list.display()
+            );
+        }
+    }
+
+    /// Forget the kept list of a store that was removed.
+    fn drop_list(&self, id: &str) {
+        let (list, sig_at) = kept_paths(&self.path, id);
+        for file in [list, sig_at] {
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    store = %id,
+                    file = %file.display(),
+                    error = %e,
+                    "Could not delete {} ({e}), the kept list of a store that was removed. \
+                     Nothing reads it now; delete it by hand",
+                    file.display()
+                ),
+            }
+        }
     }
 
     fn save_or(&self, saved: &Saved, what: &str) -> Result<(), Problem> {
@@ -1229,7 +1308,7 @@ impl Stores {
                 Problem::new(
                     502,
                     "unreachable",
-                    format!("{what} could not be read from {url}: {e:#}."),
+                    format!("{what} could not be read from {url}: {}.", why_unread(&e)),
                     "homeCore tries again later; check the address and that this computer can \
                      reach it",
                 )
@@ -1342,6 +1421,7 @@ impl Stores {
             url,
             key,
             index,
+            raw: (bytes, sig),
         })
     }
 
@@ -1393,6 +1473,7 @@ impl Stores {
             inner.saved.stores.retain(|s| s.id != id);
             return Err(e);
         }
+        self.keep_list(&rec, &p.raw.0, &p.raw.1);
         let mut live = Live::new(&rec);
         live.index = Some(Arc::new(p.index));
         live.checked = Some(Instant::now());
@@ -1511,6 +1592,7 @@ impl Stores {
             return Err(e);
         }
         inner.live.remove(id);
+        self.drop_list(id);
         Ok(rec)
     }
 
@@ -1531,10 +1613,12 @@ impl Stores {
         }
         .await;
         let mut new_key = None;
+        // The list and its signature as fetched, when the list is accepted.
+        let mut raw: Option<(Vec<u8>, Vec<u8>)> = None;
         let result = match fetched {
             Err(p) => Err(p),
             Ok((bytes, sig)) => {
-                match verify_index(&rec, &bytes, &sig, self.policy, accept_changed) {
+                let checked = match verify_index(&rec, &bytes, &sig, self.policy, accept_changed) {
                     Ok(idx) => Ok(idx),
                     Err(p) if p.code == "bad_signature" => {
                         // Tampered with, or the store has a new key? Its
@@ -1567,7 +1651,11 @@ impl Stores {
                         }
                     }
                     Err(p) => Err(p),
+                };
+                if checked.is_ok() {
+                    raw = Some((bytes, sig));
                 }
+                checked
             }
         };
 
@@ -1645,6 +1733,11 @@ impl Stores {
                 live.checked_at = now;
                 live.problem = None;
                 live.new_key = None;
+                if let (Some((bytes, sig)), Some(kept)) =
+                    (&raw, inner.saved.stores.iter().find(|s| s.id == id))
+                {
+                    self.keep_list(kept, bytes, sig);
+                }
                 Ok(())
             }
             Err(p) => {
@@ -1658,7 +1751,7 @@ impl Stores {
                         store = %id,
                         url = %rec.url,
                         code = %p.code,
-                        "The plugin store {} ({}) is not usable: {} {} {}",
+                        "The plugin store {} ({}) is not usable: {} {}. {}",
                         rec.name,
                         rec.url,
                         p.message,
@@ -2154,10 +2247,7 @@ impl Stores {
                                         said(w)
                                     ),
                                 )
-                                .with_remedy(
-                                    "homeCore has not stopped or removed it. Update it if the \
-                                     Catalog has a newer version, or remove it",
-                                )
+                                .with_remedy(withdrawn_version_remedy(p, &r.version))
                             })
                         }
                     }),
@@ -2189,6 +2279,97 @@ impl Stores {
         inner.noted = now;
         out
     }
+}
+
+/// Why a fetch failed, in a sentence's worth: what happened and the system's
+/// own word for it, without the address said again at every layer.
+fn why_unread(e: &anyhow::Error) -> String {
+    let cause = e.root_cause().to_string();
+    match e.downcast_ref::<reqwest::Error>() {
+        Some(r) if r.is_timeout() => "it did not answer in time".into(),
+        Some(r) if r.is_connect() => format!("nothing answered there ({cause})"),
+        Some(r) => match r.status() {
+            Some(status) => format!("it answered {status}"),
+            None => cause,
+        },
+        None => cause,
+    }
+}
+
+/// Where a store's last accepted list and its signature are kept: a folder
+/// beside the list of stores (`stores.json`).
+fn kept_paths(stores_file: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let dir = stores_file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("store-lists");
+    (
+        dir.join(format!("{id}.index.json")),
+        dir.join(format!("{id}.index.json.sig")),
+    )
+}
+
+/// The list last accepted from a store, read back at start and checked as a
+/// fetched one is: against the store's pinned key and how far its list had
+/// got. `None`, with the reason logged, when there is none that passes.
+fn kept_list(stores_file: &Path, rec: &StoreRecord, policy: Policy) -> Option<StoreIndex> {
+    let (list, sig_at) = kept_paths(stores_file, &rec.id);
+    let bytes = match std::fs::read(&list) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(
+                store = %rec.id,
+                file = %list.display(),
+                error = %e,
+                "{}'s kept list in {} can't be read ({e}), so its plugins are listed once the \
+                 store has been read again",
+                rec.name,
+                list.display()
+            );
+            return None;
+        }
+    };
+    let sig = std::fs::read(&sig_at).unwrap_or_default();
+    match verify_index(rec, &bytes, &sig, policy, false) {
+        Ok(idx) => Some(idx),
+        Err(p) => {
+            tracing::warn!(
+                store = %rec.id,
+                file = %list.display(),
+                code = %p.code,
+                "{}'s kept list in {} is not used: {} Its plugins are listed once the store \
+                 has been read again",
+                rec.name,
+                list.display(),
+                p.message
+            );
+            None
+        }
+    }
+}
+
+/// What to do about an installed version its store withdrew: the version to
+/// move to, named, when the store still lists one this computer can run.
+fn withdrawn_version_remedy(p: &StorePlugin, installed: &str) -> String {
+    use crate::registry::compare_versions;
+    let best = installable(p)
+        .into_iter()
+        .max_by(|a, b| compare_versions(&a.version, &b.version));
+    let next = match best {
+        Some(v) if compare_versions(&v.version, installed).is_gt() => {
+            format!("Update it to {}, or remove it", v.version)
+        }
+        Some(v) => format!(
+            "The store lists no newer version: install {} from the Catalog in its place, or \
+             remove it",
+            v.version
+        ),
+        None => "The store lists no other version for this computer: remove it if the reason \
+                 matters to you"
+            .to_string(),
+    };
+    format!("homeCore has not stopped or removed it. {next}")
 }
 
 /// The versions of a store's plugin this computer can install: not

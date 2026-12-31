@@ -309,7 +309,14 @@ pub fn describe_publisher(p: &str) -> String {
         // A store's plugin: `<store id>:<who the store says published it>`.
         pinned if pinned.contains(':') => {
             let (store, who) = pinned.split_once(':').unwrap_or((pinned, ""));
-            format!("the store `{store}` ({who})")
+            // The community store names a publisher by its repo:
+            // `community:dana/hc-shelly`. The repo is what a person knows.
+            let who = who.strip_prefix("community:").unwrap_or(who);
+            if who.is_empty() || who == store {
+                format!("the store `{store}`")
+            } else {
+                format!("{who}, listed by the store `{store}`")
+            }
         }
         key => format!("homeCore (registry key `{key}`)"),
     }
@@ -694,6 +701,8 @@ pub fn install_from_archive(
         cache: manifest.cache.clone(),
         icon: icons.icon,
         icon_dark: icons.icon_dark,
+        uncontained_by: String::new(),
+        uncontained_at: String::new(),
     };
     // Its logs folder is there from the start: a contained plugin cannot
     // make folders outside the ones it is given.
