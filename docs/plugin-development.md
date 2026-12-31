@@ -1276,6 +1276,36 @@ carries `containment_pending: true` until the plugin has started again and
   its name, and `[package.metadata.homecore]` holds `name` (as people see it)
   and `category` (Lighting, Climate, Media, Hubs, Weather, Tools, or a new
   one), which the Catalog groups by.
+- **Its icon**: `icon = "icon.svg"`, and optionally
+  `icon_dark = "icon-dark.svg"` for dark themes, in
+  `[package.metadata.homecore]` (Rust), `[tool.homecore]` (Python) or
+  `"homecore"` in `package.json` (Node): a path in the plugin's folder. The
+  release packs the file as `icon.<ext>` beside `plugin.toml`, which names
+  it, and uploads it for the registry, so the Catalog shows it before the
+  plugin is installed and the Plugins list after. Without one the plugin
+  shows its category's symbol, as before. `plugins/hc-plugin-template` has a
+  pair to start from. The rules, checked by the registry and again by
+  homeCore at install (`crates/hc-api/src/plugin_icon.rs`):
+  - **SVG or PNG**, told from the file's content, not its name.
+  - **PNG**: square, 128 to 512 px a side, at most 200 KB.
+  - **SVG**: at most 100 KB, with `<svg xmlns="http://www.w3.org/2000/svg">`
+    as its root. A drawing only: no `<script>`, no `<foreignObject>`, no
+    event handlers (`onclick`, …), no `@import`, no DOCTYPE or entities.
+    Links (`href`, `url(…)`) may point only inside the file (`#name`) or
+    carry an embedded PNG or JPEG (`data:image/png;…`); nothing is loaded
+    from anywhere else. Export "plain SVG" and convert text to paths.
+  - **Design for a 40 px tile.** The app shows the icon about 22 to 40 px
+    wide on a neutral rounded tile, light or dark. Keep it simple, fill the
+    canvas (leave little margin; the tile adds its own), and check it at
+    that size. Ship `icon_dark` when the usual one disappears on a dark
+    tile; it is used only beside `icon`.
+  - **A bad icon never stops anything.** The registry lists the version
+    without it and the release run says why in a warning; homeCore installs
+    the package without it and the install's answer says why (`warning`).
+  - **Trademarks.** Ship only an icon that is yours to use, or a mark used
+    just to name the product the plugin works with. It must not suggest that
+    the product's maker made or endorses the plugin, and it is removed when
+    the mark's owner asks.
 - **The oldest homeCore it runs on**: `min_core = "0.3.7"` in
   `[package.metadata.homecore]` (Rust), `[tool.homecore]` (Python) or
   `"homecore"` in `package.json` (Node). The Catalog then tells an older

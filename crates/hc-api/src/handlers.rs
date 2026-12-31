@@ -5232,6 +5232,19 @@ fn with_identity(
 ) {
     seen["package"] = json!(publishers.package_of(id).unwrap_or_else(|| id.to_string()));
     seen["display_name"] = json!(mp.name_of(id));
+    // Whether `GET /plugins/{id}/icon` has a picture to give.
+    let record = mp.record(id);
+    seen["has_icon"] = json!(record.as_ref().is_some_and(|r| !r.icon.is_empty()));
+    seen["has_icon_dark"] = json!(record.as_ref().is_some_and(|r| !r.icon_dark.is_empty()));
+}
+
+/// A registry plugin as the Catalog is given it: the index's entry, with
+/// whether `GET /plugins/catalog/{id}/icon` has a picture to give.
+fn catalog_entry(p: &crate::registry::RegistryPlugin) -> Value {
+    let mut entry = json!(p);
+    entry["has_icon"] = json!(p.icon.is_some());
+    entry["has_icon_dark"] = json!(p.icon.is_some() && p.icon_dark.is_some());
+    entry
 }
 
 /// `GET /plugins/ui` — which plugins carry their own screens, and where they
@@ -6027,7 +6040,10 @@ pub async fn browse_registry(State(s): State<AppState>, _: PluginsRead) -> impl 
             .into_response();
     };
     match reg.index().await {
-        Ok(idx) => (StatusCode::OK, Json(json!({ "plugins": idx.plugins }))).into_response(),
+        Ok(idx) => {
+            let plugins: Vec<Value> = idx.plugins.iter().map(catalog_entry).collect();
+            (StatusCode::OK, Json(json!({ "plugins": plugins }))).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": format!("registry unavailable: {e:#}") })),
@@ -6051,7 +6067,7 @@ pub async fn get_registry_plugin(
     };
     match reg.index().await {
         Ok(idx) => match idx.plugin(&id) {
-            Some(p) => (StatusCode::OK, Json(json!(p))).into_response(),
+            Some(p) => (StatusCode::OK, Json(catalog_entry(p))).into_response(),
             None => (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": "plugin not in registry" })),
@@ -6784,6 +6800,20 @@ pub async fn install_plugin(
     // An ecosystem profile that is on in this plugin's instance is now in its
     // way. Not refused (the instance is the plugin's), but said.
     let profile_warning = crate::profile_handlers::profile_in_the_way(&s, &record.id);
+    // And what the install went on without (an icon that was refused).
+    if let Some(why) = &outcome.warning {
+        tracing::warn!(
+            plugin_id = %record.id,
+            version = %record.version,
+            "Installed {} {}: {why}",
+            record.id,
+            record.version
+        );
+    }
+    let warning = match (profile_warning, outcome.warning.clone()) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    };
     // A copy is shown as "Z-Wave 2" until someone names it.
     if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
         if let Err(e) = mp.set_name(&record.id, &record.name) {
@@ -6910,7 +6940,7 @@ pub async fn install_plugin(
             } else {
                 "installed; activate on next core start"
             },
-            "warning": profile_warning,
+            "warning": warning,
         })),
     )
         .into_response()

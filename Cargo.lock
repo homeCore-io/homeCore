@@ -1432,6 +1432,7 @@ dependencies = [
  "redb",
  "reqwest",
  "ron 0.12.2",
+ "roxmltree 0.21.1",
  "serde",
  "serde_json",
  "sha2",

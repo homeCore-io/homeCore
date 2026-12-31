@@ -107,6 +107,29 @@ pub struct RegistryPlugin {
     /// `plugin.toml`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// The plugin's icon, a file the registry serves beside the index, from
+    /// the newest version that carries one. See `plugin_icon`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconRef>,
+    /// The same for dark themes, when the author drew one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_dark: Option<IconRef>,
+}
+
+/// A plugin's icon as the index lists it. The index is signed, so the hash
+/// here is what the file must be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconRef {
+    /// Where it is, relative to the index: `icons/plugin.wled.svg`.
+    pub path: String,
+    /// Hex sha256 of the file.
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    /// `image/svg+xml` or `image/png`. Told by the registry; core decides
+    /// from the bytes.
+    #[serde(default, rename = "type")]
+    pub content_type: String,
 }
 
 /// An interpreter plugin runtimes run plugins on, built by
@@ -474,7 +497,19 @@ pub struct RegistryClient {
     url: String,
     public_key: String,
     http: reqwest::Client,
+    /// The icons listed by the index last fetched and verified, by plugin
+    /// id: `(icon, icon_dark)`. `None` until an index has been read. Kept so
+    /// that serving a Catalog page's icons does not fetch the index once per
+    /// picture.
+    icons: std::sync::RwLock<Option<IconsListed>>,
+    /// Icons that could not be fetched or were refused, by sha256, and when:
+    /// they are tried again later, not on every request.
+    pub(crate) icon_failures:
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
+
+/// Each listed plugin's `(icon, icon_dark)`.
+type IconsListed = std::collections::HashMap<String, (Option<IconRef>, Option<IconRef>)>;
 
 impl RegistryClient {
     pub fn new(url: String, public_key: String) -> Self {
@@ -482,7 +517,39 @@ impl RegistryClient {
             url,
             public_key,
             http: http_client(CONNECT_WITHIN, IDLE_FOR),
+            icons: std::sync::RwLock::new(None),
+            icon_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// The icons the registry lists for `id`, light and dark, from the index
+    /// last verified; the index is fetched when none has been yet.
+    pub async fn icons_of(&self, id: &str) -> Result<(Option<IconRef>, Option<IconRef>)> {
+        let known = self
+            .icons
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.get(id).cloned().unwrap_or((None, None)));
+        match known {
+            Some(found) => Ok(found),
+            None => {
+                let idx = self.index().await?;
+                Ok(idx
+                    .plugin(id)
+                    .map(|p| (p.icon.clone(), p.icon_dark.clone()))
+                    .unwrap_or((None, None)))
+            }
+        }
+    }
+
+    /// One icon's bytes from the registry, never more than `at_most`: the
+    /// file beside the index that `icon.path` names.
+    pub async fn fetch_icon(&self, icon: &IconRef, at_most: u64) -> Result<Vec<u8>> {
+        let url = icon_url(&self.url, &icon.path)?;
+        fetch_capped(&self.http, &url, at_most)
+            .await
+            .with_context(|| format!("fetching {url}"))
     }
 
     /// The verified index — always fetched and signature-checked fresh, so a
@@ -504,7 +571,15 @@ impl RegistryClient {
             String::from_utf8_lossy(&sig_raw).trim(),
         )
         .context("decoding index signature (base64)")?;
-        verify_and_parse(&bytes, &sig, &self.public_key)
+        let idx = verify_and_parse(&bytes, &sig, &self.public_key)?;
+        *self.icons.write().unwrap() = Some(
+            idx.plugins
+                .iter()
+                .filter(|p| p.icon.is_some() || p.icon_dark.is_some())
+                .map(|p| (p.id.clone(), (p.icon.clone(), p.icon_dark.clone())))
+                .collect(),
+        );
+        Ok(idx)
     }
 
     /// The whole version entry for `id`, so a caller can see every artifact
@@ -695,11 +770,78 @@ async fn fetch_bytes(
     local(url)
 }
 
+/// Where an icon is: `path` beside the index at `index_url`. The path is
+/// one plain file under `icons/`, so a listing cannot point anywhere else.
+pub fn icon_url(index_url: &str, path: &str) -> Result<String> {
+    let name = path.strip_prefix("icons/").unwrap_or_default();
+    let plain = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !plain {
+        bail!("icon path {path:?} is not a file under icons/");
+    }
+    let base = match index_url.rfind('/') {
+        Some(i) => &index_url[..=i],
+        None => "",
+    };
+    Ok(format!("{base}{path}"))
+}
+
+/// [`fetch_bytes`] for a small file: gives up as soon as it is larger than
+/// `at_most`, without reading the rest.
+async fn fetch_capped(http: &reqwest::Client, url: &str, at_most: u64) -> Result<Vec<u8>> {
+    let too_large = || anyhow!("it is larger than {at_most} bytes");
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let mut resp = http.get(url).send().await?.error_for_status()?;
+        if resp.content_length().is_some_and(|n| n > at_most) {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if (bytes.len() + chunk.len()) as u64 > at_most {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(bytes);
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading {path}"))?
+        .len();
+    if size > at_most {
+        return Err(too_large());
+    }
+    std::fs::read(path).with_context(|| format!("reading {path}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn an_icon_is_a_plain_file_beside_the_index() {
+        let at = |p: &str| icon_url("https://r.example/x/index.json", p);
+        assert_eq!(
+            at("icons/plugin.wled.svg").unwrap(),
+            "https://r.example/x/icons/plugin.wled.svg"
+        );
+        for bad in [
+            "icons/../index.json",
+            "icons/a/b.svg",
+            "https://evil.example/a.svg",
+            "icons/",
+            "icons/.hidden",
+            "plugin.wled.svg",
+        ] {
+            assert!(at(bad).is_err(), "{bad}");
+        }
+    }
 
     fn keypair(seed: u8) -> (SigningKey, String) {
         let sk = SigningKey::from_bytes(&[seed; 32]);
@@ -959,6 +1101,8 @@ mod tests {
             category: String::new(),
             single_instance: false,
             topics: Vec::new(),
+            icon: None,
+            icon_dark: None,
             versions: versions
                 .iter()
                 .map(|v| PluginVersion {

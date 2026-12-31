@@ -84,6 +84,13 @@ pub struct ManagedRecord {
     /// said (then homeCore's own list of official names is used).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache: Vec<String>,
+    /// Its icon, a file beside its program (`icon.svg` or `icon.png`), from
+    /// its package and checked at install (`plugin_icon`). Empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// The icon for dark themes (`icon-dark.svg` or `icon-dark.png`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_dark: String,
 }
 
 /// The file beside `managed.toml` that keeps each installed plugin's
@@ -764,6 +771,8 @@ mod tests {
                 listen: Vec::new(),
                 devices: Vec::new(),
                 cache: vec![],
+                icon: String::new(),
+                icon_dark: String::new(),
             })
             .unwrap();
 

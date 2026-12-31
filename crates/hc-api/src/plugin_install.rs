@@ -72,6 +72,13 @@ pub struct PluginManifest {
     /// it fetches or makes again (`.weather-files`). No backup carries them.
     #[serde(default)]
     pub cache: Vec<String>,
+    /// Its icon: a file at the top of the archive, SVG or PNG. Checked and
+    /// copied beside the binary (`plugin_icon`); a bad one is left out.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// The icon for dark themes.
+    #[serde(default)]
+    pub icon_dark: Option<String>,
 }
 
 /// Refuse a package whose `cache` names anything but files or folders right
@@ -198,6 +205,8 @@ impl InstallContext {
 pub struct InstallOutcome {
     pub record: ManagedRecord,
     pub reinstall: bool,
+    /// Something the install went on without: an icon that was refused.
+    pub warning: Option<String>,
 }
 
 /// Where a package came from, and so who published it.
@@ -599,6 +608,14 @@ pub fn install_from_archive(
         std::fs::rename(&staged, &dst_ui).context("installing the plugin's UI")?;
     }
 
+    // 3c. Its icon, beside it. Never a reason to refuse the install.
+    let icons = crate::plugin_icon::install_icons(
+        tmp.path(),
+        &install_dir,
+        manifest.icon.as_deref(),
+        manifest.icon_dark.as_deref(),
+    );
+
     // 4. Seed operator config — only when none exists, so a reinstall never
     //    clobbers operator edits. Injects the [homecore] bootstrap + a freshly
     //    minted MQTT password ("generate the API key on install").
@@ -670,6 +687,8 @@ pub fn install_from_archive(
         },
         devices: manifest.devices.clone(),
         cache: manifest.cache.clone(),
+        icon: icons.icon,
+        icon_dark: icons.icon_dark,
     };
     // Its logs folder is there from the start: a contained plugin cannot
     // make folders outside the ones it is given.
@@ -679,7 +698,11 @@ pub fn install_from_archive(
             .with_context(|| format!("making the plugin's logs folder {}", logs.display()))?;
     }
 
-    Ok(InstallOutcome { record, reinstall })
+    Ok(InstallOutcome {
+        record,
+        reinstall,
+        warning: icons.warning,
+    })
 }
 
 /// Remove the version folders of `record`'s plugin other than the one its

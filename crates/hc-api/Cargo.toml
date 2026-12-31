@@ -55,6 +55,8 @@ getrandom    = "0.4"
 # digest stack for one SHA-256 helper. Moves with the above.
 sha2         = "0.10"
 hex          = "0.4"
+# Reads a plugin's SVG icon to check it (plugin_icon). The version hc-roku uses.
+roxmltree    = "0.21"
 hyper        = { version = "1", features = ["server", "http1"] }
 hyper-util   = { version = "0.1", features = ["tokio", "server-auto"] }
 tower        = { version = "0.5", features = ["util"] }
