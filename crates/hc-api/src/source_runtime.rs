@@ -589,6 +589,15 @@ pub(crate) async fn install(
             )
         }
     };
+    // Where a package from another source came from is worth a line of its
+    // own, as it is when homeCore runs the plugin itself.
+    tracing::info!(
+        plugin_id = %instance, source = %found.source_id, url = %art.url,
+        sha256 = %art.sha256, bytes = art.size,
+        "Downloaded {id} {}, listed by {}, from {} ({} bytes): its sha256 matches the list the \
+         source signed. Reading the package next, before it is placed on runtime {}",
+        pv.version, found.source_name, art.url, art.size, rec.name
+    );
     let want = Expect {
         package: id,
         version: &pv.version,

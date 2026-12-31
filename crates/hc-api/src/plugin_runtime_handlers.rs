@@ -1351,6 +1351,7 @@ async fn serve_source_package(
             placement.package(),
             &placement.version,
             &placement.sha256,
+            arch,
         )
         .await
     {

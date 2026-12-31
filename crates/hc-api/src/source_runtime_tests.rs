@@ -1150,6 +1150,46 @@ async fn fetch(lab: &Lab, runtime: &str, secret: &str) -> (StatusCode, Vec<u8>) 
     (status, body.to_vec())
 }
 
+/// A Node.js package is the same file on every CPU, and a source lists it
+/// once for each. The runtime is handed it whichever entry comes first.
+#[tokio::test]
+async fn a_runtime_is_handed_a_package_listed_once_for_each_cpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = lab(dir.path()).await;
+    let key = lab.add_runtime("Node", "node").await;
+    crate::plugin_runtimes::change_record(
+        &lab.state.store.plugin_runtimes(),
+        &key.runtime_id,
+        |r| {
+            r.abi = "glibc_2_28".into();
+            r.arch = Some(ARCH.into());
+            r.host_version = Some("0.2.13".into());
+        },
+    )
+    .unwrap();
+    let here = node_art(&lab, "1.0.0", "");
+    let mut elsewhere = here.clone();
+    elsewhere["arch"] = json!(if ARCH == "aarch64" {
+        "x86_64"
+    } else {
+        "aarch64"
+    });
+    // The other CPU's entry first, as the community plugins site lists them.
+    let v1 = Lab::version("1.0.0", vec![elsewhere, here], json!({}));
+    publish_thing(&lab, vec![v1]).await;
+    let (status, placed) = lab.install(install_body(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{placed}");
+
+    let (status, bytes) = fetch(&lab, &key.runtime_id, &key.secret).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(bytes, node_package("plugin.thing", "1.0.0", ""));
+}
+
 #[tokio::test]
 async fn a_runtime_is_handed_the_checked_package_while_its_source_stands_behind_it() {
     let dir = tempfile::tempdir().unwrap();

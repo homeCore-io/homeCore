@@ -2102,12 +2102,17 @@ impl Sources {
     /// by the sha256 it was placed with. Refused when the source is gone or
     /// off, or no longer lists that package, or has withdrawn it: a runtime
     /// is never handed what its source no longer stands behind.
+    ///
+    /// One file may be listed once for each CPU it runs on (a Node.js package
+    /// is the same bytes everywhere), so the entry for `arch`, the runtime's
+    /// own, is the one answered when there is one.
     pub async fn placed_package(
         &self,
         source: &str,
         package: &str,
         version: &str,
         sha256: &str,
+        arch: &str,
     ) -> Result<(Arc<RegistryClient>, ArtifactRef, ListedAsks), Problem> {
         let gone = |why: String| {
             Problem::new(
@@ -2174,9 +2179,14 @@ impl Sources {
             .plugin
             .version(version)
             .and_then(|v| {
-                v.artifacts
-                    .iter()
-                    .find(|a| !a.is_native() && a.sha256.eq_ignore_ascii_case(sha256))
+                let same = || {
+                    v.artifacts
+                        .iter()
+                        .filter(|a| !a.is_native() && a.sha256.eq_ignore_ascii_case(sha256))
+                };
+                same()
+                    .find(|a| a.arch == arch)
+                    .or_else(|| same().next())
                     .map(|a| (a.clone(), v.asks.clone().unwrap_or_default()))
             })
             .ok_or_else(|| {
