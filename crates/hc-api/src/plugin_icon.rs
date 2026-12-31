@@ -1418,6 +1418,13 @@ mod tests {
                 .await
                 .into_response();
             let list: serde_json::Value = serde_json::from_slice(&body(res).await).unwrap();
+            // The short list, which the Plugins page draws from, says the same.
+            let res = crate::handlers::list_plugin_status(State(s.clone()), PluginsRead(admin()))
+                .await
+                .into_response();
+            let short: serde_json::Value = serde_json::from_slice(&body(res).await).unwrap();
+            assert_eq!(short[0]["has_icon"], list[0]["has_icon"]);
+            assert_eq!(short[0]["has_icon_dark"], false);
             list[0]["has_icon"].clone()
         };
 
