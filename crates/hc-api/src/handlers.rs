@@ -5227,8 +5227,14 @@ fn with_identity(
 ) {
     seen["package"] = json!(publishers.package_of(id).unwrap_or_else(|| id.to_string()));
     seen["display_name"] = json!(mp.name_of(id));
-    // Whether `GET /plugins/{id}/icon` has a picture to give.
-    let record = mp.record(id);
+    with_icon(seen, id, Some(mp));
+}
+
+/// Whether `GET /plugins/{id}/icon` has a picture to give, and one for dark
+/// themes. On the short list too (`/plugins/status`): it is the one the
+/// Plugins page draws from.
+fn with_icon(seen: &mut Value, id: &str, mp: Option<&crate::managed_plugins::ManagedPluginStore>) {
+    let record = mp.and_then(|mp| mp.record(id));
     seen["has_icon"] = json!(record.as_ref().is_some_and(|r| !r.icon.is_empty()));
     seen["has_icon_dark"] = json!(record.as_ref().is_some_and(|r| !r.icon_dark.is_empty()));
 }
@@ -5530,13 +5536,11 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
     let list: Vec<serde_json::Value> = map
         .values()
         .map(|r| {
-            with_health(
-                &s,
-                &r.plugin_id,
-                json!(crate::PluginStatus::from(
-                    &crate::plugin_runtime_handlers::as_seen(r, &hosted)
-                )),
-            )
+            let mut seen = json!(crate::PluginStatus::from(
+                &crate::plugin_runtime_handlers::as_seen(r, &hosted)
+            ));
+            with_icon(&mut seen, &r.plugin_id, s.managed_plugins.as_deref());
+            with_health(&s, &r.plugin_id, seen)
         })
         .collect();
     (StatusCode::OK, Json(json!(list)))

@@ -13140,6 +13140,12 @@ components:
         eleven-plugin house this is ~5 KB against ~127 KB.
       required: [plugin_id, status, registered_at]
       properties:
+        has_icon:
+          type: boolean
+          description: As on `PluginRecord`. Since 0.3.25.
+        has_icon_dark:
+          type: boolean
+          description: As on `PluginRecord`. Since 0.3.25.
         plugin_id:
           type: string
         registered_at:
