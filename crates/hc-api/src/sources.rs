@@ -500,6 +500,23 @@ fn kind_of(url: &str) -> &'static str {
     }
 }
 
+/// What an admin is told before adding a source. homeCore's own community
+/// list is hosted by homeCore, so "does not run it" would be untrue there:
+/// what holds is that nobody reviewed what authors list on it.
+fn preview_statement(kind: &str, name: &str) -> String {
+    if kind == "community" {
+        format!(
+            "homeCore hosts {name} but does not review, test or vouch for what authors list \
+             on it. Add it only if you will check each plugin before you install it."
+        )
+    } else {
+        format!(
+            "homeCore does not run {name} and has not looked at what is in it. Add it only if \
+             you trust who runs it."
+        )
+    }
+}
+
 /// The name a source is shown by: its own, unless that borrows homeCore's
 /// and it is not homeCore's source; then its host.
 fn shown_name(name: &str, url: &str) -> String {
@@ -1649,10 +1666,7 @@ impl Sources {
             fingerprint: fp,
             plugins: index.plugins.len(),
             skipped: index.skipped.len(),
-            statement: format!(
-                "homeCore does not run {name} and has not looked at what is in it. Add it only \
-                 if you trust who runs it."
-            ),
+            statement: preview_statement(kind_of(&url), &name),
             name,
             url,
             key,

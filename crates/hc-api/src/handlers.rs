@@ -6696,6 +6696,21 @@ pub async fn install_plugin(
                     .into_response();
             }
         };
+        // Where a package from another source came from is worth a line of
+        // its own: it is the one install homeCore did not build or review.
+        tracing::info!(
+            plugin_id = %id,
+            source = %source_id,
+            url = %on_core.url,
+            sha256 = %on_core.sha256,
+            bytes = on_core.size,
+            "Downloaded {id} {}, listed by {}, from {} ({} bytes): its sha256 matches the list \
+             the source signed. Unpacking it next",
+            found.version.version,
+            found.source_name,
+            on_core.url,
+            on_core.size
+        );
         let p = f.path().to_string_lossy().into_owned();
         _download_guard = Some(f);
         origin = found.origin.clone();

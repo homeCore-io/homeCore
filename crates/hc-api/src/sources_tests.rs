@@ -733,6 +733,11 @@ async fn a_source_is_added_by_confirming_its_key() {
     );
     assert_eq!(p.rules, "https://source.example.net/rules");
     assert!(p.statement.contains("has not looked at what is in it"));
+    // homeCore's own community list is hosted by homeCore: it is not said
+    // to be run by someone else, only that nobody reviewed what is on it.
+    let ours = preview_statement("community", "homeCore community plugins");
+    assert!(!ours.contains("does not run"), "{ours}");
+    assert!(ours.contains("does not review"), "{ours}");
     // Looking adds nothing.
     assert!(sources.is_empty());
 
