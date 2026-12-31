@@ -396,6 +396,9 @@ async fn a_placed_plugins_config_is_cores_file_redacted_and_written_in_place() {
                 engines: Vec::new(),
                 topics: Vec::new(),
                 contained: false,
+                source: String::new(),
+                publisher: String::new(),
+                asks: None,
             })
             .unwrap();
     })

@@ -42,6 +42,15 @@ pub struct Desired {
     /// short environment. Absent from cores before containment: then not.
     #[serde(default)]
     pub contained: bool,
+    /// From a store, not homeCore's own registry. Its package is then
+    /// unpacked strictly, it runs only on the interpreter named here, and it
+    /// gets what `asks` lists and no more.
+    #[serde(default)]
+    pub store: bool,
+    /// What homeCore says it may have beyond its own folder, from the
+    /// store's signed index. None: what its package says (homeCore's own).
+    #[serde(default)]
+    pub asks: Option<hc_api_types::plugin_runtimes::PlacedAsks>,
 }
 
 impl Desired {
@@ -97,6 +106,8 @@ pub struct CoreClient {
     /// Set once a homeCore too old to take install progress has said so, so
     /// it is asked once and not at every step.
     no_progress: std::sync::atomic::AtomicBool,
+    /// Set once a homeCore too old to take containment reports has said so.
+    no_containment: std::sync::atomic::AtomicBool,
 }
 
 impl CoreClient {
@@ -112,6 +123,7 @@ impl CoreClient {
             runtime_id: runtime_id.into(),
             secret: secret.into(),
             no_progress: std::sync::atomic::AtomicBool::new(false),
+            no_containment: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -162,6 +174,60 @@ impl CoreClient {
                 self.base_url
             ),
             (status, None) => bail!("homeCore answered {status}"),
+        }
+    }
+
+    /// Tell homeCore how each hosted plugin runs: contained with what in
+    /// force, not contained, or not started because it could not be. Sent
+    /// whole. False when homeCore did not take it, to send again.
+    pub async fn containment(
+        &self,
+        said: &hc_api_types::plugin_runtimes::ContainmentReports,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.no_containment.load(Ordering::Relaxed) {
+            return true;
+        }
+        let url = format!(
+            "{}/api/v1/plugin-runtimes/{}/containment",
+            self.base_url, self.runtime_id
+        );
+        let sent = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.secret)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(said)
+            .send()
+            .await;
+        match sent {
+            Ok(r) if r.status().is_success() => true,
+            Ok(r) if matches!(r.status().as_u16(), 404 | 405) => {
+                self.no_containment.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    "homeCore did not take how the plugins here are contained ({}): it is older \
+                     than plugin stores, or no longer knows this runtime. Plugins run as placed all the same; it is not told \
+                     again until this runtime restarts",
+                    r.status()
+                );
+                true
+            }
+            Ok(r) => {
+                tracing::warn!(
+                    "homeCore answered {} to how the plugins here are contained; it is told \
+                     again at the next check-in",
+                    r.status()
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Could not tell homeCore how the plugins here are contained: {}. It is told \
+                     again at the next check-in",
+                    e.without_url()
+                );
+                false
+            }
         }
     }
 

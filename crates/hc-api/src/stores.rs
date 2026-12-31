@@ -637,6 +637,68 @@ pub fn parse_index(bytes: &[u8], policy: Policy, from: &str) -> Result<StoreInde
     Ok(out)
 }
 
+/// Whether one listed package says plainly where it runs. A native one
+/// names a computer and nothing else. One for a plugin runtime names the
+/// runtime kind, Linux, and an ABI of an interpreter series and a platform
+/// (`node24-glibc_2_28`, `cp313-manylinux_2_28`): the series is how homeCore
+/// chooses one of its own interpreters, so a build that names none can never
+/// run and is refused here and not at install.
+fn check_build(a: &ArtifactRef) -> Result<(), String> {
+    use hc_api_types::plugin_runtimes::{platform_of, series_of, valid_kind};
+    if a.is_native() {
+        if !a.abi.is_empty() {
+            return Err(format!(
+                "a package homeCore runs itself names an ABI ({}); only one for a plugin \
+                 runtime does",
+                a.abi
+            ));
+        }
+        if !a.engines.is_empty() {
+            return Err(
+                "a package homeCore runs itself lists engines; only one for a plugin \
+                 runtime does"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    if !valid_kind(&a.runtime) {
+        return Err(format!(
+            "a package's runtime {:?} is not a runtime kind (lowercase letters and digits)",
+            clean(&a.runtime, 16)
+        ));
+    }
+    if a.os != "linux" {
+        return Err(format!(
+            "a package for the {} runtime is for {}; plugin runtimes are Linux",
+            a.runtime, a.os
+        ));
+    }
+    let named = series_of(&a.abi).filter(|s| s.len() <= 24);
+    let platform = platform_of(&a.abi);
+    if named.is_none() || platform.is_empty() || platform.contains('-') {
+        return Err(format!(
+            "a package for the {} runtime has the ABI {:?}, which is not an interpreter series \
+             and a platform (node24-glibc_2_28, cp313-manylinux_2_28)",
+            a.runtime,
+            clean(&a.abi, 64)
+        ));
+    }
+    if a.engines.len() > 4 {
+        return Err("a package lists more than 4 engines".into());
+    }
+    for e in &a.engines {
+        if !valid_kind(&e.kind)
+            || e.kind.len() > 32
+            || !token_ok(&e.series, 16)
+            || e.series.is_empty()
+        {
+            return Err("a package's engines are not each a kind and a series".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_plugin(
     mut plugin: RegistryPlugin,
     x: PluginExtras,
@@ -707,7 +769,14 @@ fn check_plugin(
                 ));
             }
         }
+        let mut builds: HashSet<(&str, &str, &str, &str)> = HashSet::new();
         for a in &v.artifacts {
+            if !builds.insert((&a.runtime, &a.abi, &a.os, &a.arch)) {
+                return Err(at(format!(
+                    "it lists two packages for the same place ({} {} {} {})",
+                    a.runtime, a.abi, a.os, a.arch
+                )));
+            }
             if !token_ok(&a.os, 16)
                 || !token_ok(&a.arch, 16)
                 || !token_ok(&a.runtime, 16)
@@ -715,6 +784,9 @@ fn check_plugin(
                 || !token_ok(&a.key_id, 64)
             {
                 return Err(at("a package's platform is not plain names".into()));
+            }
+            if let Err(why) = check_build(a) {
+                return Err(at(why));
             }
             check_url(&a.url, policy, Some(hosts))
                 .map_err(|e| at(format!("a package's address is refused: {e}")))?;
@@ -978,8 +1050,101 @@ struct Inner {
     live: HashMap<String, Live>,
     /// The ids homeCore's own registry listed when last read.
     official_ids: Option<HashSet<String>>,
+    /// The interpreters and engines homeCore's own registry listed when last
+    /// read: the only ones a plugin runtime is ever given, for a store's
+    /// plugin as for homeCore's own.
+    managed: Option<Arc<Managed>>,
+    /// Packages downloaded and checked while an admin installed them onto a
+    /// runtime, by sha256, so the runtime is handed those same bytes.
+    checked: HashMap<String, (Arc<tempfile::NamedTempFile>, std::time::Instant)>,
     /// The notices last put on installed plugins, to log each once.
     noted: HashMap<String, Vec<String>>,
+}
+
+/// An installed plugin, as a store's notices need it: wherever it runs.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub id: String,
+    /// `store:<id>` for one from a store.
+    pub source: String,
+    pub package: String,
+    pub version: String,
+}
+
+/// What homeCore's own registry has for plugin runtimes.
+#[derive(Debug)]
+pub struct Managed {
+    /// homeCore's own index with its plugins left out: the interpreters and
+    /// the engines, and the code that chooses among them.
+    pub index: RegistryIndex,
+}
+
+impl Managed {
+    /// Whether homeCore has an interpreter a build could run on.
+    fn has_interpreter(&self, a: &ArtifactRef) -> bool {
+        hc_api_types::plugin_runtimes::series_of(&a.abi).is_some_and(|series| {
+            self.index
+                .newest_interpreter(&a.runtime, series, &a.arch)
+                .is_some()
+        })
+    }
+}
+
+/// How long a package checked at install is kept for its runtime to fetch.
+const CHECKED_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Where one version of a store's plugin can run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Runs {
+    /// On homeCore's own computer.
+    pub native: bool,
+    /// On a plugin runtime of one of these kinds, each with a build homeCore
+    /// has an interpreter for.
+    pub runtimes: Vec<RunsOn>,
+}
+
+/// One build for a plugin runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunsOn {
+    /// The runtime kind: `node`, `python`.
+    pub kind: String,
+    /// The interpreter series it was built for: `node24`, `cp313`.
+    pub series: String,
+    /// The platform a runtime must provide: `glibc_2_28`.
+    pub platform: String,
+    pub arch: String,
+    /// The engines it runs beside itself, each as `kind series`.
+    pub engines: Vec<String>,
+}
+
+/// Where `v` can run. With `managed` unknown (homeCore's own registry not
+/// read yet) every well-formed runtime build counts.
+pub fn runs(v: &PluginVersion, managed: Option<&Managed>) -> Runs {
+    use hc_api_types::plugin_runtimes::{platform_of, series_of};
+    Runs {
+        native: v
+            .artifact_for(std::env::consts::OS, std::env::consts::ARCH)
+            .is_some(),
+        runtimes: v
+            .artifacts
+            .iter()
+            .filter(|a| !a.is_native())
+            .filter(|a| managed.is_none_or(|m| m.has_interpreter(a)))
+            .filter_map(|a| {
+                Some(RunsOn {
+                    kind: a.runtime.clone(),
+                    series: series_of(&a.abi)?.to_string(),
+                    platform: platform_of(&a.abi).to_string(),
+                    arch: a.arch.clone(),
+                    engines: a
+                        .engines
+                        .iter()
+                        .map(|e| format!("{} {}", e.kind, e.series))
+                        .collect(),
+                })
+            })
+            .collect(),
+    }
 }
 
 /// What a store's address gave, before anything is added.
@@ -1012,12 +1177,59 @@ pub struct Preview {
 pub struct Resolved {
     pub store_id: String,
     pub store_name: String,
+    /// `community` or `other`.
+    pub store_kind: &'static str,
+    /// The plugin's name, for messages.
+    pub name: String,
     pub version: PluginVersion,
-    pub artifact: ArtifactRef,
+    /// The package homeCore itself runs on this computer, when the version
+    /// has one.
+    pub native: Option<ArtifactRef>,
+    /// Where the version can run.
+    pub runs: Runs,
+    /// homeCore's own interpreters and engines, as last read. A store's
+    /// plugin is given one of these and never one a store names.
+    pub managed: Option<Arc<Managed>>,
     pub origin: InstallOrigin,
     pub single: bool,
     pub asks: ListedAsks,
+    /// The MQTT topic branches outside `homecore/` its listing says it owns.
+    pub topics: Vec<String>,
+    /// `open` or `closed`: whether its code can be read.
+    pub code: String,
+    pub license: String,
+    pub repo: String,
     pub client: Arc<RegistryClient>,
+}
+
+impl Resolved {
+    /// The answer to an install that did not send `accept_risk`: what the
+    /// person installing is to be shown and agree to. `on` is the plugin
+    /// runtime it would run on, when not homeCore's own computer.
+    pub fn risk_not_accepted(&self, plugin_id: &str, on: Option<&str>) -> Problem {
+        let mut problem = Problem::new(
+            409,
+            "risk_not_accepted",
+            "Installing a plugin that is not from homeCore's own store needs accept_risk: true.",
+            "Show the person installing it the statement, and send accept_risk: true when \
+             they agree",
+        );
+        problem.risk = Some(json!({
+            "statement": risk_statement(&self.name, &self.store_name, &self.asks, on),
+            "store": { "id": self.store_id, "name": self.store_name, "kind": self.store_kind },
+            "plugin": plugin_id,
+            "version": self.version.version,
+            "publisher": self.origin.publisher,
+            "source": self.code,
+            "license": self.license,
+            "repo": self.repo,
+            "asks": self.asks,
+            "contained": true,
+            "network": true,
+            "runs_on": on,
+        }));
+        problem
+    }
 }
 
 /// The stores of this homeCore.
@@ -1798,10 +2010,148 @@ impl Stores {
         }
     }
 
-    /// Remember the ids homeCore's own registry lists.
+    /// Remember the ids homeCore's own registry lists, and the interpreters
+    /// and engines it has for plugin runtimes.
     pub fn note_official(&self, official: &RegistryIndex) {
-        self.inner.lock().unwrap().official_ids =
-            Some(official.plugins.iter().map(|p| p.id.clone()).collect());
+        let mut inner = self.inner.lock().unwrap();
+        inner.official_ids = Some(official.plugins.iter().map(|p| p.id.clone()).collect());
+        inner.managed = Some(Arc::new(Managed {
+            index: RegistryIndex {
+                schema: official.schema.clone(),
+                plugins: Vec::new(),
+                interpreters: official.interpreters.clone(),
+                engines: official.engines.clone(),
+            },
+        }));
+    }
+
+    /// Keep a package that was downloaded and checked for a runtime, until
+    /// the runtime asks for it.
+    pub fn keep_checked(&self, sha256: &str, file: tempfile::NamedTempFile) {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .checked
+            .retain(|_, (_, at)| at.elapsed() < CHECKED_FOR);
+        inner.checked.insert(
+            sha256.to_ascii_lowercase(),
+            (Arc::new(file), std::time::Instant::now()),
+        );
+    }
+
+    /// Forget every kept package, as time does.
+    #[cfg(test)]
+    pub(crate) fn drop_checked(&self) {
+        self.inner.lock().unwrap().checked.clear();
+    }
+
+    /// A package kept by [`Self::keep_checked`], if it is still here.
+    pub fn checked(&self, sha256: &str) -> Option<Arc<tempfile::NamedTempFile>> {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .checked
+            .retain(|_, (_, at)| at.elapsed() < CHECKED_FOR);
+        inner
+            .checked
+            .get(&sha256.to_ascii_lowercase())
+            .map(|(f, _)| f.clone())
+    }
+
+    /// The package of a plugin placed on a runtime from a store, to hand to
+    /// that runtime: found again in the store's signed index as it is now,
+    /// by the sha256 it was placed with. Refused when the store is gone or
+    /// off, or no longer lists that package, or has withdrawn it: a runtime
+    /// is never handed what its store no longer stands behind.
+    pub async fn placed_package(
+        &self,
+        source: &str,
+        package: &str,
+        version: &str,
+        sha256: &str,
+    ) -> Result<(Arc<RegistryClient>, ArtifactRef, ListedAsks), Problem> {
+        let gone = |why: String| {
+            Problem::new(
+                409,
+                STORE_GONE,
+                why,
+                "What already runs keeps running. Add or turn on the store in Settings, \
+                 Plugins, Stores, or remove the plugin",
+            )
+        };
+        let Some(store_id) = store_of(source) else {
+            return Err(gone(format!("{package} is not from a store.")));
+        };
+        let Some(rec) = self.record(store_id) else {
+            return Err(gone(format!(
+                "The store {package} came from ({store_id}) was removed from homeCore, so its \
+                 package is not handed to a runtime."
+            )));
+        };
+        if !rec.enabled {
+            return Err(gone(format!(
+                "{} is turned off, so the package of {package} is not handed to a runtime.",
+                rec.name
+            )));
+        }
+        let have = |me: &Self| {
+            let inner = me.inner.lock().unwrap();
+            inner
+                .live
+                .get(store_id)
+                .and_then(|l| l.index.clone().map(|i| (i, l.client.clone())))
+        };
+        let (idx, client) = match have(self) {
+            Some(x) => x,
+            None => {
+                self.refresh(store_id, false).await?;
+                have(self).ok_or_else(|| not_found(store_id))?
+            }
+        };
+        let Some(p) = idx.plugin(package) else {
+            return Err(Problem::new(
+                409,
+                "not_listed",
+                format!(
+                    "{} no longer lists {package}, so its package is not handed to a runtime.",
+                    rec.name
+                ),
+                "What already runs keeps running. Remove the plugin, or ask the store",
+            ));
+        };
+        if p.withdrawn.is_some() || p.withdrawn_versions.contains_key(version) {
+            return Err(Problem::new(
+                409,
+                WITHDRAWN,
+                format!(
+                    "{} withdrew {} {version}, so it is not installed anew on a runtime.",
+                    rec.name, p.plugin.name
+                ),
+                "What already runs keeps running. Update it if the Catalog has a newer \
+                 version, or remove it",
+            ));
+        }
+        let art = p
+            .plugin
+            .version(version)
+            .and_then(|v| {
+                v.artifacts
+                    .iter()
+                    .find(|a| !a.is_native() && a.sha256.eq_ignore_ascii_case(sha256))
+                    .map(|a| (a.clone(), v.asks.clone().unwrap_or_default()))
+            })
+            .ok_or_else(|| {
+                Problem::new(
+                    409,
+                    "not_listed",
+                    format!(
+                        "{} no longer lists the package {package} {version} was installed \
+                         from (sha256 {}), so it is not handed to a runtime.",
+                        rec.name,
+                        clean(sha256, 64)
+                    ),
+                    "Update the plugin from the Catalog, or remove it",
+                )
+            })?;
+        Ok((client, art.0, art.1))
     }
 
     /// Every plugin the stores offer on this computer, in the order the
@@ -1846,20 +2196,13 @@ impl Stores {
                     continue;
                 }
                 first.insert(id.clone(), rec.name.clone());
-                let installable = installable(p);
+                let managed = inner.managed.as_deref();
+                let installable = installable(p, managed);
                 if installable.is_empty() && p.withdrawn.is_none() {
-                    hidden.push(hide(
-                        "no_build",
-                        format!(
-                            "{} has no version for this computer ({} {})",
-                            p.plugin.name,
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
-                        ),
-                    ));
+                    hidden.push(hide("no_build", no_build_reason(p)));
                     continue;
                 }
-                entries.push(entry(rec, p, &installable, core));
+                entries.push(entry(rec, p, &installable, core, managed));
             }
         }
         (entries, hidden)
@@ -1919,7 +2262,6 @@ impl Stores {
         plugin_id: &str,
         version: Option<&str>,
         core: &str,
-        accept_risk: bool,
     ) -> Result<Resolved, Problem> {
         let rec = self.record(store_id).ok_or_else(|| not_found(store_id))?;
         if !rec.enabled {
@@ -1937,7 +2279,7 @@ impl Stores {
             p.message = format!("Nothing was installed. {}", p.message);
             p
         })?;
-        let (idx, client, official, earlier) = {
+        let (idx, client, official, earlier, managed) = {
             let inner = self.inner.lock().unwrap();
             let live = inner
                 .live
@@ -1965,6 +2307,7 @@ impl Stores {
                     .as_ref()
                     .is_some_and(|o| o.contains(plugin_id)),
                 earlier,
+                inner.managed.clone(),
             )
         };
         let Some(p) = idx.plugin(plugin_id) else {
@@ -2037,7 +2380,7 @@ impl Stores {
                 "It is not installed. Install another version",
             ));
         }
-        let offered = installable(p);
+        let offered = installable(p, managed.as_deref());
         let pv = match version {
             Some(v) => match offered.iter().find(|pv| pv.version == v) {
                 Some(pv) => (*pv).clone(),
@@ -2046,20 +2389,26 @@ impl Stores {
                         (
                             "no_build",
                             format!(
-                                "has no package for this computer ({} {})",
-                                std::env::consts::OS,
-                                std::env::consts::ARCH
+                                "Version {v} of {} in {} cannot be installed here: {}.",
+                                p.plugin.name,
+                                rec.name,
+                                no_build_reason(p)
                             ),
                         )
                     } else {
-                        ("not_listed", "is not listed".to_string())
+                        (
+                            "not_listed",
+                            format!(
+                                "Version {v} of {} is not listed in {}.",
+                                p.plugin.name, rec.name
+                            ),
+                        )
                     };
                     return Err(Problem::new(
                         422,
                         code,
-                        format!("Version {v} of {} {why} in {}.", p.plugin.name, rec.name),
-                        "Install a version the Catalog offers. A store's plugin runs on \
-                         homeCore's own computer, not on a plugin runtime",
+                        why,
+                        "Install a version the Catalog offers",
                     ));
                 }
             },
@@ -2085,15 +2434,8 @@ impl Stores {
                             return Err(Problem::new(
                                 422,
                                 "no_build",
-                                format!(
-                                    "{} has no version for this computer ({} {}) in {}.",
-                                    p.plugin.name,
-                                    std::env::consts::OS,
-                                    std::env::consts::ARCH,
-                                    rec.name
-                                ),
-                                "Ask its author for one. A store's plugin runs on homeCore's \
-                                 own computer, not on a plugin runtime",
+                                format!("{} in {}.", no_build_reason(p), rec.name),
+                                "Ask its author for one",
                             ))
                         }
                     },
@@ -2111,49 +2453,14 @@ impl Stores {
                 "Update homeCore first, or install an older version",
             ));
         }
-        let Some(artifact) = pv
-            .artifact_for(std::env::consts::OS, std::env::consts::ARCH)
-            .cloned()
-        else {
-            return Err(Problem::new(
-                422,
-                "no_build",
-                format!(
-                    "{} {} has no package for this computer.",
-                    p.plugin.name, pv.version
-                ),
-                "Ask its author for one",
-            ));
-        };
         // What the index does not say it asks for, it does not get.
         let asks = pv.asks.clone().unwrap_or_default();
         let publisher = pin(&rec.id, &p.publisher);
-        if !accept_risk {
-            let mut problem = Problem::new(
-                409,
-                "risk_not_accepted",
-                "Installing a plugin that is not from homeCore's own store needs accept_risk: true.",
-                "Show the person installing it the statement, and send accept_risk: true when \
-                 they agree",
-            );
-            problem.risk = Some(json!({
-                "statement": risk_statement(&p.plugin.name, &rec.name, &asks),
-                "store": { "id": rec.id, "name": rec.name, "kind": kind_of(&rec.url) },
-                "plugin": p.plugin.id,
-                "version": pv.version,
-                "publisher": publisher,
-                "source": p.source,
-                "license": p.license,
-                "repo": p.repo,
-                "asks": asks,
-                "contained": true,
-                "network": true,
-            }));
-            return Err(problem);
-        }
         Ok(Resolved {
             store_id: rec.id.clone(),
             store_name: rec.name.clone(),
+            store_kind: kind_of(&rec.url),
+            name: p.plugin.name.clone(),
             origin: InstallOrigin {
                 source: source_of(&rec.id),
                 publisher,
@@ -2161,8 +2468,16 @@ impl Stores {
                 listed_asks: Some(asks.clone()),
             },
             single: p.plugin.single_instance,
+            topics: p.plugin.topics.clone(),
+            code: p.source.clone(),
+            license: p.license.clone(),
+            repo: p.repo.clone(),
             asks,
-            artifact,
+            native: pv
+                .artifact_for(std::env::consts::OS, std::env::consts::ARCH)
+                .cloned(),
+            runs: runs(&pv, managed.as_deref()),
+            managed,
             version: pv,
             client,
         })
@@ -2170,11 +2485,9 @@ impl Stores {
 
     /// What to say on each installed plugin that came from a store: that it
     /// was withdrawn, or that its store is gone. By plugin id.
-    pub fn plugin_notices(
-        &self,
-        records: &[crate::managed_plugins::ManagedRecord],
-    ) -> HashMap<String, Vec<PluginNotice>> {
+    pub fn plugin_notices(&self, records: &[Held]) -> HashMap<String, Vec<PluginNotice>> {
         let mut inner = self.inner.lock().unwrap();
+        let managed = inner.managed.clone();
         let mut out: HashMap<String, Vec<PluginNotice>> = HashMap::new();
         for r in records {
             let Some(store_id) = store_of(&r.source) else {
@@ -2210,7 +2523,7 @@ impl Stores {
                     .live
                     .get(store_id)
                     .and_then(|l| l.index.as_ref())
-                    .and_then(|idx| idx.plugin(r.package()))
+                    .and_then(|idx| idx.plugin(&r.package))
                     .and_then(|p| {
                         let said = |w: &Withdrawn| {
                             let on = if w.date.is_empty() {
@@ -2247,7 +2560,9 @@ impl Stores {
                                         said(w)
                                     ),
                                 )
-                                .with_remedy(withdrawn_version_remedy(p, &r.version))
+                                .with_remedy(
+                                    withdrawn_version_remedy(p, &r.version, managed.as_deref()),
+                                )
                             })
                         }
                     }),
@@ -2351,9 +2666,9 @@ fn kept_list(stores_file: &Path, rec: &StoreRecord, policy: Policy) -> Option<St
 
 /// What to do about an installed version its store withdrew: the version to
 /// move to, named, when the store still lists one this computer can run.
-fn withdrawn_version_remedy(p: &StorePlugin, installed: &str) -> String {
+fn withdrawn_version_remedy(p: &StorePlugin, installed: &str, managed: Option<&Managed>) -> String {
     use crate::registry::compare_versions;
-    let best = installable(p)
+    let best = installable(p, managed)
         .into_iter()
         .max_by(|a, b| compare_versions(&a.version, &b.version));
     let next = match best {
@@ -2372,9 +2687,10 @@ fn withdrawn_version_remedy(p: &StorePlugin, installed: &str) -> String {
     format!("homeCore has not stopped or removed it. {next}")
 }
 
-/// The versions of a store's plugin this computer can install: not
-/// withdrawn, with a package homeCore itself can run here.
-fn installable(p: &StorePlugin) -> Vec<&PluginVersion> {
+/// The versions of a store's plugin that can be installed here: not
+/// withdrawn, with a package homeCore itself can run on this computer or one
+/// for a plugin runtime that homeCore has an interpreter for.
+fn installable<'a>(p: &'a StorePlugin, managed: Option<&Managed>) -> Vec<&'a PluginVersion> {
     if p.withdrawn.is_some() {
         return Vec::new();
     }
@@ -2383,14 +2699,40 @@ fn installable(p: &StorePlugin) -> Vec<&PluginVersion> {
         .iter()
         .filter(|v| !p.withdrawn_versions.contains_key(&v.version))
         .filter(|v| {
-            v.artifact_for(std::env::consts::OS, std::env::consts::ARCH)
-                .is_some()
+            let r = runs(v, managed);
+            r.native || !r.runtimes.is_empty()
         })
         .collect()
 }
 
+/// Why a store's plugin has nothing that can be installed here, in words.
+fn no_build_reason(p: &StorePlugin) -> String {
+    let mut kinds: Vec<&str> = p
+        .plugin
+        .versions
+        .iter()
+        .flat_map(|v| v.runtime_kinds())
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    if kinds.is_empty() {
+        format!(
+            "{} has no version for this computer ({here}), and none for a plugin runtime",
+            p.plugin.name
+        )
+    } else {
+        format!(
+            "{} has no version for this computer ({here}), and its builds for the {} runtime \
+             are for an interpreter homeCore does not have",
+            p.plugin.name,
+            kinds.join(" and ")
+        )
+    }
+}
+
 /// What the person installing a store's plugin is told, and agrees to.
-pub fn risk_statement(plugin: &str, store: &str, asks: &ListedAsks) -> String {
+pub fn risk_statement(plugin: &str, store: &str, asks: &ListedAsks, on: Option<&str>) -> String {
     let mut more: Vec<String> = asks.listen.iter().map(|p| format!("port {p}")).collect();
     more.extend(asks.devices.iter().cloned());
     let asked = if more.is_empty() {
@@ -2398,20 +2740,49 @@ pub fn risk_statement(plugin: &str, store: &str, asks: &ListedAsks) -> String {
     } else {
         format!("It also asks for: {}.", more.join(", "))
     };
+    let kept = match on {
+        None => "homeCore keeps it to its own folder, so it cannot read homeCore's settings, \
+                 your passwords or other plugins."
+            .to_string(),
+        Some(runtime) => format!(
+            "It runs on the plugin runtime {runtime}, which keeps it to its own folder there, \
+             so it cannot read the runtime's key to homeCore or the other plugins on it."
+        ),
+    };
     format!(
-        "{plugin} comes from {store}. It is not made or reviewed by homeCore. homeCore keeps it \
-         to its own folder, so it cannot read homeCore's settings, your passwords or other \
-         plugins. It can reach your network and the internet. {asked}"
+        "{plugin} comes from {store}. It is not made or reviewed by homeCore. {kept} It can \
+         reach your network and the internet. {asked}"
     )
 }
 
 /// A store's plugin as the Catalog is given it.
-fn entry(rec: &StoreRecord, p: &StorePlugin, installable: &[&PluginVersion], core: &str) -> Value {
+fn entry(
+    rec: &StoreRecord,
+    p: &StorePlugin,
+    installable: &[&PluginVersion],
+    core: &str,
+    managed: Option<&Managed>,
+) -> Value {
     let mut listed = p.plugin.clone();
     listed.versions = installable.iter().map(|v| (*v).clone()).collect();
+    // Only what can run here is listed: the package for this computer, and
+    // builds for an interpreter homeCore has. A client matches these against
+    // the runtimes, and a package for another computer would read as "runs
+    // on homeCore itself".
+    for v in &mut listed.versions {
+        v.artifacts.retain(|a| {
+            if a.is_native() {
+                a.os == std::env::consts::OS && a.arch == std::env::consts::ARCH
+            } else {
+                managed.is_none_or(|m| m.has_interpreter(a))
+            }
+        });
+    }
     let newest = listed.latest_for(core).or_else(|| listed.latest());
     let asks = newest.and_then(|v| v.asks.clone()).unwrap_or_default();
+    let where_it_runs = newest.map(|v| runs(v, managed)).unwrap_or_default();
     let mut e = json!(listed);
+    e["runs"] = json!(where_it_runs);
     e["store"] = json!({ "id": rec.id, "name": rec.name, "kind": kind_of(&rec.url) });
     e["reviewed"] = json!(false);
     e["publisher"] = json!(pin(&rec.id, &p.publisher));
@@ -2602,7 +2973,33 @@ pub async fn apply_notices(s: &crate::AppState) {
     let (Some(stores), Some(mp)) = (&s.stores, &s.managed_plugins) else {
         return;
     };
-    let mut notices = stores.plugin_notices(&mp.records());
+    // Installed here by homeCore, and placed on a plugin runtime: a store's
+    // word on a plugin holds wherever it runs.
+    let mut held: Vec<Held> = mp
+        .records()
+        .into_iter()
+        .map(|r| Held {
+            package: r.package().to_string(),
+            id: r.id,
+            source: r.source,
+            version: r.version,
+        })
+        .collect();
+    match s.store.plugin_runtimes().all_placements() {
+        Ok(placed) => held.extend(placed.into_iter().map(|p| Held {
+            package: p.package().to_string(),
+            id: p.plugin_id,
+            source: p.source,
+            version: p.version,
+        })),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "Could not read which plugins are placed on plugin runtimes ({e}), so a store's \
+             word on those (withdrawn, store removed) is not shown on them this time; it is \
+             read again at the next check"
+        ),
+    }
+    let mut notices = stores.plugin_notices(&held);
     let mut map = s.plugins.write().await;
     for (id, rec) in map.iter_mut() {
         rec.notices

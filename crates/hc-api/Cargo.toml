@@ -63,6 +63,11 @@ tower        = { version = "0.5", features = ["util"] }
 nix          = { version = "0.29", features = ["user", "fs"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 
+[features]
+# Compiles `test_support`: a homeCore with a store and plugin runtimes, for
+# other crates' end-to-end tests. Never on in a release build.
+test-support = []
+
 [dev-dependencies]
 # The backend hc-auth uses: RustCrypto's brings `rsa`, which has an open
 # timing advisory (Marvin) with no fixed release.

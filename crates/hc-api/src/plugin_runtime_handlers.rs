@@ -104,8 +104,26 @@ pub fn as_seen_placed(
     contained: &std::collections::HashSet<String>,
 ) -> crate::PluginRecord {
     let mut rec = as_seen(rec, hosted);
-    if contained.contains(&rec.plugin_id) {
-        rec.contained = true;
+    if !hosted.contains(&rec.plugin_id) {
+        return rec;
+    }
+    rec.contained = contained.contains(&rec.plugin_id);
+    // What is in force is what its runtime said, for a run under the rule
+    // as it is now: nothing until it has said so.
+    let said =
+        crate::store_runtime::report_of(&rec.plugin_id).filter(|r| r.contained == rec.contained);
+    rec.containment = said
+        .as_ref()
+        .and_then(|r| r.in_force)
+        .filter(|_| rec.contained)
+        .map(|f| crate::Containment {
+            files: f.files,
+            listening: f.listening,
+        });
+    rec.notices.retain(|n| n.code != crate::CANNOT_CONTAIN);
+    if let Some(why) = said.as_ref().and_then(|r| r.refused.as_deref()) {
+        rec.notices
+            .push(crate::store_runtime::cannot_contain_notice(why));
     }
     rec
 }
@@ -767,6 +785,7 @@ pub fn place_on_runtime(
     interpreter: Option<PlacedInterpreter>,
     engines: Vec<PlacedInterpreter>,
     topics: Vec<String>,
+    from: Option<&PlacedFrom>,
 ) -> anyhow::Result<()> {
     let ctx = state
         .plugin_install
@@ -792,8 +811,10 @@ pub fn place_on_runtime(
 
     // An update, or a move to another runtime, runs as it did before: an
     // admin's choice to contain it is not undone by either.
+    // A first placement from a store runs contained: it is not homeCore's own.
     let contained = match store(state).placement_of(plugin_id) {
-        Ok(before) => before.is_some_and(|p| p.contained),
+        Ok(Some(before)) => before.contained,
+        Ok(None) => from.is_some(),
         Err(e) => anyhow::bail!(
             "could not read whether {plugin_id} runs contained, so it was not placed: {e}"
         ),
@@ -826,9 +847,26 @@ pub fn place_on_runtime(
         engines,
         topics,
         contained,
+        source: from.map(|f| f.source.clone()).unwrap_or_default(),
+        publisher: from.map(|f| f.publisher.clone()).unwrap_or_default(),
+        asks: from.map(|f| f.asks.clone()),
     })?;
+    // What its runtime said of the run before no longer holds.
+    crate::store_runtime::forget(plugin_id);
     nudge_runtime(state, runtime_id);
     Ok(())
+}
+
+/// Where a placement came from, when that is a store and not homeCore's own
+/// registry.
+#[derive(Debug, Clone)]
+pub struct PlacedFrom {
+    /// `store:<id>`.
+    pub source: String,
+    /// `<store>:<publisher>`, as the store's signed index said.
+    pub publisher: String,
+    /// What that index said it asks for.
+    pub asks: hc_state::plugin_runtime_store::PlacedAsks,
 }
 
 /// A plugin placed on a runtime: core's own copy of its config
@@ -996,6 +1034,13 @@ pub async fn list_placements(
                 // Whether the runtime keeps it to its own folder. A runtime
                 // older than containment ignores the key and runs it as before.
                 "contained": p.contained,
+                // From a store: the runtime then unpacks it strictly, runs
+                // it only on the interpreter named here, and gives it what
+                // `asks` lists and no more, whatever its package says. A
+                // runtime older than stores ignores both keys; homeCore
+                // checks the package itself before it serves it.
+                "store": !p.source.is_empty(),
+                "asks": p.asks,
                 // What the runtime makes the plugin's environment from. The
                 // runtime fetches it from core, as it does the artifact.
                 "interpreter": p.interpreter.as_ref().map(|i| json!({
@@ -1133,6 +1178,9 @@ pub async fn get_placement_artifact(
     let Some(placement) = placement else {
         return err(StatusCode::NOT_FOUND, "no such placement on this runtime");
     };
+    if !placement.source.is_empty() {
+        return serve_store_package(&state, &rec, &placement).await;
+    }
 
     // Re-resolve rather than trusting the URL recorded at placement time: this
     // re-runs signature verification over the index, so a stored row can never
@@ -1239,6 +1287,218 @@ pub async fn get_placement_artifact(
         bytes,
     )
         .into_response()
+}
+
+/// Serve the package of a plugin placed from a store.
+///
+/// The same boundary as a package from homeCore's own registry, with the
+/// store in the registry's place: homeCore finds the package again in the
+/// store's signed index by the sha256 it was placed with, downloads it from
+/// a host that index allows, checks the sha256, and reads the package
+/// ([`crate::store_runtime::check_package`]) before a byte goes to the
+/// runtime. The runtime is given bytes and a sha256, never an address.
+async fn serve_store_package(
+    state: &AppState,
+    rec: &RuntimeRecord,
+    placement: &hc_state::plugin_runtime_store::PlacementRecord,
+) -> axum::response::Response {
+    let plugin_id = &placement.plugin_id;
+    let refuse = |code: StatusCode, why: String| {
+        tracing::warn!(
+            runtime_id = %rec.runtime_id, %plugin_id, version = %placement.version,
+            "Did not hand {plugin_id} {} to runtime {}: {why} The runtime asks again at its \
+             next check-in",
+            placement.version, rec.runtime_id
+        );
+        err(code, why)
+    };
+    let Some(stores) = state.stores.clone() else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "plugin stores are not set up on this homeCore.".into(),
+        );
+    };
+    // A runtime put back to an older image since the install gets nothing.
+    if let Some(why) = svc::too_old_for_stores(&rec.name, rec.host_version.as_deref()) {
+        return refuse(StatusCode::CONFLICT, format!("{why}."));
+    }
+    let (Some(arch), Some(interp)) = (rec.arch.as_deref(), placement.interpreter.as_ref()) else {
+        return refuse(
+            StatusCode::CONFLICT,
+            "the runtime has not said what it runs on, or the placement names no interpreter."
+                .into(),
+        );
+    };
+    let (client, art, asks) = match stores
+        .placed_package(
+            &placement.source,
+            placement.package(),
+            &placement.version,
+            &placement.sha256,
+        )
+        .await
+    {
+        Ok(found) => found,
+        Err(p) => return refuse(StatusCode::CONFLICT, format!("{} {}.", p.message, p.remedy)),
+    };
+    // The build placed is one for this runtime, on the interpreter placed.
+    if art.runtime != rec.kind
+        || art.arch != arch
+        || platform_of(&art.abi) != platform_of(&rec.abi)
+        || series_of(&art.abi) != Some(interp.abi.as_str())
+    {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "the package placed is for {} {} on {}, and this runtime is {} {} on {arch} \
+                 with {} {}. Install the plugin again from the Catalog.",
+                art.runtime, art.abi, art.arch, rec.kind, rec.abi, interp.kind, interp.version
+            ),
+        );
+    }
+    // What the admin's install downloaded and checked, when it is still
+    // here; else the same package, downloaded and checked again.
+    let file = match stores.checked(&art.sha256) {
+        Some(f) => f,
+        None => {
+            let counted = crate::install_progress::package_key(plugin_id);
+            let f = match client
+                .download_artifact_counted(&art, &|done, total| {
+                    crate::install_progress::downloading(&rec.runtime_id, &counted, done, total)
+                })
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    return refuse(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "its package could not be had from the store, or is not the one \
+                             the store's signed list names ({e:#})."
+                        ),
+                    )
+                }
+            };
+            let want = crate::store_runtime::Expect {
+                package: placement.package(),
+                version: &placement.version,
+                kind: &art.runtime,
+                abi: &art.abi,
+                arch: &art.arch,
+                asks: &asks,
+            };
+            if let Err(why) = crate::store_runtime::check_package(f.path(), &want) {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!("its package is refused: {why}."),
+                );
+            }
+            std::sync::Arc::new(f)
+        }
+    };
+    let bytes = match std::fs::read(file.path()) {
+        Ok(b) => b,
+        Err(e) => {
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the checked package could not be read ({e})."),
+            )
+        }
+    };
+    // The file was checked when it was written; this is what is sent.
+    if !crate::registry::sha256_hex(&bytes).eq_ignore_ascii_case(&placement.sha256) {
+        return refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the checked package changed on disk before it was sent.".into(),
+        );
+    }
+    tracing::info!(
+        runtime_id = %rec.runtime_id, %plugin_id, version = %placement.version,
+        source = %placement.source, bytes = bytes.len(),
+        "Served {plugin_id} {} from {} ({} bytes, checksum verified, package checked) to \
+         runtime {} to install",
+        placement.version, placement.source, bytes.len(), rec.runtime_id
+    );
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (
+                axum::http::HeaderName::from_static("x-hc-sha256"),
+                placement.sha256.clone(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+// ── POST /plugin-runtimes/{id}/containment ───────────────────────────────────
+
+/// A runtime saying how each plugin placed on it runs: contained with what
+/// in force, not contained, or not started because it could not be.
+///
+/// Kept in memory, shown on each plugin (`GET /plugins`), and sent whole by
+/// the runtime every time, so a homeCore that restarted is told again.
+pub async fn report_containment(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(said): Json<hc_api_types::plugin_runtimes::ContainmentReports>,
+) -> axum::response::Response {
+    if !feature_enabled(&state) {
+        return err(StatusCode::NOT_FOUND, "plugin runtimes are disabled");
+    }
+    let Some(rec) = authenticate_runtime(&state, &id, &headers) else {
+        return err(StatusCode::NOT_FOUND, "unknown runtime");
+    };
+    let placed: std::collections::HashSet<String> =
+        match store(&state).placements_for(&rec.runtime_id) {
+            Ok(list) => list.into_iter().map(|p| p.plugin_id).collect(),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
+        };
+    for r in &said.plugins {
+        if !placed.contains(&r.plugin_id) {
+            tracing::warn!(
+                runtime_id = %rec.runtime_id, plugin_id = %r.plugin_id,
+                "Runtime {} reported on {}, which is not placed on it; that is not kept. It \
+                 removes the plugin at its next check-in",
+                rec.runtime_id, r.plugin_id
+            );
+            continue;
+        }
+        let before = crate::store_runtime::report_of(&r.plugin_id);
+        if before.as_ref() == Some(r) {
+            continue;
+        }
+        match (&r.refused, r.in_force) {
+            (Some(why), _) => tracing::error!(
+                runtime_id = %rec.runtime_id, plugin_id = %r.plugin_id,
+                "Runtime {} did not start {}: it is to run contained (kept to its own folder) \
+                 and the runtime could not do that ({why}). It stays stopped and the runtime \
+                 tries again; an admin can turn its containment off (PATCH /plugins/{} with \
+                 contained=false)",
+                rec.runtime_id, r.plugin_id, r.plugin_id
+            ),
+            (None, Some(f)) => tracing::info!(
+                runtime_id = %rec.runtime_id, plugin_id = %r.plugin_id,
+                files = f.files, listening = f.listening,
+                "Runtime {} runs {} contained: files limited {}, listening limited {}",
+                rec.runtime_id, r.plugin_id, f.files, f.listening
+            ),
+            (None, None) => tracing::info!(
+                runtime_id = %rec.runtime_id, plugin_id = %r.plugin_id, contained = r.contained,
+                "Runtime {} says {} has no containment in force ({})",
+                rec.runtime_id, r.plugin_id,
+                if r.contained { "it has not started yet" } else { "it is set to run without" }
+            ),
+        }
+    }
+    crate::store_runtime::take_reports(&rec.runtime_id, &placed, said.plugins);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // ── POST /plugin-runtimes/{id}/progress ──────────────────────────────────────
@@ -1932,6 +2192,9 @@ mod interpreter_tests {
             engines: Vec::new(),
             topics: Vec::new(),
             contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
         }
     }
 

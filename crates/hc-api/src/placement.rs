@@ -291,6 +291,9 @@ mod tests {
             engines: Vec::new(),
             topics: Vec::new(),
             contained: false,
+            source: String::new(),
+            publisher: String::new(),
+            asks: None,
         }
     }
 

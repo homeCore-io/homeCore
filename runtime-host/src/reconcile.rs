@@ -96,9 +96,63 @@ pub struct Reconciler {
     on_cannot_contain: ContainReporter,
     /// Whether this machine can contain a process. Its own in tests.
     probe: fn() -> hc_sandbox::Support,
+    /// How each hosted plugin runs, for homeCore to be told.
+    states: Arc<ContainStates>,
 }
 
 type ContainReporter = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
+
+/// How each hosted plugin runs, for homeCore: what the supervisors and the
+/// reconciler last saw, sent whole whenever it changes.
+#[derive(Default)]
+pub struct ContainStates {
+    said: std::sync::Mutex<HashMap<String, hc_api_types::plugin_runtimes::ContainmentReport>>,
+    changed: tokio::sync::Notify,
+}
+
+impl ContainStates {
+    fn set(
+        &self,
+        plugin_id: &str,
+        contained: bool,
+        in_force: Option<(bool, bool)>,
+        refused: Option<&str>,
+    ) {
+        let report = hc_api_types::plugin_runtimes::ContainmentReport {
+            plugin_id: plugin_id.to_string(),
+            contained,
+            in_force: in_force.map(
+                |(files, listening)| hc_api_types::plugin_runtimes::InForce { files, listening },
+            ),
+            refused: refused.map(str::to_string),
+        };
+        let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        if said.get(plugin_id) != Some(&report) {
+            said.insert(plugin_id.to_string(), report);
+            self.changed.notify_one();
+        }
+    }
+
+    fn remove(&self, plugin_id: &str) {
+        let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        if said.remove(plugin_id).is_some() {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Everything, sorted by plugin id.
+    pub fn all(&self) -> hc_api_types::plugin_runtimes::ContainmentReports {
+        let said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plugins: Vec<_> = said.values().cloned().collect();
+        plugins.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+        hc_api_types::plugin_runtimes::ContainmentReports { plugins }
+    }
+
+    /// Resolves when something changed since this was last awaited.
+    pub async fn changed(&self) {
+        self.changed.notified().await
+    }
+}
 
 impl Reconciler {
     pub fn new(
@@ -117,6 +171,7 @@ impl Reconciler {
             restarts: RestartRequests::default(),
             on_cannot_contain: Arc::new(|_, _| {}),
             probe: hc_sandbox::probe,
+            states: Arc::default(),
         }
     }
 
@@ -183,8 +238,27 @@ impl Reconciler {
             policy,
             data_dir,
             probe: self.probe,
-            on_refused: self.on_cannot_contain.clone(),
+            on_refused: {
+                let (notice, states) = (self.on_cannot_contain.clone(), self.states.clone());
+                Arc::new(move |id, why| {
+                    notice(id, why);
+                    states.set(id, true, None, why);
+                })
+            },
+            on_applied: {
+                let states = self.states.clone();
+                Arc::new(move |id, files, listening| {
+                    states.set(id, true, Some((files, listening)), None)
+                })
+            },
         })
+    }
+
+    /// Share what is said of each plugin's containment with whoever tells
+    /// homeCore.
+    pub fn with_contain_states(mut self, states: Arc<ContainStates>) -> Self {
+        self.states = states;
+        self
     }
 
     pub fn with_broker(mut self, broker: BrokerHost) -> Self {
@@ -271,6 +345,7 @@ impl Reconciler {
             .collect();
         for id in departed {
             self.stop(&id).await;
+            self.states.remove(&id);
             if let Err(e) = remove_plugin_dir(&self.root, &id) {
                 tracing::warn!(plugin_id = %id, error = %e, "could not remove a departed plugin");
             }
@@ -348,7 +423,7 @@ impl Reconciler {
         // Install before stopping anything. A version that fails to install
         // should leave the old one running rather than replacing a working
         // plugin with nothing.
-        let installed = self.provision(d).await?;
+        let installed = held_to_asks(d, self.provision(d).await?);
         let argv = adapter::render(&self.adapter.launch, &installed.launch_vars())
             .with_context(|| format!("rendering the launch command for {}", d.plugin_id))?;
 
@@ -365,6 +440,8 @@ impl Reconciler {
         if contain.is_none() {
             (self.on_cannot_contain)(&d.plugin_id, None);
         }
+        // Nothing is in force until a run has started; its supervisor says.
+        self.states.set(&d.plugin_id, contain.is_some(), None, None);
         self.said(d, InstallStep::Starting, None).await;
         self.start(d, argv, installed.launch_env(), contain);
         self.said(d, InstallStep::Running, None).await;
@@ -422,6 +499,7 @@ impl Reconciler {
             }
         };
         self.said(d, InstallStep::Setup, None).await;
+        let asks = d.asks.clone().unwrap_or_default();
         install::install_target(
             &self.root,
             &self.adapter,
@@ -432,6 +510,10 @@ impl Reconciler {
                 key: &key,
                 interpreter: interpreter.as_deref(),
                 engines: &engines,
+                store: d.store.then_some(install::StoreRules {
+                    asks: &asks,
+                    probe: self.probe,
+                }),
             },
             &bytes,
             &d.config,
@@ -560,6 +642,18 @@ impl Reconciler {
     }
 }
 
+/// What a store's plugin may have beyond its own folder is what homeCore
+/// says, from the store's signed index, whatever its package says. One from
+/// homeCore's own registry says for itself.
+fn held_to_asks(d: &Desired, mut installed: Installed) -> Installed {
+    if d.store {
+        let asks = d.asks.clone().unwrap_or_default();
+        installed.listen = asks.listen;
+        installed.devices = asks.devices;
+    }
+    installed
+}
+
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -661,7 +755,44 @@ mod tests {
             interpreter: None,
             engines: Vec::new(),
             contained: false,
+            store: false,
+            asks: None,
         }
+    }
+
+    /// A package can say anything of itself. For a store's plugin the
+    /// runtime goes by what homeCore sent.
+    #[tokio::test]
+    async fn a_store_s_plugin_gets_what_homecore_lists_not_what_its_package_says() {
+        let root = tempfile::tempdir().unwrap();
+        preinstall(root.path(), "plugin.t", "0.1.0").await;
+        let on_disk = || {
+            let mut i = install::existing(root.path(), "plugin.t", "0.1.0").unwrap();
+            i.listen = vec![22];
+            i.devices = vec!["/dev/sda".into()];
+            i
+        };
+        let from_store = Desired {
+            store: true,
+            asks: Some(hc_api_types::plugin_runtimes::PlacedAsks {
+                listen: vec![8123],
+                devices: vec![],
+            }),
+            ..desired("plugin.t", "0.1.0", "a = 1")
+        };
+        let held = held_to_asks(&from_store, on_disk());
+        assert_eq!(held.listen, vec![8123]);
+        assert!(held.devices.is_empty());
+        // homeCore sent no list: it gets nothing beyond its folder.
+        let unlisted = Desired {
+            asks: None,
+            ..from_store
+        };
+        let held = held_to_asks(&unlisted, on_disk());
+        assert!(held.listen.is_empty() && held.devices.is_empty());
+        // homeCore's own says for itself, as before.
+        let own = held_to_asks(&desired("plugin.t", "0.1.0", "a = 1"), on_disk());
+        assert_eq!(own.listen, vec![22]);
     }
 
     fn contained(d: Desired) -> Desired {
@@ -1033,6 +1164,7 @@ mod tests {
                 key: &key,
                 interpreter: None,
                 engines: &[("zigbee2mqtt".to_string(), engine.clone())],
+                store: None,
             },
             &bytes,
             "a = 1",
@@ -1092,6 +1224,7 @@ mod tests {
                     &install::interpreter_dir(root.path(), "python", "3.13.17").unwrap(),
                 ),
                 engines: &[],
+                store: None,
             },
             &artifact("plugin.t", "0.1.0"),
             "a = 1",

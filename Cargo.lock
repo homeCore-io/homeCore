@@ -1881,11 +1881,12 @@ dependencies = [
 
 [[package]]
 name = "hc-runtime-host"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
  "chrono",
+ "hc-api",
  "hc-api-types",
  "hc-sandbox",
  "hex",
@@ -1901,6 +1902,7 @@ dependencies = [
  "toml 1.1.4+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zip",
  "zstd",
 ]
 

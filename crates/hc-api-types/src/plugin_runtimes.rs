@@ -250,6 +250,93 @@ pub struct InstallReport {
     pub error: Option<String>,
 }
 
+/// How one hosted plugin runs on its runtime, as the runtime itself says:
+/// homeCore shows it on the plugin, and never guesses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainmentReport {
+    pub plugin_id: String,
+    /// Whether homeCore told the runtime to run it contained.
+    pub contained: bool,
+    /// What is in force for the run that last started. None when it is not
+    /// contained, has not started, or could not be contained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_force: Option<InForce>,
+    /// Why it could not be contained, and so was not started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// What containment enforces for one run, on the runtime's kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InForce {
+    /// Files and folders are limited to the plugin's own.
+    pub files: bool,
+    /// Listening on TCP ports is limited to the ones it asks for.
+    pub listening: bool,
+}
+
+/// Every hosted plugin's [`ContainmentReport`], sent whole each time: a
+/// plugin not in it has nothing in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainmentReports {
+    #[serde(default)]
+    pub plugins: Vec<ContainmentReport>,
+}
+
+/// What a plugin from a store may have beyond its own folder on its runtime,
+/// as the store's signed index listed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedAsks {
+    #[serde(default)]
+    pub listen: Vec<u16>,
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+/// Whether an entry point is one a package from a store may name: a module
+/// (`hc_foo.main`) or a file in the package (`dist/index.js`), and never an
+/// option, an absolute path or a way out of the package.
+pub fn entrypoint_ok(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.len() <= 200
+        && entry
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+        && entry
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !entry.contains("..")
+        && !entry.contains("//")
+        && !entry.ends_with('/')
+}
+
+/// Whether a file a package carries is safe to unpack on a runtime: a link
+/// in a package from a store must point inside the package. `path` is the
+/// link's own place in the package and `target` what it points at.
+pub fn link_stays_inside(path: &std::path::Path, target: &std::path::Path) -> bool {
+    use std::path::Component;
+    if target.is_absolute() {
+        return false;
+    }
+    let mut depth: i64 = 0;
+    let parent = path.parent().unwrap_or(std::path::Path::new(""));
+    for c in parent.components().chain(target.components()) {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
 /// A runtime as the admin list shows it. Never carries the secret.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSummary {
@@ -303,6 +390,58 @@ mod tests {
             secret: "hc_sk_abc".into(),
             kind: "python".into(),
             abi: "manylinux_2_28".into(),
+        }
+    }
+
+    #[test]
+    fn an_entry_point_is_a_module_or_a_file_in_the_package() {
+        for ok in ["hc_foo.main", "index.js", "dist/main.mjs", "_x", "a-b/c.js"] {
+            assert!(entrypoint_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-c",
+            "--eval",
+            "/bin/sh",
+            "../x.js",
+            "a/../../x.js",
+            "a//b",
+            "a/",
+            "a b",
+            "a;b",
+            ".hidden",
+            "x\ny",
+        ] {
+            assert!(!entrypoint_ok(bad), "{bad}");
+        }
+        assert!(!entrypoint_ok(&"a".repeat(201)));
+    }
+
+    #[test]
+    fn a_link_in_a_package_points_inside_it() {
+        use std::path::Path;
+        let inside = [
+            ("app/node_modules/.bin/tool", "../tool/cli.js"),
+            ("app/a", "b"),
+            ("app/x/y", "../../app/z"),
+        ];
+        for (at, to) in inside {
+            assert!(
+                link_stays_inside(Path::new(at), Path::new(to)),
+                "{at} -> {to}"
+            );
+        }
+        let outside = [
+            ("app/a", "/etc/passwd"),
+            ("a", "../b"),
+            ("app/a", "../../etc"),
+            ("app/x", "y/../../../z"),
+        ];
+        for (at, to) in outside {
+            assert!(
+                !link_stays_inside(Path::new(at), Path::new(to)),
+                "{at} -> {to}"
+            );
         }
     }
 

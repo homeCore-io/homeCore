@@ -19,6 +19,40 @@ use std::sync::Arc;
 /// Raise it when core needs something a runtime only does from a later version.
 pub const MIN_HOST_VERSION: &str = "0.2.3";
 
+/// The oldest runtime host a store's plugin is placed on: the first that
+/// unpacks a store's package strictly, runs it only on the interpreter
+/// homeCore names, allows it what homeCore lists and not what its package
+/// says, runs its install steps contained, and reports what containment is
+/// in force.
+pub const STORE_MIN_HOST_VERSION: &str = "0.2.13";
+
+/// Why this runtime is not given a store's plugin, when it is not: its host
+/// is older than [`STORE_MIN_HOST_VERSION`], or has not said its version
+/// (it has never connected). The sentence names the runtime, its version,
+/// what is needed and how to get it.
+pub fn too_old_for_stores(name: &str, host_version: Option<&str>) -> Option<String> {
+    let update = format!(
+        "Plugins from a store need version {STORE_MIN_HOST_VERSION} or later, which keeps them \
+         to their own folder and installs nothing homeCore did not check. Update it: pull the \
+         newer image and restart its container"
+    );
+    match host_version {
+        None => Some(format!(
+            "{name} has not said which version it is (it has not connected yet). {update}, \
+             then try again"
+        )),
+        Some(v)
+            if crate::registry::compare_versions(v, STORE_MIN_HOST_VERSION)
+                == std::cmp::Ordering::Less =>
+        {
+            Some(format!(
+                "{name} is version {v}. {update}, then install this"
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
 /// True when a runtime reported a host older than [`MIN_HOST_VERSION`]. A
 /// runtime that has not reported one yet is not called outdated.
 pub fn is_outdated(host_version: Option<&str>) -> bool {
@@ -445,6 +479,24 @@ fn password_in(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_s_plugin_needs_a_host_that_holds_it_to_the_rules() {
+        let old = too_old_for_stores("Node upstairs", Some("0.2.12")).expect("refused");
+        assert!(old.starts_with("Node upstairs is version 0.2.12."), "{old}");
+        assert!(old.contains("need version 0.2.13 or later"), "{old}");
+        assert!(
+            old.contains("pull the newer image and restart its container"),
+            "{old}"
+        );
+        let silent = too_old_for_stores("Node upstairs", None).expect("refused");
+        assert!(
+            silent.contains("has not said which version it is"),
+            "{silent}"
+        );
+        assert_eq!(too_old_for_stores("Node upstairs", Some("0.2.13")), None);
+        assert_eq!(too_old_for_stores("Node upstairs", Some("0.10.0")), None);
+    }
 
     #[test]
     fn an_older_host_is_outdated_and_an_unknown_one_is_not() {
