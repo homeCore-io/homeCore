@@ -543,9 +543,6 @@ pub struct AppState {
         Option<Arc<tokio::sync::watch::Sender<hc_core::battery_watcher::BatteryConfig>>>,
     /// The alert engine's active alerts (H4) — `None` when it isn't running.
     pub alerts: Option<hc_core::alerts::AlertsHandle>,
-    /// Devices being deleted, which take no command but homeCore's own off
-    /// (see `delete_safely`).
-    pub leaving: Arc<delete_safely::Leaving>,
     /// Which installed plugins say they name other plugins' devices, kept
     /// over restarts so one that has not started yet is still named.
     pub reference_memory: Arc<plugin_references::Remembered>,
@@ -1135,7 +1132,6 @@ impl AppState {
             stream_cache: streaming::StreamCache::new(),
             battery_config: None,
             alerts: None,
-            leaving: Arc::default(),
             reference_memory: Arc::default(),
             broker: None,
             unit_conversions: Default::default(),

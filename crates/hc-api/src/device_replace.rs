@@ -2027,8 +2027,13 @@ pub(crate) mod tests {
 
     /// A plugin that says it switches [`PLUG`] (`how`: the attribute it
     /// sets, if it says), and a house holding the plug, on or off.
-    async fn heated(on: Value, how: Option<&'static str>) -> (tempfile::TempDir, AppState) {
-        let (dir, s) = house().await;
+    ///
+    /// homeCore publishes for real here, through a handle that keeps what
+    /// it is given instead of a broker: `Wire` is what came out of it.
+    async fn heated(on: Value, how: Option<&'static str>) -> (tempfile::TempDir, AppState, Wire) {
+        let (dir, mut s) = house().await;
+        let (ph, wire) = hc_mqtt_client::PublishHandle::keeping();
+        s.publish = Some(ph);
         let mut attrs = json!({});
         if !on.is_null() {
             attrs["on"] = on;
@@ -2049,7 +2054,91 @@ pub(crate) mod tests {
         });
         let s = s.with_management_rpc(rpc);
         add_plugin(&s, "plugin.thermo", "active", &[LIST_ACTION]).await;
-        (dir, s)
+        (dir, s, wire)
+    }
+
+    type Wire = tokio::sync::mpsc::UnboundedReceiver<hc_mqtt_client::Published>;
+
+    /// What turns the plug back on the moment it goes off.
+    #[derive(Clone)]
+    enum Fight {
+        Nobody,
+        /// The plugin that switches it, through the API.
+        Api,
+        Scene(uuid::Uuid),
+        Rotation(uuid::Uuid),
+        /// A rule step that writes straight to the plug's command topic.
+        Publish,
+    }
+
+    /// Whether the fight's command reached the plug.
+    async fn fight(s: &AppState, how: &Fight) -> Option<bool> {
+        Some(match how {
+            Fight::Nobody => return None,
+            Fight::Api => crate::handlers::publish_device_command(
+                s,
+                PLUG,
+                json!({ "on": true }),
+                hc_types::device::DeviceChange::homecore("api"),
+            )
+            .await
+            .is_ok(),
+            Fight::Scene(id) => {
+                let (status, r) = answer(
+                    crate::handlers::activate_scene(
+                        State(s.clone()),
+                        crate::auth_middleware::ScenesRun(admin()),
+                        axum::extract::Path(*id),
+                    )
+                    .await
+                    .into_response(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{r}");
+                match r.get("not_sent") {
+                    None => true,
+                    Some(n) => {
+                        // The scene says which device it left out, and why.
+                        assert_eq!(n[0]["device_id"], json!(PLUG), "{r}");
+                        assert!(
+                            n[0]["reason"].as_str().unwrap().contains("being deleted"),
+                            "{r}"
+                        );
+                        false
+                    }
+                }
+            }
+            Fight::Rotation(id) => {
+                let (status, r) = answer(
+                    crate::rotation_handlers::play_rotation(
+                        State(s.clone()),
+                        crate::auth_middleware::DevicesCommand(admin()),
+                        axum::extract::Path(*id),
+                        None,
+                    )
+                    .await,
+                )
+                .await;
+                if status == StatusCode::OK {
+                    true
+                } else {
+                    assert_eq!(status, StatusCode::CONFLICT, "{r}");
+                    assert_eq!(r["not_sent"][0]["device_id"], json!(PLUG), "{r}");
+                    assert!(r["error"].as_str().unwrap().contains("being deleted"));
+                    false
+                }
+            }
+            Fight::Publish => s
+                .publish
+                .as_ref()
+                .unwrap()
+                .publish(
+                    "homecore/devices/zigbee/plug/cmd",
+                    br#"{"on":true}"#.to_vec(),
+                )
+                .await
+                .is_ok(),
+        })
     }
 
     /// The plug itself, and the commands it was sent. `controller`: what the
@@ -2061,22 +2150,39 @@ pub(crate) mod tests {
         turned_back_on: Arc<Mutex<Vec<bool>>>,
     }
 
-    fn plug(s: &AppState, obeys: bool, fights: bool) -> Plug {
+    fn plug(s: &AppState, wire: Wire, obeys: bool, fights: bool) -> Plug {
+        let how = if fights { Fight::Api } else { Fight::Nobody };
+        plug_fought(s, wire, obeys, false, how)
+    }
+
+    /// `through_core`: the plug reports its state as a plugin does, on its
+    /// state topic, for a running core to take in (and its rules to see);
+    /// otherwise the state is written to the store directly.
+    fn plug_fought(
+        s: &AppState,
+        mut wire: Wire,
+        obeys: bool,
+        through_core: bool,
+        how: Fight,
+    ) -> Plug {
         let p = Plug::default();
         let (s, plug) = (s.clone(), p.clone());
-        let mut rx = s.event_bus.subscribe();
         tokio::spawn(async move {
-            while let Ok(e) = rx.recv().await {
-                let hc_types::event::Event::MqttMessage { topic, payload, .. } = e else {
-                    continue;
-                };
-                if topic != "homecore/devices/zigbee/plug/cmd" {
+            while let Some(m) = wire.recv().await {
+                if m.topic != "homecore/devices/zigbee/plug/cmd" {
                     continue;
                 }
-                let cmd: Value = serde_json::from_slice(&payload).unwrap();
+                let cmd: Value = serde_json::from_slice(&m.payload).unwrap();
                 let on = cmd["on"].as_bool().unwrap();
                 plug.sent.lock().unwrap().push(json!({ "on": on }));
-                if obeys {
+                if obeys && through_core {
+                    let _ = s.event_bus.publish(hc_types::event::Event::MqttMessage {
+                        timestamp: chrono::Utc::now(),
+                        topic: "homecore/devices/zigbee/plug/state".into(),
+                        payload: serde_json::to_vec(&json!({ "on": on })).unwrap(),
+                        retain: true,
+                    });
+                } else if obeys {
                     s.store
                         .update_device(PLUG, move |d| {
                             d.attributes.insert("on".into(), json!(on));
@@ -2084,21 +2190,33 @@ pub(crate) mod tests {
                         .await
                         .unwrap();
                 }
-                // The thermostat wants heat: off is answered with on, at once,
-                // the way its command comes in through the API.
-                if fights && !on {
-                    let back = crate::handlers::publish_device_command(
-                        &s,
-                        PLUG,
-                        json!({ "on": true }),
-                        hc_types::device::DeviceChange::homecore("api"),
-                    )
-                    .await;
-                    plug.turned_back_on.lock().unwrap().push(back.is_ok());
+                // Off is answered with on, at once.
+                if !on {
+                    if let Some(got_through) = fight(&s, &how).await {
+                        plug.turned_back_on.lock().unwrap().push(got_through);
+                    }
                 }
             }
         });
         p
+    }
+
+    impl Plug {
+        /// What the plug was sent, once it has been sent `n` commands.
+        async fn sent_soon(&self, n: usize) -> Vec<Value> {
+            for _ in 0..100 {
+                if self.sent.lock().unwrap().len() >= n {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let sent = self.sent.lock().unwrap().clone();
+            assert!(
+                sent.len() >= n,
+                "the plug was sent {sent:?}, fewer than {n}"
+            );
+            sent
+        }
     }
 
     async fn delete(s: &AppState, who: hc_auth::Claims, may_stay_on: bool) -> (StatusCode, Value) {
@@ -2122,8 +2240,8 @@ pub(crate) mod tests {
     /// last command is the off.
     #[tokio::test]
     async fn a_switch_a_plugin_controls_is_turned_off_and_stays_off_until_it_is_gone() {
-        let (_dir, s) = heated(json!(true), Some("on")).await;
-        let p = plug(&s, true, true);
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let p = plug(&s, wire, true, true);
         let (status, r) = delete(&s, admin(), false).await;
         assert_eq!(status, StatusCode::OK, "{r}");
         assert_eq!(r["turned_off"], json!({ "sent": true, "confirmed": true }));
@@ -2132,13 +2250,13 @@ pub(crate) mod tests {
         // The controller tried, at once, and was refused.
         assert_eq!(*p.turned_back_on.lock().unwrap(), vec![false]);
         // And the plug takes commands again once nothing is being deleted.
-        assert!(!s.leaving.has(PLUG));
+        assert!(!s.publish.as_ref().unwrap().leaving(PLUG));
     }
 
     #[tokio::test]
     async fn a_switch_that_does_not_go_off_is_kept_unless_the_caller_says_so() {
-        let (_dir, s) = heated(json!(true), Some("on")).await;
-        let p = plug(&s, false, false);
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let p = plug(&s, wire, false, false);
         let (status, r) = delete(&s, admin(), false).await;
         assert_eq!(status, StatusCode::CONFLICT, "{r}");
         assert_eq!(r["code"], json!("may_still_be_on"));
@@ -2156,13 +2274,17 @@ pub(crate) mod tests {
             "{said}"
         );
         assert!(there(&s).await);
-        assert!(!s.leaving.has(PLUG), "it takes commands again");
+        assert!(
+            fight(&s, &Fight::Api).await.unwrap(),
+            "it takes commands again"
+        );
+        assert_eq!(p.sent_soon(2).await[1], json!({ "on": true }));
         // Said so, it goes; the off is tried once more.
         let (status, r) = delete(&s, admin(), true).await;
         assert_eq!(status, StatusCode::OK, "{r}");
         assert_eq!(r["turned_off"]["confirmed"], json!(false));
         assert!(!there(&s).await);
-        assert_eq!(p.sent.lock().unwrap().len(), 2);
+        assert_eq!(p.sent_soon(3).await[2], json!({ "on": false }));
     }
 
     /// Offline, state unknown, a way of switching homeCore is not told, and
@@ -2193,14 +2315,14 @@ pub(crate) mod tests {
                 "not command it",
             ),
         ] {
-            let (_dir, s) = heated(on, how).await;
+            let (_dir, s, wire) = heated(on, how).await;
             if offline {
                 s.store
                     .update_device(PLUG, |d| d.available = false)
                     .await
                     .unwrap();
             }
-            let p = plug(&s, true, false);
+            let p = plug(&s, wire, true, false);
             let (status, r) = delete(&s, who, false).await;
             assert_eq!(status, StatusCode::CONFLICT, "{why}: {r}");
             assert!(r["reason"].as_str().unwrap().contains(why), "{why}: {r}");
@@ -2216,8 +2338,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_switch_that_is_off_goes_at_once_and_nothing_but_on_is_ever_commanded() {
         for (on, how) in [(json!(false), "on"), (json!(true), "locked")] {
-            let (_dir, s) = heated(on, Some(how)).await;
-            let p = plug(&s, true, false);
+            let (_dir, s, wire) = heated(on, Some(how)).await;
+            let p = plug(&s, wire, true, false);
             let began = std::time::Instant::now();
             let (status, r) = delete(&s, admin(), false).await;
             assert_eq!(status, StatusCode::OK, "{r}");
@@ -2232,8 +2354,8 @@ pub(crate) mod tests {
     /// reported and kept.
     #[tokio::test]
     async fn a_bulk_delete_keeps_what_may_still_be_on_and_deletes_the_rest() {
-        let (_dir, s) = heated(json!(true), Some("on")).await;
-        let _p = plug(&s, false, false);
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let _p = plug(&s, wire, false, false);
         let bulk = |may_stay_on: bool| {
             let s = s.clone();
             async move {
@@ -2256,6 +2378,235 @@ pub(crate) mod tests {
         assert_eq!(r["deleted"], json!(1), "{r}");
         assert_eq!(r["turned_off"][PLUG]["confirmed"], json!(false));
         assert!(!there(&s).await);
+    }
+
+    /// A scene, a rotation and a step that writes to the plug's command
+    /// topic each try to turn it back on the moment it goes off. None gets
+    /// through, each says why in its own answer, the off is the plug's last
+    /// command, and each works again once the delete is over.
+    #[tokio::test]
+    async fn a_scene_a_rotation_and_a_publish_step_cannot_turn_it_back_on_either() {
+        for which in ["scene", "rotation", "publish"] {
+            let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+            let scene = Scene {
+                id: uuid::Uuid::new_v4(),
+                name: "Warm".into(),
+                states: [
+                    (PLUG.to_string(), json!({ "on": true })),
+                    ("zigbee.lamp".to_string(), json!({ "on": true })),
+                ]
+                .into(),
+            };
+            s.store.upsert_scene(&scene).await.unwrap();
+            let rotation: hc_types::rotation::Rotation = serde_json::from_value(json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": "Heat",
+                "device_id": PLUG,
+                "choices": [{ "command": { "on": true } }],
+            }))
+            .unwrap();
+            s.store.upsert_rotation(&rotation).await.unwrap();
+            let how = match which {
+                "scene" => Fight::Scene(scene.id),
+                "rotation" => Fight::Rotation(rotation.id),
+                _ => Fight::Publish,
+            };
+            // The plug does not go off, so the delete is refused and the
+            // plug is still there to command afterwards.
+            let p = plug_fought(&s, wire, false, false, how.clone());
+            let (status, r) = delete(&s, admin(), false).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{which}: {r}");
+            assert_eq!(
+                *p.sent.lock().unwrap(),
+                vec![json!({ "on": false })],
+                "{which}: the off is all the plug was sent"
+            );
+            assert_eq!(*p.turned_back_on.lock().unwrap(), vec![false], "{which}");
+            // The delete is over: the same thing goes through now.
+            assert_eq!(fight(&s, &how).await, Some(true), "{which}");
+            assert_eq!(p.sent_soon(2).await[1], json!({ "on": true }), "{which}");
+        }
+    }
+
+    /// The rule the hold is for: "when the heater plug goes off, turn it
+    /// on", run by the real engine on the off that the delete sends. Its
+    /// step fails and its history says why; the plug's last command is the
+    /// off; and the rule works again once nothing is being deleted.
+    #[tokio::test]
+    async fn a_rule_that_turns_the_plug_on_when_it_goes_off_is_refused_during_the_delete() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let keep_on = rule(
+            "Keep the heater on",
+            json!({ "DeviceStateChanged": { "device_id": PLUG, "attribute": "on", "to": false } }),
+            json!([{ "SetDeviceState": { "device_id": PLUG, "state": { "on": true } } }]),
+        );
+        let core = hc_core::Core::new(
+            s.event_bus.clone(),
+            s.event_bus.clone(),
+            s.store.clone(),
+            s.publish.clone(),
+        )
+        .with_startup_delay(0);
+        let (_rules, history, _, _) = core.start(vec![keep_on.clone()]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let runs = || -> Vec<hc_core::executor::ActionOutcome> {
+            history
+                .get(&keep_on.id)
+                .map(|h| {
+                    h.iter()
+                        .flat_map(|f| f.actions.iter().map(|a| a.outcome.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let p = plug_fought(&s, wire, true, true, Fight::Nobody);
+
+        // First, with no delete: off is answered with on.
+        crate::handlers::publish_device_command(
+            &s,
+            PLUG,
+            json!({ "on": false }),
+            hc_types::device::DeviceChange::homecore("api"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.sent_soon(2).await[1], json!({ "on": true }));
+        // Let it settle: the plug is on again and the rule has run.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            s.store.get_device(PLUG).await.unwrap().unwrap().attributes["on"],
+            json!(true)
+        );
+        let before = runs();
+        assert!(
+            !before.is_empty()
+                && before
+                    .iter()
+                    .all(|o| matches!(o, hc_core::executor::ActionOutcome::Ok)),
+            "{before:?}"
+        );
+        let sent_before = p.sent.lock().unwrap().len();
+
+        // Now the delete: the rule fires on its off, and is refused.
+        let (status, r) = delete(&s, admin(), false).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["turned_off"], json!({ "sent": true, "confirmed": true }));
+        assert!(!there(&s).await);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let sent = p.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent[sent_before..],
+            [json!({ "on": false })],
+            "the off is all the plug was sent, and its last command"
+        );
+        let after = runs();
+        assert!(
+            after.len() > before.len(),
+            "the rule ran on the delete's off: {after:?}"
+        );
+        for o in &after[before.len()..] {
+            match o {
+                hc_core::executor::ActionOutcome::Error { message } => assert!(
+                    message.contains("zigbee.plug is being deleted and takes no more commands"),
+                    "{message}"
+                ),
+                other => panic!("the step should have failed, and was {other:?}"),
+            }
+        }
+        assert!(!s.publish.as_ref().unwrap().leaving(PLUG));
+    }
+
+    /// Two deletes of one device at once: the first to finish does not
+    /// reopen it under the second.
+    #[tokio::test]
+    async fn two_deletes_of_one_switch_at_once_keep_it_shut_until_both_are_done() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let p = plug_fought(&s, wire, false, false, Fight::Nobody);
+        let first = tokio::spawn({
+            let s = s.clone();
+            async move { delete(&s, admin(), false).await }
+        });
+        // The second starts half-way through the first, so it ends later.
+        tokio::time::sleep(crate::delete_safely::CONFIRM_WITHIN / 2).await;
+        let second = tokio::spawn({
+            let s = s.clone();
+            async move { delete(&s, admin(), false).await }
+        });
+        assert_eq!(first.await.unwrap().0, StatusCode::CONFLICT);
+        // The first is over; the second still holds the plug.
+        assert_eq!(fight(&s, &Fight::Api).await, Some(false));
+        assert_eq!(second.await.unwrap().0, StatusCode::CONFLICT);
+        assert_eq!(fight(&s, &Fight::Api).await, Some(true));
+        assert_eq!(
+            p.sent_soon(3).await,
+            vec![
+                json!({ "on": false }),
+                json!({ "on": false }),
+                json!({ "on": true })
+            ]
+        );
+    }
+
+    /// `DELETE /modes/{id}`: a plugin whose settings name the mode is asked
+    /// before it goes and named in the answer; with none, no body as ever.
+    #[tokio::test]
+    async fn deleting_a_mode_names_the_plugins_whose_settings_name_it() {
+        const MODE: &str = "core.mode_guests";
+        for named in [true, false] {
+            let (dir, mut s) = house().await;
+            let modes = dir.path().join("modes.toml");
+            std::fs::write(
+                &modes,
+                format!("[[modes]]\nid = \"{MODE}\"\nname = \"Guests\"\nkind = \"manual\"\n"),
+            )
+            .unwrap();
+            s.modes_path = Some(Arc::new(modes.clone()));
+            s.store
+                .upsert_device(&device(MODE, "Guests", json!({ "on": true })))
+                .await
+                .unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let rpc = ManagementRpc::answered_by({
+                let asked = asked.clone();
+                move |plugin, cmd| {
+                    (plugin == "plugin.thermo" && cmd["action"] == json!(LIST_ACTION)).then(|| {
+                        asked.lock().unwrap().push(cmd.clone());
+                        let references = if named {
+                            json!([{ "id": "hall:away", "device_id": MODE,
+                                "where": "Hall thermostat, away mode", "access": "read" }])
+                        } else {
+                            json!([])
+                        };
+                        json!({ "status": "ok", "references": references })
+                    })
+                }
+            });
+            let s = s.with_management_rpc(rpc);
+            add_plugin(&s, "plugin.thermo", "active", &[LIST_ACTION]).await;
+            let res = crate::handlers::delete_mode(
+                State(s.clone()),
+                DevicesWrite(admin()),
+                axum::extract::Path(MODE.to_string()),
+            )
+            .await
+            .into_response();
+            let (status, r) = answer(res).await;
+            assert_eq!(asked.lock().unwrap().len(), 1, "the plugin was asked once");
+            if named {
+                assert_eq!(status, StatusCode::OK, "{r}");
+                assert_eq!(r["plugins"][0]["plugin_id"], json!("plugin.thermo"), "{r}");
+                assert_eq!(
+                    r["plugins"][0]["references"][0]["where"],
+                    json!("Hall thermostat, away mode")
+                );
+                // The mode is a core device: nothing is turned off for it.
+                assert!(r.get("turned_off").is_none());
+            } else {
+                assert_eq!(status, StatusCode::NO_CONTENT, "{r}");
+            }
+            assert!(s.store.get_device(MODE).await.unwrap().is_none());
+            assert!(!std::fs::read_to_string(&modes).unwrap().contains(MODE));
+        }
     }
 
     /// A plugin that declared the contract is still named after homeCore

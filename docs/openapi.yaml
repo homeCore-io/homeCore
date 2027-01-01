@@ -932,10 +932,12 @@ paths:
         **A switch a plugin controls is turned off first** (since 0.3.29).
         When a plugin's answer says a place **sets** the device's `on`
         (`access: set`, `attribute: on`) and the device is on, homeCore
-        sends it `{"on": false}` as any command goes, refuses every other
-        command to it meanwhile (409, so what controls it cannot turn it
-        back on), waits up to 5 s for it to report off, and then deletes
-        it. `turned_off` in the answer says so (`sent`, `confirmed`).
+        sends it `{"on": false}` as any command goes, sends it no other
+        command meanwhile (so nothing can turn it back on: a command
+        through the API is answered 409, an automation's step fails and
+        says why in its history, a scene lists the device in `not_sent`,
+        a rotation answers 409), waits up to 5 s for it to report off, and
+        then deletes it. `turned_off` in the answer says so (`sent`, `confirmed`).
         Nothing but `on` is ever commanded.
 
         When off cannot be confirmed, the device is **not deleted** and the
@@ -2599,6 +2601,19 @@ paths:
                   activated:
                     type: string
                     description: Name of the activated scene
+                  not_sent:
+                    type: array
+                    description: |
+                      Devices the scene did not command, and why; the rest
+                      of the scene was sent. Absent when all were. Today
+                      only a device that is being deleted. Added in core
+                      0.3.29.
+                    items:
+                      type: object
+                      required: [device_id, reason]
+                      properties:
+                        device_id: { type: string }
+                        reason: { type: string }
         "404":
           $ref: "#/components/responses/NotFound"
         "503":
@@ -2769,7 +2784,9 @@ paths:
         "409":
           description: |
             Nothing played: none of its choices is for now, or of those that
-            are, the device offers none any more (listed in `missing`)
+            are, the device offers none any more (listed in `missing`), or
+            the device is being deleted (listed in `not_sent` with the
+            reason, since 0.3.29). The rotation is left where it was.
         "422":
           description: |
             The device can't take it: gone from homeCore, or another plugin's

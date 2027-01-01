@@ -9,9 +9,9 @@
 //! `device_references` (see [`crate::plugin_references`]) says it **sets**
 //! the device's `on`, and the device is on, homeCore:
 //!
-//! 1. stops taking commands for the device from anyone else
-//!    ([`Leaving`]), so whatever controls it cannot turn it straight back
-//!    on between the off and the delete;
+//! 1. stops sending commands to the device for anyone else ([`hold`]): the
+//!    API, a rule, a script, a scene or a rotation, so nothing can turn it
+//!    straight back on between the off and the delete;
 //! 2. sends `{"on": false}` the way any command goes;
 //! 3. waits a short, bounded time for the device to report off, and a
 //!    moment more for a command that was already on its way;
@@ -37,8 +37,6 @@
 //!   not asked.
 //! - A device nothing sets, or one that is off, is deleted at once as before.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hc_auth::Claims;
@@ -52,56 +50,18 @@ use crate::AppState;
 /// How long the device has to report off after the command.
 pub const CONFIRM_WITHIN: Duration = Duration::from_secs(5);
 /// How long it must then stay off: time for a command that passed the
-/// check just before [`Leaving`] shut to arrive and show.
+/// check just before the [`hold`] to arrive and show.
 const SETTLE: Duration = Duration::from_millis(400);
 const POLL: Duration = Duration::from_millis(50);
 
-/// The devices being deleted right now, which take no command but
-/// homeCore's own off.
-#[derive(Default)]
-pub struct Leaving(Mutex<HashSet<String>>);
-
-impl Leaving {
-    pub fn has(&self, device_id: &str) -> bool {
-        self.0.lock().unwrap().contains(device_id)
-    }
-
-    /// Shut the device to commands until what is returned is dropped.
-    pub fn hold(self: &Arc<Self>, device_id: &str) -> Held {
-        self.0.lock().unwrap().insert(device_id.to_string());
-        Held {
-            leaving: self.clone(),
-            device_id: device_id.to_string(),
-        }
-    }
+/// Shut `device_id` to every command but the delete's own off, until what
+/// is returned is dropped. The hold is on the publish handle
+/// ([`hc_mqtt_client::PublishHandle::hold`]), which every command leaves
+/// through: the API, rules, scripts, scenes and rotations alike. `None`
+/// without a broker connection, where nothing can be commanded at all.
+pub fn hold(s: &AppState, device_id: &str) -> Option<hc_mqtt_client::Held> {
+    s.publish.as_ref().map(|ph| ph.hold(device_id))
 }
-
-pub struct Held {
-    leaving: Arc<Leaving>,
-    device_id: String,
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.leaving.0.lock().unwrap().remove(&self.device_id);
-    }
-}
-
-/// Why a command was not sent: the device is on its way out.
-#[derive(Debug)]
-pub struct BeingDeleted(pub String);
-
-impl std::fmt::Display for BeingDeleted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "device {} is being deleted and takes no more commands",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for BeingDeleted {}
 
 /// A place in a plugin's settings that controls the device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,14 +127,14 @@ fn is_on(d: &DeviceState) -> Option<bool> {
 }
 
 /// Whether deleting `device` needs it turned off first. The caller takes
-/// [`Leaving::hold`] before [`turn_off`] only when this says so, so an
+/// [`hold`] before [`turn_off`] only when this says so, so an
 /// ordinary delete shuts nothing and waits for nothing.
 pub fn needed(device: &DeviceState, controls: &[Control]) -> bool {
     !controls.is_empty() && is_on(device) != Some(false)
 }
 
 /// Turn `device` off and see that it is off. Call with the device held
-/// ([`Leaving::hold`]) and delete it before letting go.
+/// ([`hold`]) and delete it before letting go.
 pub async fn turn_off(
     s: &AppState,
     claims: &Claims,

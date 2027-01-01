@@ -427,7 +427,8 @@ is deleted your commands to it are answered 404, so a heater left on stays
 on. When a place says `"access": "set", "attribute": "on"` and the device is
 on, homeCore sends it `{"on": false}`, refuses your commands to it meanwhile
 (409 "is being deleted"; treat it like any failed command and do not retry
-in a tight loop), waits for it to report off, and deletes it. If it cannot
+in a tight loop), as it refuses everyone's: automations, scenes and
+rotations too. It waits for the device to report off, and deletes it. If it cannot
 confirm off, the person is asked a second time before anything is deleted.
 So say `access` and `attribute` truthfully:
 

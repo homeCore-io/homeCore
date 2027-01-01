@@ -1223,10 +1223,18 @@ curl -s -X POST $API/devices/yolink.door1/replace-with \
   - Deleting asks before the device goes and changes nothing in a plugin.
   - A switch a plugin sets `on` of, that is on, is turned off before a
     person's delete (`delete_safely`): single, bulk and helper deletes.
-    `AppState.leaving` shuts the device to every other command while that
-    runs (`publish_device_command` answers `BeingDeleted`, 409), so the
-    controlling plugin cannot turn it back on between the off and the
-    delete; off must be reported within 5 s and hold 400 ms. Unconfirmed is
+    The delete holds the device on the publish handle
+    (`PublishHandle::hold`, counted, so two deletes of one device keep it
+    shut until both end), and `publish_command`, `publish` and
+    `publish_json` refuse a held device's `cmd` topic with `DeviceLeaving`:
+    every command leaves through them, so the API (409), a rule or script
+    step (fails, reason in its history), a scene (`not_sent`) and a
+    rotation (409, left where it was) cannot turn it back on between the
+    off and the delete. Only `publish_command_held`, the delete's own off,
+    gets through. An ordinary command pays one atomic load
+    (`PublishHandle::leaving`). Not covered: another broker client writing
+    the `cmd` topic itself, and a publish step to a profile device's native
+    topic. Off must be reported within 5 s and hold 400 ms. Unconfirmed is
     409 `may_still_be_on` unless `may_stay_on`; a bulk delete keeps those
     and deletes the rest. Only `on` is commanded. A plugin not asked does
     not hold a delete up. Audit: `device.turned_off_for_delete`.

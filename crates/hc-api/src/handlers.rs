@@ -894,10 +894,7 @@ pub(crate) fn command_status(e: &anyhow::Error) -> StatusCode {
         .is_some()
     {
         StatusCode::SERVICE_UNAVAILABLE
-    } else if e
-        .downcast_ref::<crate::delete_safely::BeingDeleted>()
-        .is_some()
-    {
+    } else if e.downcast_ref::<hc_mqtt_client::DeviceLeaving>().is_some() {
         StatusCode::CONFLICT
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -911,16 +908,18 @@ pub(crate) async fn publish_device_command(
     change: DeviceChange,
 ) -> anyhow::Result<()> {
     // A device on its way out takes homeCore's own off and nothing else, so
-    // whatever controls it cannot turn it back on before it is gone.
-    if s.leaving.has(device_id) {
+    // whatever controls it cannot turn it back on before it is gone. The
+    // publish refuses it too; asked here first so it is not held for a
+    // confirmation that cannot come.
+    if s.publish.as_ref().is_some_and(|ph| ph.leaving(device_id)) {
         tracing::info!(
             device_id,
             "A command to {device_id} was not sent: the device is being deleted and was just \
              turned off for that. Whoever sent it is told (409)"
         );
-        return Err(crate::delete_safely::BeingDeleted(device_id.to_string()).into());
+        return Err(hc_mqtt_client::DeviceLeaving(device_id.to_string()).into());
     }
-    publish_device_command_held(s, device_id, body, change).await
+    send_device_command(s, device_id, body, change, false).await
 }
 
 /// [`publish_device_command`] without the check for a device being deleted:
@@ -930,6 +929,16 @@ pub(crate) async fn publish_device_command_held(
     device_id: &str,
     body: Value,
     change: DeviceChange,
+) -> anyhow::Result<()> {
+    send_device_command(s, device_id, body, change, true).await
+}
+
+async fn send_device_command(
+    s: &AppState,
+    device_id: &str,
+    body: Value,
+    change: DeviceChange,
+    held: bool,
 ) -> anyhow::Result<()> {
     let topic = hc_types::device_id::device_topic(device_id, "cmd").ok_or_else(|| {
         anyhow::anyhow!("{device_id:?} is not a device id: device ids are <instance>.<local id>")
@@ -945,7 +954,11 @@ pub(crate) async fn publish_device_command_held(
     let payload = serde_json::to_vec(&body)?;
 
     if let Some(ph) = &s.publish {
-        ph.publish_command(device_id, payload.clone()).await?;
+        if held {
+            ph.publish_command_held(device_id, payload.clone()).await?;
+        } else {
+            ph.publish_command(device_id, payload.clone()).await?;
+        }
     }
 
     let ev = hc_types::event::Event::MqttMessage {
@@ -1373,7 +1386,7 @@ pub async fn delete_device(
     let mut turned_off = crate::delete_safely::Off::NotNeeded;
     let mut _held = None;
     if let Some(d) = leaving.filter(|d| crate::delete_safely::needed(d, &controls)) {
-        _held = Some(s.leaving.hold(&id));
+        _held = crate::delete_safely::hold(&s, &id);
         turned_off = crate::delete_safely::turn_off(&s, &claims, d, &controls).await;
         let unconfirmed = matches!(turned_off, crate::delete_safely::Off::Unconfirmed { .. });
         if unconfirmed && !ack.may_stay_on {
@@ -1600,7 +1613,7 @@ pub async fn bulk_delete_devices(
             .find(|d| d.device_id == *id)
             .filter(|d| crate::delete_safely::needed(d, &controls))
         {
-            _held = Some(s.leaving.hold(id));
+            _held = crate::delete_safely::hold(&s, id);
             let off = crate::delete_safely::turn_off(&s, &claims, d, &controls).await;
             let unconfirmed = matches!(off, crate::delete_safely::Off::Unconfirmed { .. });
             if unconfirmed && !may_stay_on {
@@ -4244,11 +4257,25 @@ pub async fn activate_scene(
             return (command_status(&e), Json(json!({ "error": e.to_string() })));
         }
     }
+    let mut not_sent: Vec<Value> = Vec::new();
     if let Some(ph) = &s.publish {
         let change = DeviceChange::homecore("scene")
             .with_actor(Some(id.to_string()), Some(scene.name.clone()))
             .with_correlation_id(Some(Uuid::new_v4().to_string()));
         for (device_id, desired) in &scene.states {
+            // A device being deleted takes no command: the rest of the scene
+            // still plays, and the answer names the one left out.
+            if ph.leaving(device_id) {
+                let why = hc_mqtt_client::DeviceLeaving(device_id.clone()).to_string();
+                tracing::warn!(
+                    scene_id = %id,
+                    device_id = %device_id,
+                    "Scene {} did not command {device_id}: {why}. The rest of the scene was sent",
+                    scene.name
+                );
+                not_sent.push(json!({ "device_id": device_id, "reason": why }));
+                continue;
+            }
             // If payload is {"actions":[...]}, publish each item in sequence.
             for item in hc_core::executor::scene_commands(desired) {
                 let stamped = with_command_change_metadata(item.clone(), &change);
@@ -4269,7 +4296,11 @@ pub async fn activate_scene(
         let _ = s.event_bus.publish(ev);
     }
 
-    (StatusCode::OK, Json(json!({ "activated": scene.name })))
+    let mut answer = json!({ "activated": scene.name });
+    if !not_sent.is_empty() {
+        answer["not_sent"] = json!(not_sent);
+    }
+    (StatusCode::OK, Json(answer))
 }
 
 // ---------- Scene export / import ----------
