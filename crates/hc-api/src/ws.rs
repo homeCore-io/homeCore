@@ -414,6 +414,13 @@ pub(crate) fn event_frame(
         }
         View::CommandMasked => serde_json::to_value(normalize_event(event))
             .map(|v| event_access::command_masked(&v).to_string()),
+        // The two actions homeCore calls itself are not for a client to list.
+        _ if matches!(event, Event::PluginCapabilities { .. }) => {
+            serde_json::to_value(&event).map(|mut v| {
+                crate::plugin_references::hide_from_clients(&mut v);
+                v.to_string()
+            })
+        }
         _ => serde_json::to_string(&normalize_event(event)),
     };
     match json {

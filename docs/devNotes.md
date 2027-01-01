@@ -1223,7 +1223,8 @@ curl -s -X POST $API/devices/yolink.door1/replace-with \
   - Deleting asks before the device goes and changes nothing in a plugin.
   - The two actions are left out of the manifest served to clients
     (`plugin_references::hide_from_clients`, on `GET /plugins`,
-    `/plugins/{id}` and `/plugins/{id}/capabilities`), so no page, terminal
+    `/plugins/{id}`, `/plugins/{id}/capabilities`, and `plugin_capabilities`
+    events on the stream and in the event log), so no page, terminal
     or assistant offers them to a person. Core's own record keeps them.
   - Plugins that implement it: hc-thermostat (sensors and switch),
     hc-matter (bridge: shared devices), hc-espresense (the mode a time of

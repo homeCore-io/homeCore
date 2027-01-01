@@ -216,6 +216,28 @@ pub fn learned_entry(file: &ThermostatEntry, kept: &Value) -> Option<ThermostatE
     (entry.id == file.id && entry.problem().is_none()).then_some(entry)
 }
 
+/// Where a runtime change that no longer applies (see [`learned_entry`]) had
+/// the thermostat on other devices than the file names: what it goes back
+/// to, in words. `None` when the devices are the same either way.
+pub fn devices_given_up(file: &ThermostatEntry, kept: &Value) -> Option<String> {
+    let entry: ThermostatEntry = serde_json::from_value(kept.get("entry")?.clone()).ok()?;
+    let mut back = Vec::new();
+    if entry.sensor_device_ids != file.sensor_device_ids {
+        back.push(format!(
+            "sensors {} in place of {}",
+            file.sensor_device_ids.join(", "),
+            entry.sensor_device_ids.join(", ")
+        ));
+    }
+    if entry.actuator_device_id != file.actuator_device_id {
+        back.push(format!(
+            "switch {} in place of {}",
+            file.actuator_device_id, entry.actuator_device_id
+        ));
+    }
+    (!back.is_empty()).then(|| back.join("; "))
+}
+
 /// The part of a thermostat's state worth keeping over a homeCore restart:
 /// when its switch last changed, a hold or override, and today's figures.
 /// Readings are left out — they change all day, and every sensor says its
@@ -804,6 +826,11 @@ impl Controller {
                     info!(thermostat = %id, "Thermostat {id} uses the settings changed at runtime (kept in homeCore's learned state) over those in the settings file");
                     t.cfg = entry;
                 }
+            } else if let Some(devices) = devices_given_up(file, k) {
+                // The file was edited after a change made while running, so
+                // the file wins, and with it the devices it names. Where one
+                // of those was replaced, that is the old device back.
+                warn!(thermostat = %id, "Thermostat {id}: its entry in the settings file was edited after its devices were changed while running, so the file is used and it is back on the devices the file names ({devices}). If one of those was replaced or is gone, put the new device's id in the file, or choose it again on the thermostat's page");
             }
         }
         self.resubscribe(&before);
@@ -4347,6 +4374,35 @@ override_secs = 86400
         let mut h = f.clone();
         h.setpoint = 22.0;
         assert!(learned_entry(&h, &runtime_change(&f, &g).unwrap()).is_none());
+    }
+
+    /// A replaced sensor is kept as a runtime change. Editing the file's
+    /// entry afterwards makes the file win, old sensor and all, and that is
+    /// said rather than passed over.
+    #[test]
+    fn a_file_edit_after_a_replacement_goes_back_to_the_files_devices_and_says_so() {
+        let f: ThermostatEntry = serde_json::from_value(
+            json!({"id": "o", "name": "O", "sensor_device_ids": ["old"], "setpoint": 21.0}),
+        )
+        .unwrap();
+        let mut replaced = f.clone();
+        replaced.sensor_device_ids = vec!["new".into()];
+        let kept = runtime_change(&f, &replaced).unwrap();
+        // Untouched file: the replacement holds over a restart.
+        assert_eq!(learned_entry(&f, &kept).unwrap().sensor_device_ids, ["new"]);
+        assert!(devices_given_up(&f, &kept).is_some());
+        // Edited file: the file wins, and names the old sensor.
+        let mut edited = f.clone();
+        edited.setpoint = 22.0;
+        assert!(learned_entry(&edited, &kept).is_none());
+        assert_eq!(
+            devices_given_up(&edited, &kept).unwrap(),
+            "sensors old in place of new"
+        );
+        // A change of target only has no devices to go back to.
+        let mut warmer = f.clone();
+        warmer.setpoint = 20.0;
+        assert!(devices_given_up(&edited, &runtime_change(&f, &warmer).unwrap()).is_none());
     }
 
     /// What homeCore holds is °C already — core converted it at ingest — so a

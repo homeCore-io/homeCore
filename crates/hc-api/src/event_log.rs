@@ -128,6 +128,13 @@ impl EventLog {
                 true
             })
             .filter_map(|e| match event_access::view(viewer, e.audience) {
+                View::Whole if e.event_type == "plugin_capabilities" => {
+                    // The two actions homeCore calls itself are not for a
+                    // client to list.
+                    let mut shown = e.clone();
+                    crate::plugin_references::hide_from_clients(&mut shown.event);
+                    Some(shown)
+                }
                 View::Whole => Some(e.clone()),
                 View::PluginUi => Some(LogEntry {
                     seq: e.seq,

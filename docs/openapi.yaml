@@ -1345,7 +1345,8 @@ paths:
         known to name devices and is not asked.
 
         The two actions are homeCore's to call. `GET /plugins`,
-        `GET /plugins/{id}` and `GET /plugins/{id}/capabilities` leave them
+        `GET /plugins/{id}`, `GET /plugins/{id}/capabilities` and the
+        `plugin_capabilities` event leave them
         out of the manifest they serve, so no client lists them as
         something for a person to run.
 
