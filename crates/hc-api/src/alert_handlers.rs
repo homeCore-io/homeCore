@@ -83,6 +83,8 @@ pub async fn create_alert_rule(
     Json(mut rule): Json<AlertRule>,
 ) -> impl IntoResponse {
     rule.id = Uuid::new_v4().to_string();
+    // homeCore's to set, when it turns a rule off.
+    rule.error = None;
     if let Err(msg) = rule.validate() {
         return invalid(msg);
     }
@@ -112,6 +114,18 @@ pub async fn put_alert_rule(
         Err(e) => return failed(e),
     }
     rule.id = id;
+    // A saved rule is one a person has looked at: whatever homeCore turned it
+    // off for (its only device removed) is theirs to have fixed.
+    rule.error = None;
+    if rule
+        .device_ids
+        .iter()
+        .any(|d| d.starts_with(hc_types::alert::DELETED_DEVICE))
+    {
+        return invalid(
+            "it still names a removed device: choose the devices it watches".to_string(),
+        );
+    }
     if let Err(msg) = rule.validate() {
         return invalid(msg);
     }

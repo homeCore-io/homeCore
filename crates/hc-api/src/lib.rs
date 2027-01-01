@@ -33,6 +33,7 @@ pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
 mod device_action_roles;
+pub mod device_replace;
 pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;
@@ -1647,6 +1648,15 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route("/devices/{id}/state", patch(handlers::command_device))
         .route("/devices/{id}/history", get(handlers::device_history))
+        .route("/devices/{id}/uses", get(device_replace::device_uses))
+        .route(
+            "/devices/{id}/replace-with",
+            post(device_replace::replace_device),
+        )
+        .route(
+            "/devices/{id}/replace-with/preview",
+            post(device_replace::preview_replace),
+        )
         .route("/devices/{id}/schema", get(handlers::get_device_schema))
         // Artwork lives on the device (a Sonos speaker serves it from its own
         // LAN address), which a browser generally cannot reach. Core fetches it
