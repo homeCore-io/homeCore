@@ -17,11 +17,15 @@ use serde::Serialize;
 use crate::plugin_health::{HealthProblem, HealthState};
 
 pub const DUPLICATE_INSTANCE: &str = "duplicate_instance";
-/// The heartbeat interval assumed until one is seen.
+/// The heartbeat interval assumed until one is seen, and the shortest one
+/// taken from what is seen. A plugin sends beats between its regular ones
+/// (a second after a notice changes, 2 to 5 s after its devices change, at
+/// any moment of its interval), so a short gap says nothing about the
+/// interval: a plugin's first two beats are often its first regular one and
+/// the one after it registered its devices. Taken as the interval, that gap
+/// would let a duplicate clear mid-fight, or not show, until a whole
+/// interval had passed.
 pub const DEFAULT_INTERVAL: Duration = Duration::seconds(30);
-/// Gaps between one copy's beats shorter than this are early beats, not
-/// its interval.
-pub const MIN_GAP: Duration = Duration::seconds(5);
 /// How long a copy not heard from is remembered.
 pub const KEPT_FOR: Duration = Duration::minutes(10);
 
@@ -33,10 +37,7 @@ pub struct Seen {
     pub pid: Option<u32>,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
-    /// The longest gap seen between two of its heartbeats, leaving out
-    /// those under [`MIN_GAP`]: the SDK sends an early one when a notice
-    /// changes, and taking that as the interval would let a duplicate clear
-    /// mid-fight.
+    /// The longest gap seen between two of its heartbeats.
     #[serde(skip)]
     pub gap: Option<Duration>,
 }
@@ -64,9 +65,7 @@ impl Instances {
         match self.seen.get_mut(&id) {
             Some(s) => {
                 let gap = at - s.last_seen;
-                if gap >= MIN_GAP {
-                    s.gap = Some(s.gap.map_or(gap, |g| g.max(gap)));
-                }
+                s.gap = Some(s.gap.map_or(gap, |g| g.max(gap)));
                 s.last_seen = at;
                 s.pid = inst.pid.or(s.pid);
                 false
@@ -87,15 +86,16 @@ impl Instances {
         }
     }
 
-    /// The heartbeat interval: the longest gap seen between one copy's beats
-    /// (early beats left out, see [`Seen::gap`]).
+    /// The heartbeat interval: the longest gap seen between one copy's
+    /// beats, and never less than [`DEFAULT_INTERVAL`], since the beats in
+    /// between make short gaps (see there).
     pub fn interval(&self) -> Duration {
         self.seen
             .values()
             .filter_map(|s| s.gap)
             .max()
             .unwrap_or(DEFAULT_INTERVAL)
-            .clamp(MIN_GAP, Duration::minutes(5))
+            .clamp(DEFAULT_INTERVAL, Duration::minutes(5))
     }
 
     /// The copies running at once, oldest first: empty unless there are two
@@ -211,6 +211,46 @@ mod tests {
             assert!(
                 i.duplicate(t0 + s(now)).is_some(),
                 "duplicate cleared at t={now}"
+            );
+        }
+    }
+
+    /// A plugin's first minute: its first regular beat, then the one the
+    /// SDK sends a few seconds after its devices are registered (2 to 5 s
+    /// after the change, whenever that is). Those gaps are not its interval.
+    #[test]
+    fn the_beat_after_a_device_change_is_not_taken_as_the_interval() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let s = Duration::seconds;
+        for extra in [2, 5, 6, 8, 12, 25] {
+            let mut i = Instances::default();
+            i.beat(&hb("aaaa", 10), t0);
+            i.beat(&hb("aaaa", 10), t0 + s(extra));
+            assert_eq!(i.interval(), DEFAULT_INTERVAL, "extra beat at {extra} s");
+            // The regular beat a minute after the first: gaps of 60 - extra
+            // and, a minute on with no extra beat, 60.
+            i.beat(&hb("aaaa", 10), t0 + s(60));
+            assert_eq!(i.interval(), s(60 - extra).max(DEFAULT_INTERVAL));
+            i.beat(&hb("aaaa", 10), t0 + s(120));
+            assert_eq!(i.interval(), s(60));
+        }
+    }
+
+    /// Two copies in their first minute, each with its early beat: the
+    /// duplicate shows and stays, though no regular gap has been seen yet.
+    #[test]
+    fn a_duplicate_shows_in_the_first_minute_despite_early_beats() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let s = Duration::seconds;
+        let mut i = Instances::default();
+        i.beat(&hb("aaaa", 10), t0);
+        i.beat(&hb("bbbb", 20), t0 + s(3));
+        i.beat(&hb("aaaa", 10), t0 + s(8));
+        i.beat(&hb("bbbb", 20), t0 + s(9));
+        for now in 9..=59 {
+            assert!(
+                i.duplicate(t0 + s(now)).is_some(),
+                "duplicate not shown at t={now}"
             );
         }
     }
