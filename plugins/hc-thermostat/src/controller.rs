@@ -2091,6 +2091,268 @@ impl Controller {
         self.fx.push(Effect::PluginAlerts(alerts));
     }
 
+    // ── Other plugins' devices it names ─────────────────────────────────
+
+    /// What a thermostat is called where a person reads it.
+    fn called(name: &str) -> String {
+        if name.to_lowercase().contains("thermostat") {
+            name.to_string()
+        } else {
+            format!("{name} thermostat")
+        }
+    }
+
+    /// Every sensor and switch the running thermostats name (homeCore's
+    /// `device_references`): only those in `only`, when given.
+    pub fn references(&self, only: Option<&[String]>) -> Vec<Value> {
+        let wanted = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
+        let mut out = Vec::new();
+        for (id, t) in &self.therms {
+            let called = Self::called(&t.cfg.name);
+            for sensor in t.cfg.sensor_device_ids.iter().filter(|x| wanted(x)) {
+                out.push(json!({
+                    "id": format!("{id}:sensor"),
+                    "device_id": sensor,
+                    "where": format!("{called}, sensor"),
+                    "attribute": t.cfg.sensor_attribute,
+                    "access": "read",
+                }));
+            }
+            let switch = &t.cfg.actuator_device_id;
+            if !switch.is_empty() && wanted(switch) {
+                let mut place = json!({
+                    "id": format!("{id}:switch"),
+                    "device_id": switch,
+                    "where": format!("{called}, switch"),
+                });
+                // Its own payloads from the settings file say nothing homeCore
+                // can check.
+                if t.cfg.actuator_on_cmd.is_none() && t.cfg.actuator_off_cmd.is_none() {
+                    place["attribute"] = json!("on");
+                    place["access"] = json!("set");
+                }
+                out.push(place);
+            }
+        }
+        out
+    }
+
+    /// The thermostats in the settings file that are not running.
+    pub fn skipped(&self) -> &[SkippedEntry] {
+        &self.skipped
+    }
+
+    /// Why `to` can't be thermostat `id`'s sensor, from the device as
+    /// homeCore describes it.
+    fn sensor_problem(&self, id: &str, to: &str, to_device: &Value) -> Option<String> {
+        let t = self.therms.get(id)?;
+        let name = to_device["name"].as_str().unwrap_or(to);
+        if let Some(p) = device_id_problem(to) {
+            return Some(p);
+        }
+        if self.is_ours(to) {
+            return Some("a thermostat isn't a sensor".into());
+        }
+        if t.cfg.actuator_device_id == to {
+            return Some(format!("{name} is this thermostat's switch"));
+        }
+        let attr = &t.cfg.sensor_attribute;
+        let reports = to_device["attributes"][attr].is_number();
+        let declares = matches!(
+            to_device["schema"]["attributes"][attr]["kind"].as_str(),
+            Some("integer" | "float")
+        );
+        (!reports && !declares).then(|| {
+            format!("{name} does not report `{attr}` as a number, which this thermostat reads")
+        })
+    }
+
+    /// Why `to` can't be thermostat `id`'s switch.
+    fn switch_problem(&self, id: &str, to: &str, to_device: &Value) -> Option<String> {
+        let t = self.therms.get(id)?;
+        let name = to_device["name"].as_str().unwrap_or(to);
+        if let Some(p) = device_id_problem(to) {
+            return Some(p);
+        }
+        if t.cfg.actuator_on_cmd.is_some() || t.cfg.actuator_off_cmd.is_some() {
+            return Some(
+                "this thermostat sends its own on and off payloads from the settings file, \
+                 which may not suit another device: change the switch in the settings file"
+                    .into(),
+            );
+        }
+        if self.is_ours(to) {
+            return Some("a thermostat can't switch a thermostat".into());
+        }
+        if t.cfg.sensor_device_ids.iter().any(|x| x == to) {
+            return Some(format!("{name} is one of this thermostat's sensors"));
+        }
+        let declared = &to_device["schema"]["attributes"];
+        if to_device["attributes"].get("locked").is_some() || declared.get("locked").is_some() {
+            return Some(format!("{name} is a lock, not a plug or switch"));
+        }
+        let on = &declared["on"];
+        let reports = to_device["attributes"]["on"].is_boolean();
+        let declares = on["kind"].as_str() == Some("bool");
+        if !reports && !declares {
+            return Some(format!(
+                "{name} does not report `on` as on or off, so it is not a plug or switch"
+            ));
+        }
+        if on.is_object() && on["writable"] == json!(false) {
+            return Some(format!(
+                "{name} reports `on` but does not take it as a command"
+            ));
+        }
+        None
+    }
+
+    /// Use `to` wherever a running thermostat names `from` (homeCore's
+    /// `replace_device_reference`), or with `dry_run` say what that would do.
+    /// One answer per place; a place `to` does not suit is refused with why
+    /// and stays as it is.
+    ///
+    /// A switch is moved as `set_actuator` moves it: the old one is turned
+    /// off first when this thermostat has it on. The change is kept as the
+    /// thermostat's own page keeps one, in homeCore's learned state.
+    ///
+    /// `from_exists` is false when homeCore no longer has the old device: a
+    /// switch that is gone, or offline, cannot be turned off, and the place's
+    /// `note` says so instead of reading as a clean move.
+    pub fn replace_reference(
+        &mut self,
+        from: &str,
+        from_exists: bool,
+        to: &str,
+        to_device: &Value,
+        dry_run: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<Value> {
+        let before = self.used_ids();
+        let mut places = Vec::new();
+        let mut touched = Vec::new();
+        let done = if dry_run { "would_change" } else { "changed" };
+        let ids: Vec<String> = self.therms.keys().cloned().collect();
+        for id in ids {
+            let (called, attr, is_sensor, is_switch, plain) = {
+                let t = &self.therms[&id];
+                (
+                    Self::called(&t.cfg.name),
+                    t.cfg.sensor_attribute.clone(),
+                    t.cfg.sensor_device_ids.iter().any(|x| x == from),
+                    t.cfg.actuator_device_id == from,
+                    t.cfg.actuator_on_cmd.is_none() && t.cfg.actuator_off_cmd.is_none(),
+                )
+            };
+            if is_sensor {
+                let mut place = json!({
+                    "id": format!("{id}:sensor"),
+                    "where": format!("{called}, sensor"),
+                    "attribute": attr,
+                    "access": "read",
+                });
+                match self.sensor_problem(&id, to, to_device) {
+                    Some(reason) => {
+                        place["result"] = json!("refused");
+                        place["reason"] = json!(reason);
+                    }
+                    None => {
+                        place["result"] = json!(done);
+                        if !dry_run {
+                            let t = self.therms.get_mut(&id).expect("listed above");
+                            let mut sensors = Vec::new();
+                            for x in &t.cfg.sensor_device_ids {
+                                let x = if x == from { to } else { x.as_str() };
+                                if !sensors.iter().any(|y: &String| y == x) {
+                                    sensors.push(x.to_string());
+                                }
+                            }
+                            t.cfg.sensor_device_ids = sensors;
+                            t.grace_until = Some(now + Duration::seconds(FIRST_READING_SECS));
+                            info!(thermostat = %id, from, to, "Thermostat {id} now reads sensor {to} in place of {from}, as homeCore asked when the device was replaced");
+                            touched.push(id.clone());
+                        }
+                    }
+                }
+                places.push(place);
+            }
+            if is_switch {
+                let mut place = json!({
+                    "id": format!("{id}:switch"),
+                    "where": format!("{called}, switch"),
+                });
+                if plain {
+                    place["attribute"] = json!("on");
+                    place["access"] = json!("set");
+                }
+                match self.switch_problem(&id, to, to_device) {
+                    Some(reason) => {
+                        place["result"] = json!("refused");
+                        place["reason"] = json!(reason);
+                    }
+                    None => {
+                        place["result"] = json!(done);
+                        // The old switch is turned off first when this
+                        // thermostat has it on. Said when that can't work.
+                        let t = &self.therms[&id];
+                        let on = t.active()
+                            && (self.observed(&id) == Some(true) || t.commanded == Some(true));
+                        let offline = self.seen.get(from).and_then(|s| s.online) == Some(false);
+                        let unreachable = if !from_exists {
+                            Some("is no longer in homeCore")
+                        } else if offline {
+                            Some("is offline")
+                        } else {
+                            None
+                        };
+                        if let (true, Some(why)) = (on, unreachable) {
+                            place["note"] = json!(format!(
+                                "The old switch {from} was on and {why}, so it {} be turned off. \
+                                 Check that it is off.",
+                                if dry_run { "can't" } else { "could not" }
+                            ));
+                            if !dry_run {
+                                warn!(thermostat = %id, from, to, "Thermostat {id} had its old switch {from} on, and {from} {why}: the off command sent before moving to {to} cannot reach it. Check by hand that {from} is off; the thermostat no longer watches it");
+                            }
+                        }
+                        if !dry_run {
+                            // What homeCore knows of the new switch, until it
+                            // says so itself.
+                            let seen = self.seen.entry(to.to_string()).or_default();
+                            seen.has_on = true;
+                            if seen.on.is_none() {
+                                seen.on = to_device["attributes"]["on"].as_bool();
+                            }
+                            info!(thermostat = %id, from, to, "Thermostat {id} now switches {to} in place of {from}, as homeCore asked when the device was replaced");
+                            self.switch_to(&id, to.to_string(), now);
+                            touched.push(id.clone());
+                        }
+                    }
+                }
+                places.push(place);
+            }
+        }
+        for place in places.iter().filter(|p| p["result"] == json!("refused")) {
+            warn!(
+                from, to,
+                place = %place["where"].as_str().unwrap_or_default(),
+                "Not using {to} in place of {from} for {}: {}. It keeps {from}; choose another device for it on the thermostat's page",
+                place["where"].as_str().unwrap_or_default(),
+                place["reason"].as_str().unwrap_or_default()
+            );
+        }
+        if !touched.is_empty() {
+            self.candidates.remove(from);
+            self.keep_runtime_changes();
+            self.resubscribe(&before);
+            touched.dedup();
+            for id in touched {
+                self.evaluate(&id, now);
+            }
+        }
+        places
+    }
+
     /// What the page reads: the skipped entries, and each thermostat's settings.
     pub fn status(&self) -> Value {
         json!({
@@ -3024,6 +3286,207 @@ actuator_device_id = "core.switch_porch_heat"
         assert!(fx.contains(&Effect::Unsubscribe("zwave.mbr_ac".into())));
         assert!(c.remove("den"));
         assert!(sent(&c.take_effects(), "zwave.den_ac").is_empty());
+    }
+
+    fn plug(id: &str, on: bool) -> Value {
+        json!({
+            "device_id": id, "name": "New plug", "attributes": {"on": on},
+            "schema": {"attributes": {"on": {"kind": "bool", "writable": true}}},
+        })
+    }
+
+    /// homeCore replaces a device: a heater that is on must not be left on
+    /// by the old switch. The old one is turned off before the new one is
+    /// used, the change is kept, and the old id is named nowhere after.
+    #[test]
+    fn replacing_a_switch_that_is_on_turns_the_old_one_off_first() {
+        let mut c = started(25.0);
+        // The garage is at 3 °C: its heater runs.
+        switch(&mut c, "heater", true, 1);
+        c.take_effects();
+        assert_eq!(c.t("garage").commanded, Some(true));
+
+        let to = plug("zigbee.plug_9", false);
+        // Asking first changes nothing.
+        let dry = c.replace_reference("heater", true, "zigbee.plug_9", &to, true, at(5));
+        assert_eq!(dry.len(), 1);
+        assert_eq!(dry[0]["result"], json!("would_change"));
+        assert_eq!(dry[0]["where"], json!("Garage Heater Thermostat, switch"));
+        assert_eq!(c.t("garage").cfg.actuator_device_id, "heater");
+        assert!(cmds(&c.take_effects()).is_empty());
+
+        let done = c.replace_reference("heater", true, "zigbee.plug_9", &to, false, at(6));
+        assert_eq!(done[0]["result"], json!("changed"));
+        let fx = c.take_effects();
+        let sent = cmds(&fx);
+        assert_eq!(sent[0], ("heater".to_string(), false), "{sent:?}");
+        let new_on = sent
+            .iter()
+            .position(|x| x == &("zigbee.plug_9".to_string(), true))
+            .unwrap_or_else(|| panic!("the new switch was not turned on: {sent:?}"));
+        assert!(new_on > 0);
+        assert!(!sent.contains(&("heater".to_string(), true)));
+        assert!(fx.contains(&Effect::Subscribe("zigbee.plug_9".into())));
+        assert!(fx.contains(&Effect::Unsubscribe("heater".into())));
+        // Kept as the thermostat's page keeps a change.
+        let kept = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::PersistLearned(doc) => Some(doc.clone()),
+                _ => None,
+            })
+            .expect("kept in learned state");
+        assert_eq!(
+            kept["thermostats"]["garage"]["entry"]["actuator_device_id"],
+            json!("zigbee.plug_9")
+        );
+        assert_eq!(c.t("garage").cfg.actuator_device_id, "zigbee.plug_9");
+
+        // Sent again, nothing names the old switch: nothing to do.
+        assert!(c
+            .replace_reference("heater", true, "zigbee.plug_9", &to, false, at(7))
+            .is_empty());
+        assert!(cmds(&c.take_effects()).is_empty());
+        let only = ["heater".to_string()];
+        assert!(c.references(Some(&only)).is_empty());
+        let only = ["zigbee.plug_9".to_string()];
+        let refs = c.references(Some(&only));
+        assert_eq!(refs[0]["id"], json!("garage:switch"));
+        assert_eq!(refs[0]["access"], json!("set"));
+    }
+
+    /// The old switch is on but offline, or gone from homeCore: it cannot be
+    /// turned off, and the answer says so rather than reading as a clean move.
+    #[test]
+    fn an_old_switch_that_cannot_be_turned_off_is_said() {
+        for (exists, offline, says) in [
+            (false, false, "is no longer in homeCore"),
+            (true, true, "is offline"),
+        ] {
+            let mut c = started(25.0);
+            switch(&mut c, "heater", true, 1);
+            if offline {
+                c.on_availability("heater", false, at(2));
+            }
+            c.take_effects();
+            let to = plug("zigbee.plug_9", false);
+            let dry = c.replace_reference("heater", exists, "zigbee.plug_9", &to, true, at(5));
+            assert!(dry[0]["note"]
+                .as_str()
+                .unwrap()
+                .contains("can't be turned off"));
+            let done = c.replace_reference("heater", exists, "zigbee.plug_9", &to, false, at(6));
+            assert_eq!(done[0]["result"], json!("changed"));
+            let note = done[0]["note"].as_str().unwrap();
+            assert!(
+                note.contains(says) && note.contains("Check that it is off"),
+                "{note}"
+            );
+            // The off is still sent first, in case it does arrive.
+            assert_eq!(cmds(&c.take_effects())[0], ("heater".to_string(), false));
+        }
+        // A switch that is on and reachable moves with nothing to add.
+        let mut c = started(25.0);
+        switch(&mut c, "heater", true, 1);
+        c.take_effects();
+        let to = plug("zigbee.plug_9", false);
+        let done = c.replace_reference("heater", true, "zigbee.plug_9", &to, false, at(6));
+        assert!(done[0].get("note").is_none(), "{done:?}");
+    }
+
+    /// A thermostat set to Off leaves its switch alone when it is replaced.
+    #[test]
+    fn replacing_the_switch_of_a_thermostat_that_is_off_sends_nothing() {
+        let mut c = started(25.0);
+        switch(&mut c, "zwave.den_ac", true, 1);
+        c.take_effects();
+        let done = c.replace_reference(
+            "zwave.den_ac",
+            true,
+            "zigbee.plug_9",
+            &plug("zigbee.plug_9", false),
+            false,
+            at(5),
+        );
+        assert_eq!(done[0]["result"], json!("changed"));
+        assert!(cmds(&c.take_effects()).is_empty());
+    }
+
+    /// A new device that is not what the place needs is refused with why,
+    /// and the place keeps the old device.
+    #[test]
+    fn a_device_that_is_no_sensor_or_no_switch_is_refused_per_place() {
+        let mut c = started(25.0);
+        c.take_effects();
+        let refused = |c: &mut Controller, from: &str, to: Value| -> String {
+            let id = to["device_id"].as_str().unwrap().to_string();
+            let got = c.replace_reference(from, true, &id, &to, false, at(5));
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got[0]["result"], json!("refused"), "{got:?}");
+            got[0]["reason"].as_str().unwrap().to_string()
+        };
+        // A door sensor reports no temperature.
+        let why = refused(
+            &mut c,
+            "yolink.mbr_temp",
+            json!({"device_id": "yolink.door", "name": "Door", "attributes": {"open": false}}),
+        );
+        assert!(why.contains("does not report `temperature`"), "{why}");
+        // A lock, a sensor with no `on`, a read-only `on`, a thermostat, and
+        // the thermostat's own sensor are no switch.
+        for (to, says) in [
+            (
+                json!({"device_id": "zwave.lock", "name": "Lock",
+                       "attributes": {"on": true, "locked": true}}),
+                "is a lock",
+            ),
+            (
+                json!({"device_id": "yolink.door", "name": "Door", "attributes": {"open": false}}),
+                "does not report `on`",
+            ),
+            (
+                json!({"device_id": "shelly.meter", "name": "Meter", "attributes": {"on": true},
+                       "schema": {"attributes": {"on": {"kind": "bool", "writable": false}}}}),
+                "does not take it as a command",
+            ),
+            (
+                json!({"device_id": "thermostat.office", "attributes": {"on": true}}),
+                "can't switch a thermostat",
+            ),
+            (
+                json!({"device_id": "yolink.mbr_temp", "attributes": {"on": true}}),
+                "one of this thermostat's sensors",
+            ),
+        ] {
+            let why = refused(&mut c, "zwave.mbr_ac", to);
+            assert!(why.contains(says), "{why}");
+        }
+        assert_eq!(c.t("mbr").cfg.actuator_device_id, "zwave.mbr_ac");
+        assert_eq!(c.t("mbr").cfg.sensor_device_ids, ["yolink.mbr_temp"]);
+        let fx = c.take_effects();
+        assert!(cmds(&fx).is_empty());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::PersistLearned(_))));
+    }
+
+    /// A replaced sensor is read from then on, and the old one no longer is.
+    #[test]
+    fn a_replaced_sensor_is_the_one_read() {
+        let mut c = started(19.0);
+        c.take_effects();
+        let to = json!({"device_id": "zigbee.temp_2", "name": "New sensor",
+                        "attributes": {"temperature": 19.0}});
+        let done = c.replace_reference("yolink.mbr_temp", true, "zigbee.temp_2", &to, false, at(5));
+        assert_eq!(done[0]["result"], json!("changed"));
+        assert_eq!(done[0]["attribute"], json!("temperature"));
+        let fx = c.take_effects();
+        assert!(fx.contains(&Effect::Subscribe("zigbee.temp_2".into())));
+        assert!(fx.contains(&Effect::Unsubscribe("yolink.mbr_temp".into())));
+        // The new sensor says the room is warm: the AC comes on. The old
+        // one saying so does nothing.
+        temp(&mut c, "yolink.mbr_temp", 30.0, 30);
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
+        temp(&mut c, "zigbee.temp_2", 25.0, 31);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac"), [true]);
     }
 
     /// H5 + M7: a new switch must show it is one; the old one is turned off.

@@ -524,6 +524,41 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
                 RequiresRole::Admin,
                 false,
             ),
+            action(
+                "device_references",
+                "Devices it names",
+                "The sensors and switches the thermostats name, for homeCore to show where a \
+                 device is used. `device_ids` narrows it to those.",
+                Some(json!({
+                    "type": "object",
+                    "properties": { "device_ids": { "type": "array", "items": { "type": "string" } } }
+                })),
+                RequiresRole::ReadOnly,
+                false,
+            ),
+            // Open to whoever is signed in, as choosing a thermostat's sensors
+            // and switch on its page is: the plugin itself asks that the
+            // caller may command devices.
+            action(
+                "replace_device_reference",
+                "Use another device",
+                "Uses device `to` wherever a thermostat names `from`, when homeCore replaces \
+                 a device. A switch that is on is turned off before the new one is used. \
+                 Needs `to_device` (the new device as homeCore knows it); `dry_run` only says \
+                 what would change.",
+                Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string" },
+                        "to": { "type": "string" },
+                        "to_device": { "type": "object" },
+                        "dry_run": { "type": "boolean", "default": false }
+                    },
+                    "required": ["from", "to", "to_device"]
+                })),
+                RequiresRole::SignedIn,
+                false,
+            ),
         ],
         // Its switches are other plugins' devices: commanded through
         // homeCore's API, so homeCore checks, records and confirms each one.

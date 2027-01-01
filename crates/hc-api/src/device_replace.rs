@@ -40,6 +40,7 @@ use crate::auth_middleware::{
     AutomationsRead, AutomationsWrite, DevicesRead, DevicesWrite, ScenesWrite,
 };
 use crate::handlers::DeviceIdPath;
+use crate::plugin_references::{self, PluginPlaces, PluginReferences};
 use crate::{audit, AppState};
 
 fn failed(e: impl std::fmt::Display) -> Response {
@@ -145,6 +146,11 @@ pub async fn device_uses(
     out["count"] = json!(uses.count());
     out["by_hand_count"] = json!(uses.by_hand_count());
     merge(&mut out, json!(uses));
+    // And the plugins whose own settings name it. Not part of `count`, which
+    // stays what homeCore itself holds and can rewrite.
+    let plugins = plugin_references::references(&s, std::slice::from_ref(&id)).await;
+    out["plugin_count"] = json!(plugin_references::count_references(&plugins));
+    out["plugins"] = json!(plugins);
     Json(out).into_response()
 }
 
@@ -198,13 +204,21 @@ struct Plan {
     /// A name taken from a device that is gone: only what it was called.
     name_of_gone: Option<String>,
     room: RoomChange,
+    /// What each plugin whose settings name the old device would do (its
+    /// answer to a dry run), and the plugins that could not be asked.
+    plugins: Vec<PluginPlaces>,
 }
 
 fn bad(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<Response>> {
+async fn plan(
+    s: &AppState,
+    claims: &hc_auth::Claims,
+    from: &str,
+    body: &ReplaceBody,
+) -> Result<Plan, Box<Response>> {
     let to = body.to.trim();
     if hc_types::device_id::split(to).is_none() {
         return Err(Box::new(crate::handlers::not_a_device_id(to)));
@@ -225,7 +239,14 @@ async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<
     let old = loaded.device(from).cloned();
     let house = loaded.house();
     let uses = device_uses::uses_of(from, Some(to), &house);
-    let needs = device_uses::needs_of(from, &house);
+    let mut needs = device_uses::needs_of(from, &house);
+    // What plugins would do with it in their own settings. A place a plugin
+    // would change, and says which attribute or action it uses, is checked
+    // against the new device like homeCore's own places.
+    let to_device = plugin_references::describe_device(&new, loaded.schemas.get(to));
+    let plugins =
+        plugin_references::replace(s, claims, from, old.is_some(), &to_device, true).await;
+    needs.extend(plugin_needs(&plugins));
     let problems = device_uses::compatibility(
         &needs,
         loaded.schemas.get(from),
@@ -321,7 +342,50 @@ async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<
         names_note,
         name_of_gone,
         room,
+        plugins,
     })
+}
+
+/// What the places plugins would change ask of the device, where they say.
+fn plugin_needs(plugins: &[PluginPlaces]) -> Vec<device_uses::Need> {
+    let mut out = Vec::new();
+    for p in plugins {
+        for place in p.places.iter().filter(|x| x.is("would_change")) {
+            let by = device_uses::UsedBy {
+                kind: "plugin",
+                id: p.plugin_id.clone(),
+                name: place.place.clone(),
+            };
+            if let Some(attribute) = &place.attribute {
+                out.push(device_uses::Need {
+                    ask: if place.access.as_deref() == Some("set") {
+                        device_uses::Ask::Set
+                    } else {
+                        device_uses::Ask::Read
+                    },
+                    name: attribute.clone(),
+                    used_by: vec![by.clone()],
+                });
+            }
+            if let Some(action) = &place.action {
+                out.push(device_uses::Need {
+                    ask: device_uses::Ask::Action,
+                    name: action.clone(),
+                    used_by: vec![by],
+                });
+            }
+        }
+    }
+    out
+}
+
+/// How many places plugins changed or would change.
+fn plugin_count(plugins: &[PluginPlaces], result: &str) -> usize {
+    plugins
+        .iter()
+        .flat_map(|p| &p.places)
+        .filter(|x| x.is(result))
+        .count()
 }
 
 impl Plan {
@@ -413,13 +477,13 @@ impl Plan {
 /// `{id}`'s place would change. Changes nothing.
 pub async fn preview_replace(
     State(s): State<AppState>,
-    _: DevicesWrite,
+    DevicesWrite(claims): DevicesWrite,
     _: AutomationsWrite,
     _: ScenesWrite,
     DeviceIdPath(from): DeviceIdPath,
     Json(body): Json<ReplaceBody>,
 ) -> Response {
-    let p = match plan(&s, &from, &body).await {
+    let p = match plan(&s, &claims, &from, &body).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -439,6 +503,8 @@ pub async fn preview_replace(
         "to": who(&s, &p.loaded, &p.to).await,
         "changes": changes,
         "count": p.uses.count(),
+        "plugins": p.plugins,
+        "plugin_count": plugin_count(&p.plugins, "would_change"),
         "by_hand": p.by_hand(),
         "names": p.names_json(),
         "room": p.room_json(),
@@ -571,7 +637,7 @@ pub async fn replace_device(
     DeviceIdPath(from): DeviceIdPath,
     Json(body): Json<ReplaceBody>,
 ) -> Response {
-    let p = match plan(&s, &from, &body).await {
+    let p = match plan(&s, &claims, &from, &body).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -742,14 +808,67 @@ pub async fn replace_device(
         }
     }
 
+    // 8. The plugins whose own settings name the old device, last: by now
+    //    everything homeCore holds names the new one. Each answers for its
+    //    own places; one that refuses, may not be changed by this caller or
+    //    cannot be asked is said, and sending the request again once it can
+    //    finishes it.
+    //    The new device as it is now: it may just have taken the name, the
+    //    room and whether it counts for security.
+    let to_now = match s.store.get_device(&to).await {
+        Ok(Some(d)) => Some(d),
+        _ => p.loaded.device(&to).cloned(),
+    };
+    let to_device = to_now
+        .as_ref()
+        .map(|d| plugin_references::describe_device(d, p.loaded.schemas.get(&to)))
+        .unwrap_or_else(|| json!({ "device_id": to }));
+    let from_exists = matches!(s.store.get_device(&from).await, Ok(Some(_)));
+    let plugins =
+        plugin_references::replace(&s, &claims, &from, from_exists, &to_device, false).await;
+    for plugin in &plugins {
+        if !plugin.asked {
+            out.failed.push(json!({
+                "step": "plugin",
+                "plugin_id": plugin.plugin_id,
+                "id": null,
+                "name": null,
+                "error": format!(
+                    "could not be asked: {}",
+                    plugin.reason.as_deref().unwrap_or("no reason given")
+                ),
+            }));
+        }
+        for place in plugin
+            .places
+            .iter()
+            .filter(|x| x.is("refused") || x.is("not_allowed"))
+        {
+            out.failed.push(json!({
+                "step": "plugin",
+                "plugin_id": plugin.plugin_id,
+                "id": place.id,
+                "name": place.place,
+                "error": place.reason.as_deref().unwrap_or("the plugin did not change it"),
+            }));
+        }
+    }
+    let plugins_changed = plugin_count(&plugins, "changed");
+
     let complete = out.failed.is_empty();
     if complete {
         tracing::info!(
             from = %from,
             to = %to,
             changed = out.count(),
-            "Device {to} is now used in place of {from}: {} place(s) changed{}{}",
+            plugin_places = plugins_changed,
+            "Device {to} is now used in place of {from}: {} place(s) changed{}{}{}",
             out.count(),
+            if plugins_changed > 0 {
+                format!(", {plugins_changed} more in plugins' own settings")
+            } else {
+                String::new()
+            },
             if out.name { ", and it took the name" } else { "" },
             if out.room { ", and the room" } else { "" },
         );
@@ -780,6 +899,7 @@ pub async fn replace_device(
         "take_room": body.take_room,
         "accept_missing": body.accept_missing,
         "changed": out.changed(),
+        "plugins": plugins,
         "failed": out.failed,
         "by_hand": by_hand,
     });
@@ -810,6 +930,8 @@ pub async fn replace_device(
         "to": who(&s, &now, &to).await,
         "changed": out.changed(),
         "count": out.count(),
+        "plugins": plugins,
+        "plugin_count": plugins_changed,
         "by_hand": by_hand,
         "failed": out.failed,
         "names": names,
@@ -1096,8 +1218,30 @@ pub(crate) async fn clean_up_removed(s: &AppState, id: &str, canonical: Option<&
     })
 }
 
+/// The plugins whose own settings name a device about to be removed, asked
+/// while they can still answer for it. Removing tells no plugin to drop
+/// anything: what a thermostat reads or switches is its owner's to decide,
+/// so the places are said and stay.
+pub async fn plugins_naming(s: &AppState, ids: &[String]) -> Vec<PluginReferences> {
+    let plugins = plugin_references::references(s, ids).await;
+    for p in &plugins {
+        for r in &p.references {
+            tracing::warn!(
+                plugin_id = %p.plugin_id,
+                device_id = %r.device_id,
+                place = %r.place,
+                "Device {} is being removed while plugin {} still names it ({}). The plugin                  keeps the id; give that place another device in the plugin's settings",
+                r.device_id,
+                p.plugin_id,
+                r.place
+            );
+        }
+    }
+    plugins
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rule_file_store::RuleFileStore;
     use hc_types::rule::Scene;
@@ -1155,6 +1299,18 @@ mod tests {
     /// device can be: three automations (by id, by name, in a script), a
     /// scene, an alert rule, an ignore, a group, a threshold and a rotation.
     async fn house() -> (tempfile::TempDir, AppState) {
+        let (dir, s, rules) = empty_house().await;
+        fill(&s, &rules).await;
+        (dir, s)
+    }
+
+    /// A house with nothing in it.
+    pub(crate) async fn empty_state() -> (tempfile::TempDir, AppState) {
+        let (dir, s, _) = empty_house().await;
+        (dir, s)
+    }
+
+    async fn empty_house() -> (tempfile::TempDir, AppState, RuleFileStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = hc_state::StateStore::open(
             dir.path().join("state.redb").to_str().unwrap(),
@@ -1166,8 +1322,10 @@ mod tests {
         let mut params = crate::AppStateParams::new(store, hc_core::EventBus::new(256), jwt);
         let rules = RuleFileStore::new(dir.path().join("rules"));
         params.rule_file_store = Some(rules.clone());
-        let s = AppState::new(params);
+        (dir, AppState::new(params), rules)
+    }
 
+    async fn fill(s: &AppState, rules: &RuleFileStore) {
         let mut old = device(
             OLD,
             "Laundry Door",
@@ -1264,7 +1422,6 @@ mod tests {
             )
             .await
             .unwrap();
-        (dir, s)
     }
 
     async fn answer(res: Response) -> (StatusCode, Value) {
@@ -1591,5 +1748,245 @@ mod tests {
         let to = s.store.get_device(NEW).await.unwrap().unwrap();
         assert_eq!(to.effective_name(), "Laundry Door");
         assert_eq!(uses(&s, OLD).await["count"], json!(0));
+    }
+
+    // ── Plugins whose own settings name the device ──────────────────────
+
+    use crate::management_rpc::ManagementRpc;
+    use crate::plugin_references::tests::add_plugin;
+    use crate::plugin_references::{LIST_ACTION, REPLACE_ACTION};
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in thermostat plugin: it reads `sensor` (an attribute it
+    /// names) and switches `switch`, and refuses a switch until `takes`.
+    #[derive(Clone)]
+    struct Thermo {
+        sensor: Arc<Mutex<String>>,
+        switch: Arc<Mutex<String>>,
+        /// Whether it accepts the new device as its switch.
+        takes: Arc<Mutex<bool>>,
+        attribute: &'static str,
+    }
+
+    impl Thermo {
+        fn new(attribute: &'static str) -> Self {
+            Self {
+                sensor: Arc::new(Mutex::new(OLD.into())),
+                switch: Arc::new(Mutex::new(OLD.into())),
+                takes: Arc::new(Mutex::new(false)),
+                attribute,
+            }
+        }
+
+        fn rpc(&self) -> ManagementRpc {
+            let t = self.clone();
+            ManagementRpc::answered_by(move |plugin, cmd| {
+                if plugin != "plugin.thermo" {
+                    return None;
+                }
+                let sensor = t.sensor.lock().unwrap().clone();
+                let switch = t.switch.lock().unwrap().clone();
+                if cmd["action"] == json!(LIST_ACTION) {
+                    return Some(json!({ "status": "ok", "references": [
+                        { "id": "office:sensor", "device_id": sensor,
+                          "where": "Office thermostat, sensor",
+                          "attribute": t.attribute, "access": "read" },
+                        { "id": "office:switch", "device_id": switch,
+                          "where": "Office thermostat, switch",
+                          "attribute": "open", "access": "set" },
+                    ]}));
+                }
+                assert_eq!(cmd["action"], json!(REPLACE_ACTION));
+                let (from, to) = (cmd["from"].as_str().unwrap(), cmd["to"].as_str().unwrap());
+                let dry = cmd["dry_run"] == json!(true);
+                let mut places = Vec::new();
+                if sensor == from {
+                    if !dry {
+                        *t.sensor.lock().unwrap() = to.into();
+                    }
+                    places.push(json!({
+                        "id": "office:sensor", "where": "Office thermostat, sensor",
+                        "result": if dry { "would_change" } else { "changed" },
+                        "attribute": t.attribute, "access": "read",
+                    }));
+                }
+                if switch == from {
+                    if *t.takes.lock().unwrap() {
+                        if !dry {
+                            *t.switch.lock().unwrap() = to.into();
+                        }
+                        places.push(json!({
+                            "id": "office:switch", "where": "Office thermostat, switch",
+                            "result": if dry { "would_change" } else { "changed" },
+                        }));
+                    } else {
+                        places.push(json!({
+                            "id": "office:switch", "where": "Office thermostat, switch",
+                            "result": "refused",
+                            "reason": "Contact 3 does not take on and off",
+                        }));
+                    }
+                }
+                Some(json!({ "status": "ok", "places": places }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugins_own_settings_are_listed_replaced_and_finished_by_a_second_run() {
+        let (_dir, s) = house().await;
+        let thermo = Thermo::new("battery_pct");
+        let s = s.with_management_rpc(thermo.rpc());
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        add_plugin(
+            &s,
+            "plugin.bridge",
+            "stopped",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+
+        // Uses: the plugin's places beside homeCore's own, which `count`
+        // still is; the stopped plugin is named, not left out.
+        let u = uses(&s, OLD).await;
+        assert_eq!(u["count"], json!(8));
+        assert_eq!(u["plugin_count"], json!(2));
+        assert_eq!(u["plugins"][0]["plugin_id"], json!("plugin.bridge"));
+        assert_eq!(u["plugins"][0]["asked"], json!(false));
+        assert_eq!(u["plugins"][0]["reason"], json!("it is stopped"));
+        assert_eq!(
+            u["plugins"][1]["references"][0]["where"],
+            json!("Office thermostat, sensor")
+        );
+
+        // The preview: one place would change, one is refused with why.
+        let (status, p) = preview(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{p}");
+        assert_eq!(p["plugin_count"], json!(1));
+        let places = &p["plugins"][1]["places"];
+        assert_eq!(places[0]["result"], json!("would_change"));
+        assert_eq!(places[1]["result"], json!("refused"));
+        assert_eq!(
+            places[1]["reason"],
+            json!("Contact 3 does not take on and off")
+        );
+        assert_eq!(
+            *thermo.sensor.lock().unwrap(),
+            OLD,
+            "a preview changes nothing"
+        );
+
+        // Replacing: homeCore's places all move, the sensor moves, the
+        // switch is refused and the stopped plugin could not be asked. None
+        // of that stops the rest, and all of it is said.
+        let (status, r) = replace(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["count"], json!(8));
+        assert_eq!(r["plugin_count"], json!(1));
+        assert_eq!(r["complete"], json!(false));
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2, "{r}");
+        assert!(failed.iter().all(|f| f["step"] == json!("plugin")));
+        assert_eq!(failed[0]["plugin_id"], json!("plugin.bridge"));
+        assert!(failed[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not be asked"));
+        assert_eq!(failed[1]["name"], json!("Office thermostat, switch"));
+        assert_eq!(*thermo.sensor.lock().unwrap(), NEW);
+        assert_eq!(*thermo.switch.lock().unwrap(), OLD);
+        // homeCore's own places are done, which is what the app's own
+        // documents wait for.
+        assert_eq!(uses(&s, OLD).await["count"], json!(0));
+        assert_eq!(uses(&s, OLD).await["plugin_count"], json!(1));
+
+        // Later the plugin takes it and the other plugin runs again (and
+        // names nothing): the same request finishes the job.
+        *thermo.takes.lock().unwrap() = true;
+        s.plugins.write().await.remove("plugin.bridge");
+        let (status, r) = replace(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["complete"], json!(true), "{r}");
+        assert_eq!(r["count"], json!(0));
+        assert_eq!(r["plugin_count"], json!(1));
+        assert_eq!(*thermo.switch.lock().unwrap(), NEW);
+        let u = uses(&s, OLD).await;
+        assert_eq!(u["plugin_count"], json!(0));
+        assert_eq!(u["plugins"], json!([]));
+
+        // The audit entry carries what the plugins did.
+        let log = s
+            .store
+            .query_audit(&hc_state::audit_store::AuditQuery::default())
+            .await
+            .unwrap();
+        let entry = log
+            .iter()
+            .find(|e| e.event_type == "device.replaced")
+            .unwrap();
+        assert!(entry.detail["plugins"].is_array(), "{:?}", entry.detail);
+    }
+
+    #[tokio::test]
+    async fn what_a_plugin_reads_is_checked_against_the_new_device() {
+        let (_dir, s) = house().await;
+        // The new device reports no temperature.
+        let thermo = Thermo::new("temperature");
+        let s = s.with_management_rpc(thermo.rpc());
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        let (_, p) = preview(&s, OLD, body(false, false)).await;
+        let problem = p["compatibility"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == json!("temperature"))
+            .unwrap_or_else(|| panic!("{p}"));
+        assert_eq!(problem["problem"], json!("missing"));
+        assert_eq!(problem["used_by"][0]["kind"], json!("plugin"));
+        assert_eq!(problem["used_by"][0]["id"], json!("plugin.thermo"));
+        assert_eq!(
+            problem["used_by"][0]["name"],
+            json!("Office thermostat, sensor")
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_device_says_which_plugins_still_name_it_and_tells_them_nothing() {
+        let (_dir, s) = house().await;
+        let thermo = Thermo::new("battery_pct");
+        let s = s.with_management_rpc(thermo.rpc());
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        let res = crate::handlers::delete_device(
+            State(s.clone()),
+            DevicesWrite(admin()),
+            DeviceIdPath(OLD.into()),
+        )
+        .await
+        .into_response();
+        let (status, r) = answer(res).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["plugins"][0]["plugin_id"], json!("plugin.thermo"));
+        assert_eq!(r["plugins"][0]["references"].as_array().unwrap().len(), 2);
+        // The plugin keeps what it names: only a person changes that.
+        assert_eq!(*thermo.sensor.lock().unwrap(), OLD);
+        assert_eq!(uses(&s, OLD).await["plugin_count"], json!(2));
     }
 }

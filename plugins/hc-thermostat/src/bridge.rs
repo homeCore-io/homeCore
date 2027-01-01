@@ -64,6 +64,20 @@ pub enum Mgmt {
         id: Option<String>,
         setpoint: f64,
     },
+    /// homeCore's `device_references`: the sensors and switches named.
+    References(Option<Vec<String>>),
+    /// homeCore's `replace_device_reference`: use `to` where `from` is named.
+    ReplaceReference {
+        from: String,
+        to: String,
+        to_device: Value,
+        /// False when homeCore no longer has the old device.
+        from_exists: bool,
+        dry_run: bool,
+        /// Whether whoever asked may command devices, which is what choosing
+        /// a thermostat's sensors and switch on its page takes.
+        allowed: bool,
+    },
 }
 
 impl Mgmt {
@@ -97,6 +111,35 @@ impl Mgmt {
                 }),
                 _ => Err("fix_entry needs `index` and `setpoint` (°C)".to_string()),
             },
+            "device_references" => Ok(Mgmt::References(
+                cmd.get("device_ids").and_then(Value::as_array).map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                }),
+            )),
+            "replace_device_reference" => match (
+                cmd.get("from").and_then(Value::as_str),
+                cmd.get("to").and_then(Value::as_str),
+            ) {
+                (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() && from != to => {
+                    Ok(Mgmt::ReplaceReference {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        to_device: cmd.get("to_device").cloned().unwrap_or(Value::Null),
+                        from_exists: cmd
+                            .get("from_exists")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        dry_run: cmd.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+                        allowed: plugin_sdk_rs::Caller::from_cmd(cmd)
+                            .is_some_and(|c| c.has_scope("devices:command")),
+                    })
+                }
+                _ => Err(
+                    "replace_device_reference needs two different ids, `from` and `to`".to_string(),
+                ),
+            },
             _ => return None,
         })
     }
@@ -111,6 +154,8 @@ pub const MGMT_ACTIONS: &[&str] = &[
     "add_thermostat",
     "remove_thermostat",
     "fix_entry",
+    "device_references",
+    "replace_device_reference",
 ];
 
 pub struct Bridge {
@@ -333,7 +378,92 @@ impl Bridge {
                     Err(e) => err(e.to_string()),
                 }
             }
+            Mgmt::References(only) => {
+                let mut references = self.ctl.references(only.as_deref());
+                references.extend(self.not_running(only.as_deref()).into_iter().map(
+                    |(place, device_id)| {
+                        let mut r = place;
+                        r["device_id"] = json!(device_id);
+                        r
+                    },
+                ));
+                json!({ "status": "ok", "references": references })
+            }
+            Mgmt::ReplaceReference {
+                from,
+                to,
+                to_device,
+                from_exists,
+                dry_run,
+                allowed,
+            } => {
+                if !allowed {
+                    warn!(from, to, "Refused to use {to} in place of {from} in the thermostats: whoever asked may not command devices (`devices:command`), which choosing a thermostat's sensors and switch takes. Nothing was changed");
+                    return err(
+                        "choosing a thermostat's sensors and switch takes `devices:command`,                          which whoever asked does not hold"
+                            .into(),
+                    );
+                }
+                if !to_device.is_object() {
+                    return err(
+                        "replace_device_reference needs `to_device`, the new device as homeCore                          knows it: without it nothing says it is a sensor or a switch"
+                            .into(),
+                    );
+                }
+                let mut places =
+                    self.ctl
+                        .replace_reference(&from, from_exists, &to, &to_device, dry_run, now);
+                // A thermostat that does not run is only in the settings
+                // file, which changing would restart every thermostat.
+                let only = [from.clone()];
+                for (mut place, _) in self.not_running(Some(&only)) {
+                    place["result"] = json!("refused");
+                    place["reason"] = json!(
+                        "this thermostat is not running because its settings have a problem:                          fix that on the Thermostats page, then replace the device again"
+                    );
+                    places.push(place);
+                }
+                json!({ "status": "ok", "places": places })
+            }
         }
+    }
+
+    /// The devices named by the thermostats in the settings file that do not
+    /// run, as places (without a result) with the device each names.
+    fn not_running(&self, only: Option<&[String]>) -> Vec<(Value, String)> {
+        let wanted = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
+        let mut out = Vec::new();
+        for s in self.ctl.skipped() {
+            let named = match config::named_in_file(&self.config_path, s.index) {
+                Ok(Some(n)) => n,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!(error = %e, "Could not read which devices the thermostat that is not running ({}) names: {e}. It is left out of what homeCore is told; asked again the next time", s.called());
+                    continue;
+                }
+            };
+            let key = s.id.clone().unwrap_or_else(|| format!("entry{}", s.index));
+            let called = s.called();
+            for sensor in named.sensors.iter().filter(|x| wanted(x)) {
+                out.push((
+                    json!({
+                        "id": format!("{key}:sensor"),
+                        "where": format!("{called} (not running), sensor"),
+                    }),
+                    sensor.clone(),
+                ));
+            }
+            if !named.switch.is_empty() && wanted(&named.switch) {
+                out.push((
+                    json!({
+                        "id": format!("{key}:switch"),
+                        "where": format!("{called} (not running), switch"),
+                    }),
+                    named.switch.clone(),
+                ));
+            }
+        }
+        out
     }
 
     /// Do what the controller decided, in order.
@@ -578,6 +708,34 @@ mod tests {
                 "{a}"
             );
         }
+    }
+
+    /// Replacing is open to whoever is signed in, so the plugin itself asks
+    /// that the caller may command devices; without a caller nobody may.
+    #[test]
+    fn replacing_a_reference_is_allowed_by_the_callers_scopes() {
+        let cmd = |scopes: Value| {
+            json!({"action": "replace_device_reference", "from": "a.b", "to": "c.d",
+                   "to_device": {}, "dry_run": true, "caller": {"scopes": scopes}})
+        };
+        let allowed = |v: Value| match Mgmt::of(&v) {
+            Some(Ok(Mgmt::ReplaceReference { allowed, .. })) => allowed,
+            _ => panic!("not read: {v}"),
+        };
+        assert!(allowed(cmd(json!(["devices:read", "devices:command"]))));
+        assert!(!allowed(cmd(json!(["devices:read"]))));
+        assert!(!allowed(
+            json!({"action": "replace_device_reference", "from": "a.b", "to": "c.d"})
+        ));
+        assert!(Mgmt::of(
+            &json!({"action": "replace_device_reference", "from": "a.b", "to": "a.b"})
+        )
+        .unwrap()
+        .is_err());
+        assert!(matches!(
+            Mgmt::of(&json!({"action": "device_references", "device_ids": ["a.b"]})),
+            Some(Ok(Mgmt::References(Some(ids)))) if ids == ["a.b"]
+        ));
     }
 
     #[test]

@@ -1325,6 +1325,12 @@ pub async fn delete_device(
         }
     };
 
+    // The plugins whose own settings name it, asked while it still exists.
+    let named_by = if devices_before_delete.iter().any(|d| d.device_id == id) {
+        crate::device_replace::plugins_naming(&s, std::slice::from_ref(&id)).await
+    } else {
+        Vec::new()
+    };
     remember_removed(&s, &devices_before_delete, &id).await;
     match s.store.delete_device(&id).await {
         Ok(false) => {
@@ -1364,6 +1370,9 @@ pub async fn delete_device(
             "deleted": true,
             "affected_rules": affected_rules,
             "cleaned": cleaned,
+            // Not cleaned: the plugins whose own settings still name it, and
+            // those that could not be asked.
+            "plugins": named_by,
         })),
     )
         .into_response()
@@ -1510,6 +1519,19 @@ pub async fn bulk_delete_devices(
         }
     };
 
+    // The plugins whose own settings name any of them, asked once and while
+    // the devices still exist.
+    let known: Vec<String> = ids
+        .iter()
+        .filter(|id| devices_before_delete.iter().any(|d| d.device_id == **id))
+        .cloned()
+        .collect();
+    let named_by = if known.is_empty() {
+        Vec::new()
+    } else {
+        crate::device_replace::plugins_naming(&s, &known).await
+    };
+
     for id in &ids {
         remember_removed(&s, &devices_before_delete, id).await;
         match s.store.delete_device(id).await {
@@ -1566,6 +1588,7 @@ pub async fn bulk_delete_devices(
             "not_found": not_found,
             "affected_rules": affected_rules,
             "cleaned": cleaned,
+            "plugins": named_by,
         })),
     )
         .into_response()
@@ -3051,6 +3074,9 @@ pub async fn delete_mode(
                 .into_response();
         }
     };
+    // The plugins whose own settings follow it keep its id: said in the log
+    // (this route answers with no body), while they can still be asked.
+    crate::device_replace::plugins_naming(&s, std::slice::from_ref(&id)).await;
     if let Err(e) = hc_core::mode_manager::remove_mode(&path, &id) {
         return (
             StatusCode::NOT_FOUND,
@@ -5242,6 +5268,7 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
                 crate::plugin_runtime_handlers::as_seen_placed(r, &hosted, &hosted_contained);
             crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut placed);
             let mut seen = json!(placed);
+            crate::plugin_references::hide_from_clients(&mut seen);
             if let Some((p, mp)) = &publishers {
                 let publisher = p.publisher_of(&r.plugin_id);
                 seen["publisher_label"] = json!(if publisher.is_empty() {
@@ -7550,6 +7577,7 @@ pub async fn get_plugin(
                 crate::plugin_runtime_handlers::as_seen_placed(rec, &hosted, &hosted_contained);
             crate::plugin_runtime_handlers::with_runtime_word(&s, &map, &mut placed);
             let mut seen = json!(placed);
+            crate::plugin_references::hide_from_clients(&mut seen);
             if let Some((p, mp)) = &publishers {
                 with_identity(&mut seen, &id, p, mp);
             }
@@ -7570,7 +7598,11 @@ pub async fn get_plugin_capabilities(
 ) -> impl IntoResponse {
     let map = s.plugins.read().await;
     match map.get(&id).and_then(|r| r.capabilities.as_ref()) {
-        Some(caps) => (StatusCode::OK, Json(json!(caps))).into_response(),
+        Some(caps) => {
+            let mut caps = json!(caps);
+            crate::plugin_references::hide_from_clients(&mut caps);
+            (StatusCode::OK, Json(caps)).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "capabilities not published" })),

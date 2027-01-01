@@ -22,7 +22,7 @@ fn action(id: &str, label: &str, description: &str, role: RequiresRole) -> Actio
 }
 
 /// Every action [`crate::engine`] answers.
-pub const ACTIONS: [&str; 12] = [
+pub const ACTIONS: [&str; 14] = [
     "status",
     "readings",
     "track",
@@ -35,6 +35,8 @@ pub const ACTIONS: [&str; 12] = [
     "node_settings",
     "save_node_settings",
     "set_periods",
+    "device_references",
+    "replace_device_reference",
 ];
 
 pub fn manifest() -> Capabilities {
@@ -145,6 +147,21 @@ pub fn manifest() -> Capabilities {
              the week at a clock time or the sun, and/or a homeCore `mode` it follows).",
             RequiresRole::User,
         ),
+        action(
+            "device_references",
+            "Devices it names",
+            "The homeCore modes the times of day follow, for homeCore to show where a device \
+             is used. `device_ids` narrows it to those.",
+            RequiresRole::ReadOnly,
+        ),
+        // As set_periods: it changes which mode a time of day follows.
+        action(
+            "replace_device_reference",
+            "Use another device",
+            "Has the times of day that follow the mode `from` follow the mode `to` instead, \
+             when homeCore replaces a device. `dry_run` only says what would change.",
+            RequiresRole::User,
+        ),
     ];
     let params = |id: &str| -> Option<Value> {
         Some(match id {
@@ -167,6 +184,13 @@ pub fn manifest() -> Capabilities {
                 json!({ "room": { "type": "string" }, "settings": { "type": "object" } })
             }
             "set_periods" => json!({ "periods": { "type": "array" } }),
+            "device_references" => {
+                json!({ "device_ids": { "type": "array", "items": { "type": "string" } } })
+            }
+            "replace_device_reference" => json!({
+                "from": { "type": "string" }, "to": { "type": "string" },
+                "to_device": { "type": "object" }, "dry_run": { "type": "boolean" }
+            }),
             _ => return None,
         })
     };

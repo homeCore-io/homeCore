@@ -58,6 +58,7 @@ pub mod plugin_config_watcher;
 pub mod plugin_icon;
 pub mod plugin_install;
 pub mod plugin_layout;
+pub mod plugin_references;
 pub mod plugin_runtime_handlers;
 pub mod plugin_runtimes;
 pub mod profile_handlers;

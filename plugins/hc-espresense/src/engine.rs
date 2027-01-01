@@ -2526,6 +2526,64 @@ impl Engine {
     }
 
     // -----------------------------------------------------------------------
+    // The devices it names, for homeCore (`device_references`)
+    // -----------------------------------------------------------------------
+
+    /// The homeCore modes the times of day follow: the only devices of
+    /// another owner this plugin keeps by id. Only those in `device_ids`,
+    /// when given.
+    fn device_references(&self, cmd: &Value) -> Value {
+        let only: Option<Vec<&str>> = cmd
+            .get("device_ids")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect());
+        let references = periods::references(&self.doc.periods, only.as_deref());
+        json!({ "references": references })
+    }
+
+    /// Have every time of day that follows the mode `from` follow `to`
+    /// (homeCore's `replace_device_reference`), or with `dry_run` say what
+    /// that would do. Only another of homeCore's modes is taken.
+    async fn replace_device_reference(
+        &mut self,
+        cmd: &Value,
+        now: DateTime<Utc>,
+    ) -> Result<Value, String> {
+        let arg = |k: &str| cmd.get(k).and_then(Value::as_str).unwrap_or_default();
+        let (from, to) = (arg("from").to_string(), arg("to").to_string());
+        if from.is_empty() || to.is_empty() || from == to {
+            return Err("Which devices? Two different ids, `from` and `to`".into());
+        }
+        let dry_run = cmd.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let before = self.doc.periods.clone();
+        let mut places = periods::replace_mode(&mut self.doc.periods, &from, &to, dry_run);
+        let refused = places.iter().find(|p| p["result"] == json!("refused"));
+        if let Some(why) = refused.and_then(|p| p["reason"].as_str()) {
+            warn!(from, to, "Not following {to} in place of the mode {from} for the times of day: {why}. They keep {from}; choose a mode on the Times of day page");
+        }
+        if self.doc.periods != before {
+            if let Err(e) = self.save() {
+                // Not kept, so not done: as it was, and each place says why.
+                self.doc.periods = before;
+                for place in &mut places {
+                    place["result"] = json!("refused");
+                    place["reason"] = json!(e);
+                }
+                return Ok(json!({ "places": places }));
+            }
+            info!(from, to, "The times of day that followed the mode {from} now follow {to}, as homeCore asked when the device was replaced");
+            // Whether the new mode is on, as homeCore has it, until it says so.
+            self.modes_on.remove(&from);
+            if cmd["to_device"]["attributes"]["on"] == json!(true) {
+                self.modes_on.insert(to.clone());
+            }
+            self.follow_modes().await;
+            self.check_period(now);
+        }
+        Ok(json!({ "places": places }))
+    }
+
+    // -----------------------------------------------------------------------
     // The page's actions
     // -----------------------------------------------------------------------
 
@@ -2557,6 +2615,8 @@ impl Engine {
             }
             "forget_node" => self.forget_node(cmd).await,
             "set_periods" => self.set_periods(cmd, now).await,
+            "device_references" => Ok(self.device_references(cmd)),
+            "replace_device_reference" => self.replace_device_reference(cmd, now).await,
             _ => Err(format!("Unknown action {action}")),
         };
         match r {
