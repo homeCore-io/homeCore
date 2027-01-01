@@ -2132,6 +2132,7 @@ mod tests {
 
     fn freezer_rule() -> AlertRule {
         AlertRule {
+            error: None,
             id: "r3".into(),
             device_ids: vec!["freezer".into()],
             attribute: "temperature".into(),
@@ -2163,6 +2164,7 @@ mod tests {
         let rules = [
             freezer_rule(),
             AlertRule {
+                error: None,
                 id: "r4".into(),
                 device_ids: vec!["fridge".into()],
                 ..freezer_rule()
@@ -2354,6 +2356,7 @@ mod tests {
         back.available = true;
         let freezer = device("freezer", json!({"temperature": -4.0}));
         let rule = AlertRule {
+            error: None,
             id: "r3".into(),
             device_ids: vec!["freezer".into()],
             attribute: "temperature".into(),
@@ -2906,6 +2909,7 @@ mod tests {
     }
     fn garage_rule() -> AlertRule {
         AlertRule {
+            error: None,
             id: "r1".into(),
             name: "Garage at night".into(),
             enabled: true,
@@ -3096,6 +3100,7 @@ mod tests {
         d.attributes_changed_at
             .insert("locked".into(), now - Span::minutes(20));
         let rule = AlertRule {
+            error: None,
             id: "r2".into(),
             device_ids: vec!["front".into()],
             attribute: "locked".into(),
@@ -3173,6 +3178,7 @@ mod tests {
         let now = Utc::now();
         let d = device("freezer", json!({"temperature": -4.0}));
         let mut rule = AlertRule {
+            error: None,
             id: "r4".into(),
             device_ids: vec!["freezer".into()],
             attribute: "temperature".into(),
@@ -3218,6 +3224,7 @@ mod tests {
         d.attributes_changed_at
             .insert("temperature".into(), now - Span::seconds(30));
         let rule = AlertRule {
+            error: None,
             id: "r3".into(),
             device_ids: vec!["freezer".into()],
             attribute: "temperature".into(),

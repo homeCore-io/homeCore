@@ -1346,16 +1346,24 @@ pub async fn delete_device(
     forget_mode_deleted_as_device(&s, &id).await;
 
     // Nullify references to this device in all rule files, then return a summary.
+    let canonical = devices_before_delete
+        .iter()
+        .find(|d| d.device_id == id)
+        .and_then(|d| d.canonical_name.clone());
     let affected_rules = match &s.rule_file_store {
         Some(rfs) => rfs.device_removed(&id, devices_before_delete).await,
         None => vec![],
     };
+    // And the other places that named it: scenes, alert rules and ignores,
+    // helper groups and thresholds. They used to keep the dead id.
+    let cleaned = crate::device_replace::clean_up_removed(&s, &id, canonical.as_deref()).await;
 
     (
         StatusCode::OK,
         Json(json!({
             "deleted": true,
             "affected_rules": affected_rules,
+            "cleaned": cleaned,
         })),
     )
         .into_response()
@@ -1489,6 +1497,8 @@ pub async fn bulk_delete_devices(
     let mut deleted = 0usize;
     let mut not_found: Vec<String> = Vec::new();
     let mut affected_rules: Vec<String> = Vec::new();
+    // What each removed device's other uses became, by device id.
+    let mut cleaned = serde_json::Map::new();
     let devices_before_delete = match s.store.list_devices().await {
         Ok(devices) => devices,
         Err(e) => {
@@ -1521,6 +1531,17 @@ pub async fn bulk_delete_devices(
                         }
                     }
                 }
+                let canonical = devices_before_delete
+                    .iter()
+                    .find(|d| d.device_id == *id)
+                    .and_then(|d| d.canonical_name.as_deref());
+                let c = crate::device_replace::clean_up_removed(&s, id, canonical).await;
+                if c.as_object().is_some_and(|o| {
+                    o.values()
+                        .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                }) {
+                    cleaned.insert(id.clone(), c);
+                }
             }
         }
     }
@@ -1544,6 +1565,7 @@ pub async fn bulk_delete_devices(
             "deleted": deleted,
             "not_found": not_found,
             "affected_rules": affected_rules,
+            "cleaned": cleaned,
         })),
     )
         .into_response()

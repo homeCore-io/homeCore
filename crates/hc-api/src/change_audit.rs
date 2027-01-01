@@ -8,8 +8,8 @@
 //! over the protected routes records a change by the route it went through,
 //! once it has succeeded. Routes whose handler already writes its own, richer
 //! record (accounts, keys, displays, calendars, backups, homeCore's settings,
-//! uninstalling a plugin, turning one on or off, its log level) are left to
-//! it.
+//! uninstalling a plugin, turning one on or off, its log level, using one
+//! device in place of another) are left to it.
 //!
 //! An entry names what changed — the rule, device, room or scene as it was
 //! called when it changed, so a removed one can still be told apart — and

@@ -403,7 +403,7 @@ fn serialize_rule(rule: &Rule, path: &Path) -> Result<String> {
 // ── Device-deletion cascading ─────────────────────────────────────────────────
 
 /// What a rule's `error` says after a device it names was deleted.
-const DELETED_DEVICE_ERROR: &str = "references deleted device: ";
+const DELETED_DEVICE_ERROR: &str = hc_core::device_uses::RULE_DELETED_DEVICE_ERROR;
 /// Added to that error when the rule was off before the deletion, so pointing
 /// it at another device later doesn't turn on a rule a person turned off.
 /// Files written before this was recorded have no such ending and behave as
@@ -532,7 +532,93 @@ pub fn repoint_device_refs(
     to: &str,
     devices: &[DeviceState],
 ) -> Result<Vec<String>> {
+    Ok(
+        repoint_many(dir, &[(from.to_string(), to.to_string())], devices)?
+            .into_iter()
+            .map(|r| r.name)
+            .collect(),
+    )
+}
+
+/// [`repoint_device_refs`], returning each rule as it now is, for the
+/// caller to announce.
+pub fn repoint_rules(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    devices: &[DeviceState],
+) -> Result<Vec<Rule>> {
     repoint_many(dir, &[(from.to_string(), to.to_string())], devices)
+}
+
+/// Every rule as its file has it now: the ones that parse.
+pub fn read_rules(dir: &Path) -> Result<Vec<Rule>> {
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("scanning rules directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if !is_rule_file(&path) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(rule) = parse_rule_file(&path, &content) {
+            out.push(rule);
+        }
+    }
+    Ok(out)
+}
+
+/// Every rule naming device `id` by one of its names now names it by its id,
+/// so the reference still finds it after the device is renamed. Returns the
+/// rules changed.
+pub fn pin_device_refs(dir: &Path, id: &str, devices: &[DeviceState]) -> Result<Vec<Rule>> {
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut changed = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("scanning rules directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if !is_rule_file(&path) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(mut rule) = parse_rule_file(&path, &content) else {
+            continue;
+        };
+        let mut hit = false;
+        let _ = hc_core::rule_resolver::visit_device_refs_mut(&mut rule, &mut |r| {
+            if r != id && hc_core::rule_resolver::reference_points_to_device(r, id, devices) {
+                *r = id.to_string();
+                hit = true;
+            }
+            Ok(())
+        });
+        if !hit {
+            continue;
+        }
+        let updated = serialize_rule(&rule, &path)
+            .with_context(|| format!("serialising rule {}", rule.name))?;
+        hc_core::rule_loader::write_rule_file(&path, updated)
+            .with_context(|| format!("writing {}", path.display()))?;
+        tracing::info!(
+            rule_name = %rule.name,
+            device_id = id,
+            "Rule {:?} now names device {id} by its id, as the device is taking another name",
+            rule.name
+        );
+        changed.push(rule);
+    }
+    Ok(changed)
 }
 
 /// [`repoint_device_refs`] for several renames, reading each rule once.
@@ -540,7 +626,7 @@ fn repoint_many(
     dir: &Path,
     renames: &[(String, String)],
     devices: &[DeviceState],
-) -> Result<Vec<String>> {
+) -> Result<Vec<Rule>> {
     if !dir.exists() || renames.is_empty() {
         return Ok(vec![]);
     }
@@ -605,7 +691,7 @@ fn repoint_many(
             .with_context(|| format!("serialising rule {}", rule.name))?;
         hc_core::rule_loader::write_rule_file(&path, updated)
             .with_context(|| format!("writing {}", path.display()))?;
-        changed.push(rule.name.clone());
+        changed.push(rule);
     }
     Ok(changed)
 }

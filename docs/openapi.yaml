@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.27"
+  version: "0.3.28"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -703,6 +703,9 @@ paths:
         written back in place. References buried inside Rhai script strings are
         NOT rewritten. The names of every rule disabled this way are returned in
         `affected_rules` (deduplicated across the batch).
+        Scenes, alert rules, alert ignores and helper groups and thresholds
+        that named a deleted device are cleaned as `DELETE /devices/{id}`
+        cleans them (since 0.3.28), reported per device in `cleaned`.
         Unknown device ids are not an error: they are reported in `not_found`
         and the rest of the batch still applies. A successful delete of one or
         more devices emits a `device.bulk_deleted` audit entry.
@@ -755,6 +758,14 @@ paths:
                       disabled.
                     items:
                       type: string
+                  cleaned:
+                    type: object
+                    description: |
+                      What became of the other places naming each deleted
+                      device, by device id. Only devices something named are
+                      listed. Since 0.3.28.
+                    additionalProperties:
+                      $ref: "#/components/schemas/DeviceCleanup"
               example:
                 deleted: 2
                 not_found: []
@@ -870,6 +881,31 @@ paths:
         `affected_rules`, so check it before assuming the delete was harmless —
         an empty list means no automation was disturbed.
 
+        **And into the other places that named it** (since 0.3.28; they used
+        to keep the dead id), each in the way that fits it, reported in
+        `cleaned`:
+
+        - a **scene** loses its entry for the device (`left_empty` when it
+          set nothing else);
+        - an **alert rule** watching other devices too loses it. One that
+          watched nothing else keeps it as `DELETED:{id}`, is turned off and
+          says why in its `error` (`turned_off: true`), so it can be pointed
+          at another device later;
+        - an **alert ignore** for the device is removed;
+        - a helper **group** loses the member (`left_empty` when it had no
+          other; it then reads off);
+        - a helper **threshold** has nothing else to follow: its
+          `source_device_id` becomes `DELETED:{id}` and it keeps its last
+          state (`left_empty: true`).
+
+        Rotations made for the device are left as they are. A place that
+        could not be rewritten is in `cleaned.failed` and keeps the id;
+        `GET /devices/{id}/uses` lists what a removed device left behind, and
+        `POST /devices/{id}/replace-with` points it all at another device.
+        This cleanup runs for a device a person deletes (here and the bulk
+        delete), not when a plugin unregisters a device or is uninstalled:
+        those devices can come back.
+
         Note the shape differs from bulk delete: this returns `deleted: true`
         (boolean), whereas `DELETE /devices` returns `deleted: <count>`.
 
@@ -901,6 +937,8 @@ paths:
                     description: Names of automations disabled by this delete. Empty when none referenced it.
                     items:
                       type: string
+                  cleaned:
+                    $ref: "#/components/schemas/DeviceCleanup"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -1004,6 +1042,363 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /devices/{id}/uses:
+    get:
+      operationId: getDeviceUses
+      summary: Every place that names a device
+      description: |
+        Everything homeCore holds that names the device: automations (with
+        the part naming it), scenes, alert rules, alert ignores, helper
+        groups and thresholds, and rotations. For seeing what a device is
+        part of before replacing or deleting it.
+
+        It answers for an id that is no longer a device too, with what the
+        device left behind (`exists: false`): automations holding its
+        `DELETED:{id}` placeholder, an alert rule or threshold doing the
+        same, a rotation made for it.
+
+        Automations are read as written, so a reference by name or by
+        canonical name counts. An automation's `by_hand` lists its scripts,
+        expressions, MQTT topics and other text that contain the id exactly
+        (in a topic, also as `instance/local_id`): homeCore never rewrites
+        those, and an automation with only such mentions has empty `parts`.
+
+        **Not covered:** a plugin's own settings (they name devices by the
+        plugin's ids and may hold secrets, so homeCore does not read them
+        for this), and anything a client keeps (an app's pages and
+        favorites).
+
+        Since 0.3.28. Needs `devices:read` and `automations:read`.
+      tags: [devices]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/DeviceId"
+      responses:
+        "200":
+          description: The places naming it
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/DeviceRef"
+                  - $ref: "#/components/schemas/DeviceUses"
+                  - type: object
+                    required: [count, by_hand_count]
+                    properties:
+                      count:
+                        type: integer
+                        description: |
+                          Places naming it as a device: automations with
+                          `parts`, and everything in the other lists. What
+                          replacing it would rewrite.
+                      by_hand_count:
+                        type: integer
+                        description: Mentions in scripts, expressions, topics and text.
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /devices/{id}/replace-with/preview:
+    post:
+      operationId: previewReplaceDevice
+      summary: What using another device instead would change
+      description: |
+        The dry run of `POST /devices/{id}/replace-with`, with the same
+        body. It changes nothing and answers with every place that would be
+        rewritten, what must be changed by hand, both devices' names before
+        and after, the room, and `compatibility`: what the old device's uses
+        rely on that the new device does not offer the same way.
+
+        `compatibility` is built from what is actually used, not from the
+        two devices' types: each attribute an automation, alert rule or
+        helper reads, each attribute a command sets and each action a
+        command calls (in automations, scenes and rotations) is looked up on
+        the new device.
+
+        - `missing`: the new device neither declares nor reports an
+          attribute that is read, or declares attributes and actions and
+          has none by that name for one that is set or called.
+        - `read_only`: it declares the attribute but does not take it as a
+          command.
+        - `different`: both declare it, as another kind of value or in
+          another unit. The places move all the same; a compared or set
+          value may need changing.
+
+        `missing` and `read_only` entries have `blocks: true`: the real call
+        is refused until it carries `accept_missing: true`. A command the
+        old device's own schema did not take either is listed with
+        `blocks: false`: moving it loses nothing. A device that
+        declares nothing cannot be judged for commands, so none are
+        reported for it.
+
+        Since 0.3.28. Needs `devices:write`, `automations:write` and
+        `scenes:write`.
+      tags: [devices]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/DeviceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplaceDeviceRequest"
+      responses:
+        "200":
+          description: What would change
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, changes, count, by_hand, names, room, compatibility, blocked]
+                properties:
+                  from:
+                    $ref: "#/components/schemas/DeviceRef"
+                  to:
+                    $ref: "#/components/schemas/DeviceRef"
+                  changes:
+                    allOf:
+                      - $ref: "#/components/schemas/DeviceUses"
+                    description: |
+                      The places that would be rewritten. Automations here
+                      are only those with `parts`, without `by_hand`.
+                  count:
+                    type: integer
+                  by_hand:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReplaceByHand"
+                  names:
+                    $ref: "#/components/schemas/ReplaceNames"
+                  room:
+                    type: object
+                    required: [flags]
+                    properties:
+                      from:
+                        type: [string, "null"]
+                        description: The old device's room (its slug)
+                      from_after:
+                        type: [string, "null"]
+                        description: >-
+                          Where the old device is afterwards. With `take_room`
+                          it leaves a room a person put it in (null) and stays
+                          in one its plugin reports.
+                      to_before:
+                        type: [string, "null"]
+                      to_after:
+                        type: [string, "null"]
+                        description: Same as `to_before` without `take_room`
+                      flags:
+                        type: array
+                        description: What a person set on the old device that the new one would take
+                        items:
+                          type: string
+                          enum: [security, status_icon, ui_hint]
+                      note:
+                        type: [string, "null"]
+                        description: Why the room cannot be taken (the old device is gone)
+                  compatibility:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReplaceProblem"
+                  blocked:
+                    type: boolean
+                    description: Some entry of `compatibility` blocks; the real call needs `accept_missing`
+        "400":
+          description: Not two different devices, or not a device id
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: "`to` isn't a device"
+
+  /devices/{id}/replace-with:
+    post:
+      operationId: replaceDevice
+      summary: Use another device wherever this one is named
+      description: |
+        For a device replaced by another (a new contact sensor for an old
+        one): every place homeCore holds that names `{id}` names `to`
+        instead. `{id}` may be a device that was already deleted; what it
+        left behind is pointed at `to` the same way.
+
+        **What moves**
+
+        - **Automations**, as `POST /automations/repoint` moves them: every
+          reference in a trigger, check or step, by id, by name, by
+          canonical name or as the `DELETED:{id}` placeholder, becomes
+          `to`'s id. One turned off only because the old device was deleted
+          is turned on again.
+        - **Rotations** made for the old device.
+        - **Scenes**: the old device's entry becomes the new one's. A scene
+          that already sets the new device keeps what it says for it, and
+          only loses the old entry (`has_both` in the preview).
+        - **Alert rules** (among `device_ids`, and as `mode`) and **alert
+          ignores** for the device. A rule the deletion turned off is
+          turned on again.
+        - Helper **groups** (as a member, by id or canonical name) and
+          **thresholds** (as the source).
+
+        **What does not:** scripts, expressions, MQTT topics and other text
+        are never rewritten; they come back in `by_hand`, for a person to
+        change. History stays with the old device. A plugin's own settings
+        are not read or changed. What a client keeps (an app's pages and
+        favorites) is the client's to follow. The old device is not
+        deleted or turned off.
+
+        **Options**
+
+        - `take_name`: the new device takes the old one's name and its
+          canonical name (its name in automations); the old device becomes
+          `<name> (replaced)` and `<canonical>_replaced`, so both stay
+          distinct. References are rewritten to ids first, those naming
+          `to` by its own old name included, so no reference finds the
+          wrong device once the names move. For an old device that is gone,
+          the new one takes the name homeCore remembers it by, if any.
+        - `take_room`: the new device takes the old one's room, and what a
+          person set on it: `security`, `status_icon`, `ui_hint`. A flag
+          the old device left unset stays the new device's own. Its schema,
+          battery state and button names are its own. The old device then
+          leaves a room a person put it in; a room its plugin reports is
+          the plugin's, and it stays there. An old device in no room gives
+          none: the new one stays where it is.
+        - `accept_missing`: go ahead although `compatibility` has entries
+          that block (see the preview). Without it such a call is 409 and
+          nothing changes.
+
+        **One way, no undo, no transaction.** The places are in separate
+        stores, so this is a list of steps, each moving only what still
+        names the old device. A step that fails is listed in `failed`, the
+        others still run, and `complete` is false: send the same request
+        again and it finishes the rest. Sent again after it is complete, it
+        changes nothing (`count: 0`).
+
+        Every rewritten automation and scene is announced on the event
+        stream (`rule_changed`, `scene_changed`), helpers and renamed
+        devices as device changes, and alerts are worked out again.
+        Audited as `device.replaced` about the old device, with `to`, the
+        options and the whole `changed`, `failed` and `by_hand` lists.
+
+        A caller who is not an admin is refused (403) when a command that
+        would move to the new device is one its plugin keeps for admins.
+
+        `POST /automations/repoint` stays as it is, for automations and
+        rotations alone.
+
+        Since 0.3.28. Needs `devices:write`, `automations:write` and
+        `scenes:write`.
+      tags: [devices]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/DeviceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplaceDeviceRequest"
+      responses:
+        "200":
+          description: What changed, what is left to do by hand and what failed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, changed, count, by_hand, failed, names, complete]
+                properties:
+                  from:
+                    $ref: "#/components/schemas/DeviceRef"
+                  to:
+                    $ref: "#/components/schemas/DeviceRef"
+                  changed:
+                    type: object
+                    description: What this call changed; a second call after success changes nothing
+                    required: [automations, rotations, scenes, alert_rules, alert_ignores, helpers, name, room]
+                    properties:
+                      automations:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NamedRef"
+                      rotations:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NamedRef"
+                      scenes:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NamedRef"
+                      alert_rules:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NamedRef"
+                      alert_ignores:
+                        type: array
+                        items:
+                          type: object
+                          required: [id]
+                          properties:
+                            id:
+                              type: string
+                      helpers:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NamedRef"
+                      name:
+                        type: boolean
+                        description: The names moved in this call
+                      room:
+                        type: boolean
+                        description: The room or a flag changed in this call
+                  count:
+                    type: integer
+                    description: Places changed by this call
+                  by_hand:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReplaceByHand"
+                  failed:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReplaceFailure"
+                  names:
+                    allOf:
+                      - $ref: "#/components/schemas/ReplaceNames"
+                    description: Both devices' names as they now are
+                  complete:
+                    type: boolean
+                    description: Nothing failed. When false, send the same request again.
+        "400":
+          description: Not two different devices, or not a device id
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: A scope is missing, or a command that would move is kept for admins
+        "409":
+          description: The new device lacks something in use and `accept_missing` was not sent; nothing changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, compatibility]
+                properties:
+                  error:
+                    type: string
+                  compatibility:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReplaceProblem"
+        "422":
+          description: "`to` isn't a device"
+        "503":
+          description: Rules aren't kept in files here
 
   /devices/{id}/media/art:
     get:
@@ -1705,6 +2100,9 @@ paths:
         deletion left — names `to` instead. A rule turned off only because
         `from` was deleted is turned on again; one that was already off when
         the device was deleted stays off. Scripts aren't searched.
+        Automations and rotations only: `POST /devices/{id}/replace-with`
+        (0.3.28) also moves scenes, alert rules, alert ignores and helpers,
+        and says what the new device lacks.
         Since 0.1.82. Needs `automations:write`. Audited as
         `automation.repointed`.
       tags: [automations]
@@ -12672,6 +13070,330 @@ components:
           type: string
           enum: [warning, critical]
           default: warning
+        error:
+          type: string
+          readOnly: true
+          description: |
+            Why homeCore turned the rule off (since 0.3.28): the only device
+            it watched was deleted. Its `device_ids` then hold
+            `DELETED:<id>`, as an automation's references do. Saving the
+            rule with devices that exist clears it (a `PUT` still naming a
+            `DELETED:` device is 400); `POST /devices/{id}/replace-with`
+            points it at another device and turns it on again, unless it
+            was off already.
+
+    NamedRef:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+
+    DeviceRef:
+      type: object
+      required: [device_id, exists]
+      properties:
+        device_id:
+          type: string
+        exists:
+          type: boolean
+          description: False for a device that is gone
+        name:
+          type: [string, "null"]
+          description: Its name; for one that is gone, what it was called when removed, if homeCore remembers
+
+    DeviceUses:
+      type: object
+      description: The places that name one device. Since 0.3.28.
+      required: [automations, scenes, alert_rules, alert_ignores, helpers, rotations]
+      properties:
+        automations:
+          type: array
+          items:
+            type: object
+            required: [id, name, enabled, parts, deleted, turns_on]
+            properties:
+              id:
+                type: string
+                format: uuid
+              name:
+                type: string
+              enabled:
+                type: boolean
+              parts:
+                type: array
+                description: The parts naming it as a device or a mode. Empty when it is only mentioned in text.
+                items:
+                  type: string
+                  enum: [trigger, condition, action]
+              deleted:
+                type: boolean
+                description: It holds the `DELETED:<id>` placeholder
+              turns_on:
+                type: boolean
+                description: Off only because the device was deleted; replacing turns it on again
+              by_hand:
+                type: array
+                description: Text containing the id, which homeCore never rewrites
+                items:
+                  type: object
+                  required: [part, kind, field]
+                  properties:
+                    part:
+                      type: string
+                      enum: [trigger, condition, action, rule]
+                    kind:
+                      type: string
+                      enum: [script, expression, mqtt_topic, text]
+                    field:
+                      type: string
+                      example: script
+        scenes:
+          type: array
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id:
+                type: string
+                format: uuid
+              name:
+                type: string
+              has_both:
+                type: boolean
+                description: In a preview - the scene already sets the new device too
+        alert_rules:
+          type: array
+          items:
+            type: object
+            required: [id, name, enabled, attribute, as, deleted, turns_on]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              enabled:
+                type: boolean
+              attribute:
+                type: string
+              as:
+                type: string
+                enum: [device, mode]
+                description: One of the devices it watches, or the mode it is limited to
+              deleted:
+                type: boolean
+              turns_on:
+                type: boolean
+        alert_ignores:
+          type: array
+          items:
+            type: object
+            required: [id]
+            properties:
+              id:
+                type: string
+              kind:
+                type: [string, "null"]
+              until:
+                type: [string, "null"]
+                format: date-time
+              note:
+                type: [string, "null"]
+        helpers:
+          type: array
+          items:
+            type: object
+            required: [id, name, role, attribute, deleted]
+            properties:
+              id:
+                type: string
+                example: core.group_doors
+              name:
+                type: string
+              role:
+                type: string
+                enum: [group_member, threshold_source]
+              attribute:
+                type: string
+                description: What the helper reads from the device
+              deleted:
+                type: boolean
+                description: A threshold holding `DELETED:<id>` as its source
+        rotations:
+          type: array
+          items:
+            $ref: "#/components/schemas/NamedRef"
+
+    ReplaceDeviceRequest:
+      type: object
+      required: [to]
+      properties:
+        to:
+          type: string
+          description: The device to use instead; it must exist
+        take_name:
+          type: boolean
+          default: false
+        take_room:
+          type: boolean
+          default: false
+        accept_missing:
+          type: boolean
+          default: false
+
+    ReplaceByHand:
+      type: object
+      required: [automation, part, kind, field]
+      properties:
+        automation:
+          $ref: "#/components/schemas/NamedRef"
+        part:
+          type: string
+          enum: [trigger, condition, action, rule]
+        kind:
+          type: string
+          enum: [script, expression, mqtt_topic, text]
+        field:
+          type: string
+
+    ReplaceNames:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          allOf:
+            - $ref: "#/components/schemas/ReplaceNameChange"
+          description: |
+            For an old device that is gone: what it was called when removed,
+            if homeCore remembers, else nulls.
+        to:
+          $ref: "#/components/schemas/ReplaceNameChange"
+        note:
+          type: [string, "null"]
+          description: Why a name cannot be taken, or what is taken instead
+
+    ReplaceNameChange:
+      type: object
+      required: [before, after]
+      description: After equals before when nothing changes.
+      properties:
+        before:
+          type: [string, "null"]
+        after:
+          type: [string, "null"]
+        canonical_before:
+          type: [string, "null"]
+        canonical_after:
+          type: [string, "null"]
+
+    ReplaceProblem:
+      type: object
+      required: [problem, what, name, blocks, message, used_by]
+      properties:
+        problem:
+          type: string
+          enum: [missing, read_only, different]
+        what:
+          type: string
+          enum: [attribute, action]
+        name:
+          type: string
+          example: battery_pct
+        blocks:
+          type: boolean
+        message:
+          type: string
+        used_by:
+          type: array
+          items:
+            type: object
+            required: [kind, id, name]
+            properties:
+              kind:
+                type: string
+                enum: [automation, scene, alert_rule, helper, rotation]
+              id:
+                type: string
+              name:
+                type: string
+
+    ReplaceFailure:
+      type: object
+      required: [step, error]
+      properties:
+        step:
+          type: string
+          enum: [automations, rotations, scenes, alert_rules, alert_ignores, helpers, name, room]
+        id:
+          type: [string, "null"]
+        name:
+          type: [string, "null"]
+        error:
+          type: string
+
+    DeviceCleanup:
+      type: object
+      description: |
+        What became of the places, other than automations, that named a
+        deleted device. Since 0.3.28.
+      required: [scenes, alert_rules, alert_ignores, helpers, failed]
+      properties:
+        scenes:
+          type: array
+          items:
+            type: object
+            required: [id, name, left_empty]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              left_empty:
+                type: boolean
+        alert_rules:
+          type: array
+          items:
+            type: object
+            required: [id, name, turned_off]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              turned_off:
+                type: boolean
+                description: It watched only this device - off now, with `error` saying why
+        alert_ignores:
+          type: array
+          description: Removed
+          items:
+            type: object
+            required: [id]
+            properties:
+              id:
+                type: string
+        helpers:
+          type: array
+          items:
+            type: object
+            required: [id, name, role, left_empty]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              role:
+                type: string
+                enum: [group_member, threshold_source]
+              left_empty:
+                type: boolean
+                description: A group with no member left, or a threshold (always) whose source is now `DELETED:<id>`
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReplaceFailure"
 
     Area:
       type: object

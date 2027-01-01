@@ -19,6 +19,7 @@ pub mod config_problems;
 pub mod core_ids;
 pub mod core_mqtt;
 pub mod device_naming;
+pub mod device_uses;
 pub mod engine;
 pub mod executor;
 pub mod glue;
