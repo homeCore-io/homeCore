@@ -837,8 +837,8 @@ Every protected API route enforces a scope before the handler body runs.  The sc
 
 | Scope               | Endpoints |
 |---------------------|-----------|
-| `devices:read`      | `GET /devices`, `GET /devices/{id}`, `GET /devices/{id}/history`, `GET /events` |
-| `devices:write`     | `PATCH /devices/{id}/state` |
+| `devices:read`      | `GET /devices`, `GET /devices/{id}`, `GET /devices/{id}/history`, `GET /events`, `GET /devices/{id}/uses` (with `automations:read`) |
+| `devices:write`     | `PATCH /devices/{id}/state`, `POST /devices/{id}/replace-with` and its `/preview` (with `automations:write` and `scenes:write`) |
 | `automations:read`  | `GET /automations`, `GET /automations/{id}`, `POST /automations/{id}/test`, `GET /automations/export`, `GET /automations/groups`, `GET /automations/groups/{id}`, `GET /automations/{id}/history` |
 | `automations:write` | `POST /automations`, `PUT /automations/{id}`, `PATCH /automations/{id}`, `PATCH /automations`, `DELETE /automations/{id}`, `POST /automations/import`, `POST /automations/{id}/clone`, `POST /automations/groups`, `PATCH /automations/groups/{id}`, `DELETE /automations/groups/{id}`, `POST /automations/groups/{id}/enable`, `POST /automations/groups/{id}/disable` |
 | `areas:read`        | `GET /areas` |
@@ -1138,15 +1138,86 @@ The response is `200 OK` with a summary:
 If no rules referenced the device, `affected_rules` is an empty array and the
 behavior is unchanged from before.
 
-**To re-enable a rule after replacing a deleted device:** edit the rule file,
-change `"DELETED:old_id"` to the new device's ID, remove the `error` field, and
-set `enabled = true`.  The hot-reload watcher picks up the change immediately.
+**To re-enable a rule after replacing a deleted device:** point everything the
+device left behind at the new one with `POST /devices/{old_id}/replace-with`
+(below), or only the rules with `POST /automations/repoint`.
+
+Since 0.3.28 the delete also cleans the other places that named the device,
+reported in the answer's `cleaned` (`hc_api::device_replace::clean_up_removed`):
+
+| Place | What happens |
+|---|---|
+| Scene | Loses its entry for the device (`left_empty` when it set nothing else). |
+| Alert rule | Loses the device. One that watched only it keeps `DELETED:{id}`, is turned off, and says why in its new `error` field (`turned_off`). |
+| Alert ignore | Removed. |
+| Helper group | Loses the member; with none left it reads off (`left_empty`). |
+| Helper threshold | `source_device_id` becomes `DELETED:{id}`; it keeps its last state. |
+| Rotation | Left alone; `replace-with` moves it. |
+
+This runs for `DELETE /devices/{id}` and the bulk `DELETE /devices` (there
+`cleaned` is keyed by device id). It does **not** run when a plugin
+unregisters a device or is uninstalled: those devices can come back, and a
+scene cannot get its entry back. Automations are still turned off on every
+kind of removal, as before.
 
 ```sh
 # List rules disabled due to deleted devices
 curl -s http://localhost:8080/api/v1/automations -H "Authorization: Bearer $TOKEN" \
   | jq '[.[] | select(.error | strings | startswith("references deleted")) | {name, error}]'
 ```
+
+---
+
+## What uses a device, and using another in its place
+
+Code: `hc_core::device_uses` (finding and rewriting, pure) and
+`hc_api::device_replace` (stores, events, audit). Contract: `openapi.yaml`.
+
+```sh
+# Every place that names it (also works for an id that is gone)
+curl -s $API/devices/yolink.door1/uses -H "Authorization: Bearer $TOKEN" | jq
+
+# What using zigbee.door2 instead would change; changes nothing
+curl -s -X POST $API/devices/yolink.door1/replace-with/preview \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"to":"zigbee.door2","take_name":true,"take_room":true}' | jq
+
+# Do it
+curl -s -X POST $API/devices/yolink.door1/replace-with \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"to":"zigbee.door2","take_name":true,"take_room":true}' | jq
+```
+
+- **Where a device is named.** Automations (the resolver's field list,
+  `rule_resolver::visit_device_refs_mut`, plus modes), scenes (`states`
+  keys), alert rules (`device_ids`, `mode`), alert ignores (`device_id`),
+  helper groups (`member_ids`, by id or canonical name) and thresholds
+  (`source_device_id`), rotations (`device_id`). A new place that names a
+  device belongs in `device_uses::uses_of`, a `replace_in_*` and a
+  `remove_from_*`.
+- **Never rewritten:** Rhai scripts and expressions, MQTT topics, other
+  text. `device_uses::mentions` finds the exact id in them (in a topic also
+  as `instance/local_id`) and they are listed as `by_hand`. Plugin settings
+  are not read at all: they name devices by the plugin's own ids and can
+  hold secrets.
+- **Compatibility** comes from what is used, not from device types:
+  `device_uses::needs_of` reads automations with the vocabulary check's own
+  walk (`vocabulary_check::walk_touches` / `asked`), plus scenes, rotations,
+  alert rules and helpers, and `compatibility` looks each need up on the new
+  device. `missing` and `read_only` block until `accept_missing`.
+- **No transaction.** Rules are files, the rest are separate tables. The
+  handler runs steps in a fixed order (automations first, to ids, names
+  last), each moving only what still names the old device, so a failed step
+  is reported in `failed` and the same request finishes it. The name step
+  is three writes ordered so canonical names never collide;
+  `device_uses::taken_names` works from the devices as they are, so it too
+  can be run again.
+- **One way.** No two-way exchange, no undo, history stays with the old
+  device, attributes are not renamed.
+- `POST /automations/repoint` is unchanged (rules and rotations only);
+  hc-tui uses it.
+- Audit: `device.replaced` about the old device, written by the handler (not
+  the route layer) with the whole change list.
 
 ---
 
