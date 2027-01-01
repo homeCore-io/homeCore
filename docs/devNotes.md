@@ -1197,9 +1197,65 @@ curl -s -X POST $API/devices/yolink.door1/replace-with \
   `remove_from_*`.
 - **Never rewritten:** Rhai scripts and expressions, MQTT topics, other
   text. `device_uses::mentions` finds the exact id in them (in a topic also
-  as `instance/local_id`) and they are listed as `by_hand`. Plugin settings
-  are not read at all: they name devices by the plugin's own ids and can
-  hold secrets.
+  as `instance/local_id`) and they are listed as `by_hand`.
+- **Plugins' own settings** (0.3.29, `hc_api::plugin_references`). homeCore
+  never reads them. A plugin that keeps other plugins' device ids declares
+  two actions by well-known ids, `device_references` and
+  `replace_device_reference`, and core asks over the management channel:
+  every running plugin whose last manifest declares them, all at once, under
+  one time limit (3 s to list, 5 s for a dry run, 10 s to replace). Nothing
+  in core or the app names a plugin. The answers are `plugins` on `uses`,
+  the preview, the result and both deletes; `count` stays core's own places
+  (the app's `/ui/devices/replaced` waits for `count == 0`), with
+  `plugin_count` beside it.
+  - A plugin that is not `active`, answers with an error or is too slow is
+    `asked: false` with a `reason`, and on a replacement also an entry in
+    `failed` (`step: plugin`). It never stops the rest. Core keeps a stopped
+    plugin's last manifest only in memory, so one that has not run since
+    core started is not known and not listed.
+  - The plugin step runs last, with the new device as it then is
+    (`describe_device`: the device JSON plus `schema`), so a plugin judges
+    it after `take_name` and `take_room`.
+  - Permissions: the replace action is sent only when the caller passes
+    `plugin_access::may_run` for the role the plugin declared. Otherwise the
+    places are only listed, as `not_allowed`. Listing is not gated by the
+    plugin's role: whoever may read a device's uses sees them.
+  - Deleting asks before the device goes and changes nothing in a plugin.
+  - A switch a plugin sets `on` of, that is on, is turned off before a
+    person's delete (`delete_safely`): single, bulk and helper deletes.
+    The delete holds the device on the publish handle
+    (`PublishHandle::hold`, counted, so two deletes of one device keep it
+    shut until both end), and `publish_command`, `publish` and
+    `publish_json` refuse a held device's `cmd` topic with `DeviceLeaving`:
+    every command leaves through them, so the API (409), a rule or script
+    step (fails, reason in its history), a scene (`not_sent`) and a
+    rotation (409, left where it was) cannot turn it back on between the
+    off and the delete. Only `publish_command_held`, the delete's own off,
+    gets through. An ordinary command pays one atomic load
+    (`PublishHandle::leaving`). Not covered: another broker client writing
+    the `cmd` topic itself, and a publish step to a profile device's native
+    topic. Off must be reported within 5 s and hold 400 ms. Unconfirmed is
+    409 `may_still_be_on` unless `may_stay_on`; a bulk delete keeps those
+    and deletes the rest. Only `on` is commanded. A plugin not asked does
+    not hold a delete up. Audit: `device.turned_off_for_delete`.
+  - Which plugins declare the contract is kept in
+    `plugin_device_references.json` beside the state db
+    (`plugin_references::Remembered`), so a plugin that has not run since
+    homeCore started is named as not asked. Dropped on uninstall.
+  - A replacement's own dry run and its real run ask each plugin once: one
+    that did not answer the dry run is not waited for again. The app's
+    follow-up asks `uses?plugins=false`.
+  - `DELETE /modes/{id}` answers 200 with `plugins` when a plugin's
+    settings follow the mode, else 204 as before.
+  - The two actions are left out of the manifest served to clients
+    (`plugin_references::hide_from_clients`, on `GET /plugins`,
+    `/plugins/{id}`, `/plugins/{id}/capabilities`, and `plugin_capabilities`
+    events on the stream and in the event log), so no page, terminal
+    or assistant offers them to a person. Core's own record keeps them.
+  - Plugins that implement it: hc-thermostat (sensors and switch),
+    hc-matter (bridge: shared devices), hc-espresense (the mode a time of
+    day follows). Tests answer as a plugin through
+    `ManagementRpc::answered_by`.
 - **Compatibility** comes from what is used, not from device types:
   `device_uses::needs_of` reads automations with the vocabulary check's own
   walk (`vocabulary_check::walk_touches` / `asked`), plus scenes, rotations,

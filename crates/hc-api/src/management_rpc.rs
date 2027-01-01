@@ -31,8 +31,18 @@ const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Clone-friendly — all internal state is behind Arc.
 #[derive(Clone)]
 pub struct ManagementRpc {
-    publish: PublishHandle,
+    transport: Transport,
     pending: PendingMap,
+}
+
+/// How a command reaches a plugin.
+#[derive(Clone)]
+enum Transport {
+    Mqtt(PublishHandle),
+    /// Tests: plugins answered by a function, with no broker. `None` is a
+    /// plugin that never answers.
+    #[cfg(test)]
+    Answered(Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>),
 }
 
 impl ManagementRpc {
@@ -70,7 +80,23 @@ impl ManagementRpc {
             });
         }
 
-        Self { publish, pending }
+        Self {
+            transport: Transport::Mqtt(publish),
+            pending,
+        }
+    }
+
+    /// For tests: every command is answered by `answer(plugin_id, payload)`,
+    /// where the payload is the command as a plugin would receive it. `None`
+    /// is a plugin that stays silent, so the caller's time limit runs out.
+    #[cfg(test)]
+    pub fn answered_by(
+        answer: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            transport: Transport::Answered(Arc::new(answer)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Send a management command and wait up to [`DEFAULT_TIMEOUT`] for a
@@ -146,6 +172,25 @@ impl ManagementRpc {
             }
         }
 
+        // One arm outside tests, where every command goes to the broker.
+        #[cfg_attr(not(test), allow(clippy::infallible_destructuring_match))]
+        let publish = match &self.transport {
+            Transport::Mqtt(publish) => publish,
+            #[cfg(test)]
+            Transport::Answered(answer) => {
+                return match answer(plugin_id, &payload) {
+                    Some(reply) => Ok(reply),
+                    None => {
+                        tokio::time::sleep(timeout).await;
+                        Err(format!(
+                            "plugin {plugin_id} did not respond within {} seconds",
+                            timeout.as_secs()
+                        ))
+                    }
+                };
+            }
+        };
+
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().await;
@@ -154,7 +199,7 @@ impl ManagementRpc {
 
         // Publish the command.
         let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        self.publish
+        publish
             .publish(&topic, payload_bytes)
             .await
             .map_err(|e| format!("failed to publish management command: {e}"))?;

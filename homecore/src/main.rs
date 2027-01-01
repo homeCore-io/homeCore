@@ -1992,6 +1992,10 @@ async fn main() -> Result<()> {
     .with_plugin_runtimes(config.plugin_runtimes.clone())
     .with_mqtt_takeover(mqtt_cfg.clone())
     .with_plugin_spawn(plugin_spawn_tx)
+    .with_reference_memory(
+        std::path::Path::new(&config.storage.state_db_path)
+            .with_file_name("plugin_device_references.json"),
+    )
     .with_management_rpc({
         let rpc = management_rpc;
         let _ = plugin_files.set(std::sync::Arc::new(hc_api::PluginFilesRpc {
@@ -2007,6 +2011,8 @@ async fn main() -> Result<()> {
     .with_refresh_token_expiry_days(config.auth.refresh_token_expiry_days)
     .with_metrics_whitelist(metrics_whitelist)
     .with_trusted_proxies(trusted_proxies);
+    // Which plugins name other plugins' devices, kept as they say so.
+    hc_api::plugin_references::spawn_remembering(app_state.clone());
 
     // The same notification service the rule executor holds, so a send-test
     // exercises the channel that actually delivers.

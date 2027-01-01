@@ -36,10 +36,93 @@ impl Default for MqttClientConfig {
 /// Cheap-to-clone handle for publishing to the broker.
 #[derive(Clone)]
 pub struct PublishHandle {
-    client: AsyncClient,
+    out: Out,
     /// Whether the client is connected to the broker now.
     link: tokio::sync::watch::Receiver<bool>,
+    /// The devices being deleted, which take no command (see [`Leaving`]).
+    leaving: std::sync::Arc<Leaving>,
 }
+
+/// Where a publish goes: the broker, or (for tests) a channel that keeps it.
+#[derive(Clone)]
+enum Out {
+    Mqtt(AsyncClient),
+    Kept(tokio::sync::mpsc::UnboundedSender<Published>),
+}
+
+/// One message a [`PublishHandle::keeping`] handle was asked to publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub topic: String,
+    pub payload: Vec<u8>,
+    pub retain: bool,
+}
+
+/// The devices being deleted right now. homeCore turns a switch off before
+/// deleting it when a plugin controls it (`hc_api::delete_safely`), and
+/// until the device is gone nothing else may command it: not the plugin
+/// through the API, not a rule that answers "off" with "on", not a scene or
+/// a rotation. Every command leaves through a [`PublishHandle`], so it is
+/// checked here, once, for all of them.
+///
+/// The count is what an ordinary command reads: one atomic load, zero
+/// unless a delete is under way, and nothing more.
+#[derive(Default)]
+struct Leaving {
+    held: std::sync::atomic::AtomicUsize,
+    /// How many deletes hold each device: two of the same device at once
+    /// keep it shut until both are done.
+    ids: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl Leaving {
+    fn has(&self, device_id: &str) -> bool {
+        if self.held.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(device_id)
+    }
+}
+
+/// A device shut to commands until this is dropped ([`PublishHandle::hold`]).
+pub struct Held {
+    leaving: std::sync::Arc<Leaving>,
+    device_id: String,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut ids = self.leaving.ids.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = ids.get_mut(&self.device_id) {
+            *n -= 1;
+            if *n == 0 {
+                ids.remove(&self.device_id);
+            }
+        }
+        self.leaving
+            .held
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A device command that wasn't sent: the device is being deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLeaving(pub String);
+
+impl std::fmt::Display for DeviceLeaving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "device {} is being deleted and takes no more commands, so this one wasn't sent",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for DeviceLeaving {}
 
 /// How long a device command waits for the broker connection to come back
 /// before it fails. Long enough to ride out a reconnect (the client tries
@@ -94,12 +177,98 @@ impl PublishHandle {
         }
     }
 
+    /// A handle that publishes nowhere and keeps what it was asked to
+    /// publish, connected as far as callers can tell. For tests that need
+    /// to see what homeCore sends without a broker.
+    pub fn keeping() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Published>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // The link keeps its last value, up, once the sender is gone.
+        let (_, link) = tokio::sync::watch::channel(true);
+        (
+            Self {
+                out: Out::Kept(tx),
+                link,
+                leaving: Default::default(),
+            },
+            rx,
+        )
+    }
+
+    async fn send(&self, topic: &str, qos: QoS, retain: bool, payload: Vec<u8>) -> Result<()> {
+        match &self.out {
+            Out::Mqtt(client) => client
+                .publish(topic, qos, retain, payload)
+                .await
+                .context("MQTT publish failed"),
+            Out::Kept(tx) => tx
+                .send(Published {
+                    topic: topic.to_string(),
+                    payload,
+                    retain,
+                })
+                .map_err(|_| anyhow::anyhow!("nothing is keeping what this handle publishes")),
+        }
+    }
+
+    /// Shut `device_id` to commands until what is returned is dropped: it is
+    /// being deleted. Held once per delete, so two deletes of one device at
+    /// once keep it shut until both are done. Every clone of this handle
+    /// sees it.
+    pub fn hold(&self, device_id: &str) -> Held {
+        *self
+            .leaving
+            .ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(device_id.to_string())
+            .or_insert(0) += 1;
+        self.leaving
+            .held
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Held {
+            leaving: self.leaving.clone(),
+            device_id: device_id.to_string(),
+        }
+    }
+
+    /// Whether `device_id` is being deleted and takes no command. For a
+    /// caller to ask before it holds a command for confirmation; the publish
+    /// itself refuses too. One atomic load when no delete is under way.
+    #[inline]
+    pub fn leaving(&self, device_id: &str) -> bool {
+        self.leaving.has(device_id)
+    }
+
+    /// A command written straight to a device's command topic (a rule's
+    /// publish step) is a command too.
+    fn refuse_if_leaving(&self, topic: &str) -> Result<()> {
+        if self.leaving.held.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        match hc_types::device_id::parse_device_topic(topic) {
+            Some(t) if t.kind == "cmd" && self.leaving.has(&t.device_id()) => {
+                Err(DeviceLeaving(t.device_id()).into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Publish raw bytes to `topic` at QoS 0, non-retained.
     pub async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<()> {
-        self.client
-            .publish(topic, QoS::AtMostOnce, false, payload)
-            .await
-            .context("MQTT publish failed")
+        self.refuse_if_leaving(topic)?;
+        self.send(topic, QoS::AtMostOnce, false, payload).await
+    }
+
+    /// The off that a delete itself sends to the device it holds
+    /// ([`Self::hold`]): the one command that still goes.
+    pub async fn publish_command_held(&self, device_id: &str, payload: Vec<u8>) -> Result<()> {
+        let topic = hc_types::device_id::device_topic(device_id, "cmd").ok_or_else(|| {
+            anyhow::anyhow!(
+                "device id {device_id:?} is not <instance>.<local id>, so it has no command topic"
+            )
+        })?;
+        self.wait_connected().await?;
+        self.send(&topic, QoS::AtMostOnce, false, payload).await
     }
 
     /// Send a command to a device, on its command topic
@@ -120,17 +289,21 @@ impl PublishHandle {
                     "device id {device_id:?} is not <instance>.<local id>, so it has no command topic"
                 )
             })?;
+            if self.leaving(device_id) {
+                return Err(DeviceLeaving(device_id.to_string()).into());
+            }
             self.wait_connected().await?;
-            self.publish(&topic, payload).await
+            // Again: a delete may have begun while this waited for the broker.
+            if self.leaving(device_id) {
+                return Err(DeviceLeaving(device_id.to_string()).into());
+            }
+            self.send(&topic, QoS::AtMostOnce, false, payload).await
         })
     }
 
     /// Publish a retained message at QoS 1.
     pub async fn publish_retained(&self, topic: &str, payload: Vec<u8>) -> Result<()> {
-        self.client
-            .publish(topic, QoS::AtLeastOnce, true, payload)
-            .await
-            .context("MQTT retained publish failed")
+        self.send(topic, QoS::AtLeastOnce, true, payload).await
     }
 
     /// Serialise `value` to JSON and publish it.
@@ -141,10 +314,8 @@ impl PublishHandle {
         retain: bool,
     ) -> Result<()> {
         let payload = serde_json::to_vec(value).context("JSON serialisation failed")?;
-        self.client
-            .publish(topic, QoS::AtLeastOnce, retain, payload)
-            .await
-            .context("MQTT publish_json failed")
+        self.refuse_if_leaving(topic)?;
+        self.send(topic, QoS::AtLeastOnce, retain, payload).await
     }
 }
 
@@ -158,6 +329,8 @@ pub struct MqttClient {
     extra_subscriptions: Vec<String>,
     /// Whether the client is connected to the broker; read by [`PublishHandle`].
     link: tokio::sync::watch::Sender<bool>,
+    /// The devices being deleted; shared with every [`PublishHandle`].
+    leaving: std::sync::Arc<Leaving>,
     /// Optional one-shot sender that fires once subscriptions are confirmed on
     /// the first connect.  Lets the caller know it is safe to launch plugins.
     ready_tx: Option<oneshot::Sender<()>>,
@@ -199,6 +372,7 @@ impl MqttClient {
                 extra_subscriptions: Vec::new(),
                 ready_tx: None,
                 link: tokio::sync::watch::channel(false).0,
+                leaving: Default::default(),
             },
             rx,
         )
@@ -220,8 +394,9 @@ impl MqttClient {
     /// Returns a publish handle that can be cloned and shared freely.
     pub fn publish_handle(&self) -> PublishHandle {
         PublishHandle {
-            client: self.client.clone(),
+            out: Out::Mqtt(self.client.clone()),
             link: self.link.subscribe(),
+            leaving: self.leaving.clone(),
         }
     }
 
@@ -626,5 +801,81 @@ mod reconnect_tests {
             heard.is_ok(),
             "the client never subscribed after connecting"
         );
+    }
+}
+
+#[cfg(test)]
+mod leaving_tests {
+    use super::*;
+
+    fn last(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Published>) -> Option<Published> {
+        let mut last = None;
+        while let Ok(p) = rx.try_recv() {
+            last = Some(p);
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn a_held_device_takes_no_command_by_any_publish_until_every_hold_is_gone() {
+        let (ph, mut rx) = PublishHandle::keeping();
+        let other = ph.clone();
+        ph.publish_command("zigbee.plug", b"1".to_vec())
+            .await
+            .unwrap();
+        assert!(last(&mut rx).is_some());
+
+        // Two deletes of the same device at once.
+        let first = ph.hold("zigbee.plug");
+        let second = other.hold("zigbee.plug");
+        let refused = other
+            .publish_command("zigbee.plug", b"on".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<DeviceLeaving>(),
+            Some(&DeviceLeaving("zigbee.plug".into()))
+        );
+        // Written straight to its command topic, raw or as JSON: refused too.
+        assert!(ph
+            .publish("homecore/devices/zigbee/plug/cmd", b"on".to_vec())
+            .await
+            .is_err());
+        assert!(ph
+            .publish_json("homecore/devices/zigbee/plug/cmd", &true, false)
+            .await
+            .is_err());
+        assert!(last(&mut rx).is_none(), "nothing reached the device");
+
+        // Everything else still goes: another device, and this one's state.
+        ph.publish_command("zigbee.lamp", b"on".to_vec())
+            .await
+            .unwrap();
+        ph.publish("homecore/devices/zigbee/plug/state", b"{}".to_vec())
+            .await
+            .unwrap();
+        // And the delete's own off.
+        ph.publish_command_held("zigbee.plug", b"off".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(last(&mut rx).unwrap().payload, b"off");
+
+        // The first delete finishing does not reopen it.
+        drop(first);
+        assert!(ph.leaving("zigbee.plug"));
+        assert!(ph
+            .publish_command("zigbee.plug", b"on".to_vec())
+            .await
+            .is_err());
+        drop(second);
+        assert!(!ph.leaving("zigbee.plug"));
+        assert_eq!(
+            ph.leaving.held.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        ph.publish_command("zigbee.plug", b"on".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(last(&mut rx).unwrap().payload, b"on");
     }
 }

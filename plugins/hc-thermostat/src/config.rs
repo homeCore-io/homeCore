@@ -920,6 +920,44 @@ fn thermostats_mut(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::A
         .ok_or_else(|| anyhow!("`thermostat` in the file is not [[thermostat]] tables"))
 }
 
+/// The devices one `[[thermostat]]` table in the file names, read as
+/// written: for an entry that does not run, whose ids nothing else holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedInFile {
+    pub sensors: Vec<String>,
+    pub switch: String,
+}
+
+/// What the file's `index`th `[[thermostat]]` names, if it can be read.
+pub fn named_in_file(path: &str, index: usize) -> Result<Option<NamedInFile>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow!("Cannot read config file {path}: {e}"))?;
+    let table: toml::Table = toml::from_str(&text)?;
+    let Some(entry) = table
+        .get("thermostat")
+        .and_then(|t| t.as_array())
+        .and_then(|a| a.get(index))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(NamedInFile {
+        sensors: entry
+            .get("sensor_device_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        switch: entry
+            .get("actuator_device_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    }))
+}
+
 /// Add a `[[thermostat]]` at the end of the file's list.
 pub fn append_entry(path: &str, entry: &ThermostatEntry) -> Result<()> {
     let _held = lock_file(path);

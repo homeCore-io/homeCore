@@ -338,6 +338,116 @@ not `with_custom_handler`, which must not block.
   handler before 0.6.5 keeps working: the SDK keeps the grant first, and that
   handler's reply is what core gets.
 
+### A plugin that names other plugins' devices
+
+A thermostat that reads another plugin's sensor, a bridge that shares
+devices, anything that saves a device id it does not own: when a person
+replaces that device in homeCore (`POST /devices/{id}/replace-with`) or
+deletes it, homeCore cannot see your settings. Declare two actions with
+exactly these ids and it lists your places beside its own and asks you to
+change them. It is opt-in, needs no SDK support beyond ordinary actions, and
+homeCore holds nothing about your plugin. Since homeCore 0.3.29.
+
+**`device_references`** (declare it `read_only`): where you name devices.
+
+```json
+// params: {"device_ids": ["yolink.d88b4c01"]}   (absent: every device you name)
+{"status": "ok", "references": [
+  {"id": "office:sensor", "device_id": "yolink.d88b4c01",
+   "where": "Office thermostat, sensor",
+   "attribute": "temperature", "access": "read"}
+]}
+```
+
+- `id`: your own name for the place, the same on every call.
+- `where`: a phrase a person recognizes. It is shown under your plugin's
+  name, so leave that out.
+- `attribute` with `access` (`read` or `set`), and `action`: what you use of
+  the device, if you know. homeCore then checks the new device has it and
+  warns in the preview.
+- Answer from memory, quickly: every plugin together has 3 s. Answer while
+  your feature is turned off too, if the ids are still saved.
+
+**`replace_device_reference`**: use `to` wherever you name `from`.
+
+```json
+// params: {"from": "yolink.d88b4c01", "to": "zigbee.0x00124b", "dry_run": false,
+//          "from_exists": true, "to_device": { ...the new device... }, "caller": {...}}
+{"status": "ok", "places": [
+  {"id": "office:sensor", "where": "Office thermostat, sensor", "result": "changed",
+   "attribute": "temperature", "access": "read"},
+  {"id": "garage:switch", "where": "Garage thermostat, switch", "result": "refused",
+   "reason": "Door sensor does not report `on` as on or off, so it is not a plug or switch"}
+]}
+```
+
+- One entry per place that names `from`. `result` is `changed`, `refused`
+  (with a `reason` a person can act on; the place stays as it was) or
+  `unchanged`. With `dry_run: true` change nothing and answer
+  `would_change` or `refused`: that is the preview.
+- **Sent twice, it changes nothing more.** A place that no longer names
+  `from` is simply not among the places. homeCore sends it again to finish a
+  replacement that was only partly done.
+- `to_device` is the new device as homeCore knows it: the device as `GET
+  /devices/{id}` gives it (`name` is the name a person sees) plus its
+  `schema`. Judge from it whether the device suits each place, and refuse a
+  place it does not suit. Do not wait for the device to show itself.
+- `from` may be a device that no longer exists: `from_exists` is then
+  false. Add a `note` to a place when the person should know something
+  about a change that went through, as hc-thermostat does when the old
+  switch was on and is gone or offline, so it could not be turned off.
+- Keep the change the way your own page keeps one, and pick it up without a
+  restart. If changing it has a side effect in the house, make it safe
+  yourself: hc-thermostat turns the old switch off before it uses the new
+  one.
+- Whole-action failures are an ordinary error answer. homeCore then reports
+  your plugin as "could not be asked", as it does when it is stopped or
+  slower than the limit (10 s for all plugins, 5 s for a dry run).
+
+**Who may.** homeCore sends `replace_device_reference` only for a caller who
+may run it as `POST /plugins/{id}/command` would: declare the role that
+changing the same setting on your page takes (`admin` for hc-matter's bridge,
+`user` for hc-espresense). For anyone else your places are listed and left
+alone. If the setting is one anybody who may command your devices can change
+(hc-thermostat's sensors and switch are device commands), declare
+`signed_in` and check `caller.scopes` yourself, since a `signed_in` action
+can also be called directly. The places you list are shown to whoever may
+read the device's uses, whatever role `device_references` declares.
+
+**Not for people.** homeCore leaves these two actions out of the manifest
+it serves to clients, so your plugin's page, hc-tui and the Assistant do not
+offer them. Keep them off your own screens too.
+
+**Deleting.** homeCore asks `device_references` before a device is deleted
+and shows the places. It never tells you to drop one: decide yourself what a
+missing device means, keep the house safe, and say so with an alert.
+
+**A switch you control is turned off before it is deleted.** Once a device
+is deleted your commands to it are answered 404, so a heater left on stays
+on. When a place says `"access": "set", "attribute": "on"` and the device is
+on, homeCore sends it `{"on": false}`, refuses your commands to it meanwhile
+(409 "is being deleted"; treat it like any failed command and do not retry
+in a tight loop), as it refuses everyone's: automations, scenes and
+rotations too. It waits for the device to report off, and deletes it. If it cannot
+confirm off, the person is asked a second time before anything is deleted.
+So say `access` and `attribute` truthfully:
+
+- `set` + `on`: homeCore can turn it off for you.
+- `set` with no attribute (you switch it with payloads of your own):
+  homeCore cannot, and asks the person unless the device reports
+  `on: false`.
+- `set` with another attribute or an action (a lock, a cover): never
+  commanded, deleted as before.
+- `read`: deleted as before.
+
+**Remembered.** homeCore keeps the fact that your plugin declares
+`device_references` across its own restarts, so while your plugin is
+stopped it is named as "could not be asked" instead of being left out.
+
+Examples: `plugins/hc-thermostat` (`controller.rs`, `replace_reference`),
+`plugins/hc-espresense` (`periods.rs`, `replace_mode`), and hc-matter's
+`src/bridge/service.ts`.
+
 ## 6. Settings
 
 A plugin's settings are its TOML file, which homeCore owns. Declare a

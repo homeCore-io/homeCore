@@ -40,6 +40,7 @@ use crate::auth_middleware::{
     AutomationsRead, AutomationsWrite, DevicesRead, DevicesWrite, ScenesWrite,
 };
 use crate::handlers::DeviceIdPath;
+use crate::plugin_references::{self, PluginPlaces, PluginReferences};
 use crate::{audit, AppState};
 
 fn failed(e: impl std::fmt::Display) -> Response {
@@ -130,11 +131,19 @@ async fn who(s: &AppState, loaded: &Loaded, id: &str) -> Value {
 
 /// `GET /api/v1/devices/{id}/uses`: every place that names the device: one
 /// that exists, or one that is gone (what it left behind).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct UsesQuery {
+    /// `false`: only what homeCore itself holds; no plugin is asked, so the
+    /// answer does not wait for one. `plugins` and `plugin_count` are left out.
+    pub plugins: Option<bool>,
+}
+
 pub async fn device_uses(
     State(s): State<AppState>,
     _: DevicesRead,
     _: AutomationsRead,
     DeviceIdPath(id): DeviceIdPath,
+    axum::extract::Query(q): axum::extract::Query<UsesQuery>,
 ) -> Response {
     let loaded = match load(&s).await {
         Ok(l) => l,
@@ -145,6 +154,14 @@ pub async fn device_uses(
     out["count"] = json!(uses.count());
     out["by_hand_count"] = json!(uses.by_hand_count());
     merge(&mut out, json!(uses));
+    if q.plugins == Some(false) {
+        return Json(out).into_response();
+    }
+    // And the plugins whose own settings name it. Not part of `count`, which
+    // stays what homeCore itself holds and can rewrite.
+    let plugins = plugin_references::references(&s, std::slice::from_ref(&id)).await;
+    out["plugin_count"] = json!(plugin_references::count_references(&plugins));
+    out["plugins"] = json!(plugins);
     Json(out).into_response()
 }
 
@@ -198,13 +215,21 @@ struct Plan {
     /// A name taken from a device that is gone: only what it was called.
     name_of_gone: Option<String>,
     room: RoomChange,
+    /// What each plugin whose settings name the old device would do (its
+    /// answer to a dry run), and the plugins that could not be asked.
+    plugins: Vec<PluginPlaces>,
 }
 
 fn bad(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<Response>> {
+async fn plan(
+    s: &AppState,
+    claims: &hc_auth::Claims,
+    from: &str,
+    body: &ReplaceBody,
+) -> Result<Plan, Box<Response>> {
     let to = body.to.trim();
     if hc_types::device_id::split(to).is_none() {
         return Err(Box::new(crate::handlers::not_a_device_id(to)));
@@ -225,7 +250,14 @@ async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<
     let old = loaded.device(from).cloned();
     let house = loaded.house();
     let uses = device_uses::uses_of(from, Some(to), &house);
-    let needs = device_uses::needs_of(from, &house);
+    let mut needs = device_uses::needs_of(from, &house);
+    // What plugins would do with it in their own settings. A place a plugin
+    // would change, and says which attribute or action it uses, is checked
+    // against the new device like homeCore's own places.
+    let to_device = plugin_references::describe_device(&new, loaded.schemas.get(to));
+    let plugins =
+        plugin_references::replace(s, claims, from, old.is_some(), &to_device, true, &[]).await;
+    needs.extend(plugin_needs(&plugins));
     let problems = device_uses::compatibility(
         &needs,
         loaded.schemas.get(from),
@@ -321,7 +353,50 @@ async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<
         names_note,
         name_of_gone,
         room,
+        plugins,
     })
+}
+
+/// What the places plugins would change ask of the device, where they say.
+fn plugin_needs(plugins: &[PluginPlaces]) -> Vec<device_uses::Need> {
+    let mut out = Vec::new();
+    for p in plugins {
+        for place in p.places.iter().filter(|x| x.is("would_change")) {
+            let by = device_uses::UsedBy {
+                kind: "plugin",
+                id: p.plugin_id.clone(),
+                name: place.place.clone(),
+            };
+            if let Some(attribute) = &place.attribute {
+                out.push(device_uses::Need {
+                    ask: if place.access.as_deref() == Some("set") {
+                        device_uses::Ask::Set
+                    } else {
+                        device_uses::Ask::Read
+                    },
+                    name: attribute.clone(),
+                    used_by: vec![by.clone()],
+                });
+            }
+            if let Some(action) = &place.action {
+                out.push(device_uses::Need {
+                    ask: device_uses::Ask::Action,
+                    name: action.clone(),
+                    used_by: vec![by],
+                });
+            }
+        }
+    }
+    out
+}
+
+/// How many places plugins changed or would change.
+fn plugin_count(plugins: &[PluginPlaces], result: &str) -> usize {
+    plugins
+        .iter()
+        .flat_map(|p| &p.places)
+        .filter(|x| x.is(result))
+        .count()
 }
 
 impl Plan {
@@ -413,13 +488,13 @@ impl Plan {
 /// `{id}`'s place would change. Changes nothing.
 pub async fn preview_replace(
     State(s): State<AppState>,
-    _: DevicesWrite,
+    DevicesWrite(claims): DevicesWrite,
     _: AutomationsWrite,
     _: ScenesWrite,
     DeviceIdPath(from): DeviceIdPath,
     Json(body): Json<ReplaceBody>,
 ) -> Response {
-    let p = match plan(&s, &from, &body).await {
+    let p = match plan(&s, &claims, &from, &body).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -439,6 +514,8 @@ pub async fn preview_replace(
         "to": who(&s, &p.loaded, &p.to).await,
         "changes": changes,
         "count": p.uses.count(),
+        "plugins": p.plugins,
+        "plugin_count": plugin_count(&p.plugins, "would_change"),
         "by_hand": p.by_hand(),
         "names": p.names_json(),
         "room": p.room_json(),
@@ -571,7 +648,7 @@ pub async fn replace_device(
     DeviceIdPath(from): DeviceIdPath,
     Json(body): Json<ReplaceBody>,
 ) -> Response {
-    let p = match plan(&s, &from, &body).await {
+    let p = match plan(&s, &claims, &from, &body).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -742,14 +819,75 @@ pub async fn replace_device(
         }
     }
 
+    // 8. The plugins whose own settings name the old device, last: by now
+    //    everything homeCore holds names the new one. Each answers for its
+    //    own places; one that refuses, may not be changed by this caller or
+    //    cannot be asked is said, and sending the request again once it can
+    //    finishes it.
+    //    The new device as it is now: it may just have taken the name, the
+    //    room and whether it counts for security.
+    let to_now = match s.store.get_device(&to).await {
+        Ok(Some(d)) => Some(d),
+        _ => p.loaded.device(&to).cloned(),
+    };
+    let to_device = to_now
+        .as_ref()
+        .map(|d| plugin_references::describe_device(d, p.loaded.schemas.get(&to)))
+        .unwrap_or_else(|| json!({ "device_id": to }));
+    let from_exists = matches!(s.store.get_device(&from).await, Ok(Some(_)));
+    let plugins = plugin_references::replace(
+        &s,
+        &claims,
+        &from,
+        from_exists,
+        &to_device,
+        false,
+        &p.plugins,
+    )
+    .await;
+    for plugin in &plugins {
+        if !plugin.asked {
+            out.failed.push(json!({
+                "step": "plugin",
+                "plugin_id": plugin.plugin_id,
+                "id": null,
+                "name": null,
+                "error": format!(
+                    "could not be asked: {}",
+                    plugin.reason.as_deref().unwrap_or("no reason given")
+                ),
+            }));
+        }
+        for place in plugin
+            .places
+            .iter()
+            .filter(|x| x.is("refused") || x.is("not_allowed"))
+        {
+            out.failed.push(json!({
+                "step": "plugin",
+                "plugin_id": plugin.plugin_id,
+                "id": place.id,
+                "name": place.place,
+                "error": place.reason.as_deref().unwrap_or("the plugin did not change it"),
+            }));
+        }
+    }
+    let plugins_changed = plugin_count(&plugins, "changed");
+
     let complete = out.failed.is_empty();
     if complete {
         tracing::info!(
             from = %from,
             to = %to,
             changed = out.count(),
-            "Device {to} is now used in place of {from}: {} place(s) changed{}{}",
+            plugin_places = plugins_changed,
+            "Device {to} is now used in place of {from}: {} place(s) changed{}{}{}",
             out.count(),
+            if plugins_changed > 0 {
+                format!(", {plugins_changed} more in plugins' own settings")
+            } else {
+                String::new()
+            },
             if out.name { ", and it took the name" } else { "" },
             if out.room { ", and the room" } else { "" },
         );
@@ -780,6 +918,7 @@ pub async fn replace_device(
         "take_room": body.take_room,
         "accept_missing": body.accept_missing,
         "changed": out.changed(),
+        "plugins": plugins,
         "failed": out.failed,
         "by_hand": by_hand,
     });
@@ -810,6 +949,8 @@ pub async fn replace_device(
         "to": who(&s, &now, &to).await,
         "changed": out.changed(),
         "count": out.count(),
+        "plugins": plugins,
+        "plugin_count": plugins_changed,
         "by_hand": by_hand,
         "failed": out.failed,
         "names": names,
@@ -1096,8 +1237,31 @@ pub(crate) async fn clean_up_removed(s: &AppState, id: &str, canonical: Option<&
     })
 }
 
+/// The plugins whose own settings name a device about to be removed, asked
+/// while they can still answer for it. Removing tells no plugin to drop
+/// anything: what a thermostat reads or switches is its owner's to decide,
+/// so the places are said and stay.
+pub async fn plugins_naming(s: &AppState, ids: &[String]) -> Vec<PluginReferences> {
+    let plugins = plugin_references::references(s, ids).await;
+    for p in &plugins {
+        for r in &p.references {
+            tracing::warn!(
+                plugin_id = %p.plugin_id,
+                device_id = %r.device_id,
+                place = %r.place,
+                "Device {} is to be deleted while plugin {} still names it ({}). The plugin keeps \
+                 the id; give that place another device in the plugin's settings",
+                r.device_id,
+                p.plugin_id,
+                r.place
+            );
+        }
+    }
+    plugins
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rule_file_store::RuleFileStore;
     use hc_types::rule::Scene;
@@ -1154,7 +1318,27 @@ mod tests {
     /// A house where the laundry room's door sensor is used everywhere a
     /// device can be: three automations (by id, by name, in a script), a
     /// scene, an alert rule, an ignore, a group, a threshold and a rotation.
+    /// Someone of this role.
+    fn may(role: hc_auth::Role) -> hc_auth::Claims {
+        let mut c = admin();
+        c.role = role;
+        c.scopes = role.scopes();
+        c
+    }
+
     async fn house() -> (tempfile::TempDir, AppState) {
+        let (dir, s, rules) = empty_house().await;
+        fill(&s, &rules).await;
+        (dir, s)
+    }
+
+    /// A house with nothing in it.
+    pub(crate) async fn empty_state() -> (tempfile::TempDir, AppState) {
+        let (dir, s, _) = empty_house().await;
+        (dir, s)
+    }
+
+    async fn empty_house() -> (tempfile::TempDir, AppState, RuleFileStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = hc_state::StateStore::open(
             dir.path().join("state.redb").to_str().unwrap(),
@@ -1166,8 +1350,10 @@ mod tests {
         let mut params = crate::AppStateParams::new(store, hc_core::EventBus::new(256), jwt);
         let rules = RuleFileStore::new(dir.path().join("rules"));
         params.rule_file_store = Some(rules.clone());
-        let s = AppState::new(params);
+        (dir, AppState::new(params), rules)
+    }
 
+    async fn fill(s: &AppState, rules: &RuleFileStore) {
         let mut old = device(
             OLD,
             "Laundry Door",
@@ -1264,7 +1450,6 @@ mod tests {
             )
             .await
             .unwrap();
-        (dir, s)
     }
 
     async fn answer(res: Response) -> (StatusCode, Value) {
@@ -1285,6 +1470,7 @@ mod tests {
                 DevicesRead(admin()),
                 AutomationsRead(admin()),
                 DeviceIdPath(id.into()),
+                axum::extract::Query(Default::default()),
             )
             .await,
         )
@@ -1540,6 +1726,7 @@ mod tests {
             State(s.clone()),
             DevicesWrite(admin()),
             DeviceIdPath(OLD.into()),
+            axum::extract::Query(Default::default()),
         )
         .await
         .into_response();
@@ -1591,5 +1778,894 @@ mod tests {
         let to = s.store.get_device(NEW).await.unwrap().unwrap();
         assert_eq!(to.effective_name(), "Laundry Door");
         assert_eq!(uses(&s, OLD).await["count"], json!(0));
+    }
+
+    // ── Plugins whose own settings name the device ──────────────────────
+
+    use crate::management_rpc::ManagementRpc;
+    use crate::plugin_references::tests::add_plugin;
+    use crate::plugin_references::{LIST_ACTION, REPLACE_ACTION};
+    use std::sync::{Arc, Mutex};
+
+    /// A stand-in thermostat plugin: it reads `sensor` (an attribute it
+    /// names) and switches `switch`, and refuses a switch until `takes`.
+    #[derive(Clone)]
+    struct Thermo {
+        sensor: Arc<Mutex<String>>,
+        switch: Arc<Mutex<String>>,
+        /// Whether it accepts the new device as its switch.
+        takes: Arc<Mutex<bool>>,
+        attribute: &'static str,
+    }
+
+    impl Thermo {
+        fn new(attribute: &'static str) -> Self {
+            Self {
+                sensor: Arc::new(Mutex::new(OLD.into())),
+                switch: Arc::new(Mutex::new(OLD.into())),
+                takes: Arc::new(Mutex::new(false)),
+                attribute,
+            }
+        }
+
+        fn rpc(&self) -> ManagementRpc {
+            let t = self.clone();
+            ManagementRpc::answered_by(move |plugin, cmd| {
+                if plugin != "plugin.thermo" {
+                    return None;
+                }
+                let sensor = t.sensor.lock().unwrap().clone();
+                let switch = t.switch.lock().unwrap().clone();
+                if cmd["action"] == json!(LIST_ACTION) {
+                    return Some(json!({ "status": "ok", "references": [
+                        { "id": "office:sensor", "device_id": sensor,
+                          "where": "Office thermostat, sensor",
+                          "attribute": t.attribute, "access": "read" },
+                        { "id": "office:switch", "device_id": switch,
+                          "where": "Office thermostat, switch",
+                          "attribute": "open", "access": "set" },
+                    ]}));
+                }
+                assert_eq!(cmd["action"], json!(REPLACE_ACTION));
+                let (from, to) = (cmd["from"].as_str().unwrap(), cmd["to"].as_str().unwrap());
+                let dry = cmd["dry_run"] == json!(true);
+                let mut places = Vec::new();
+                if sensor == from {
+                    if !dry {
+                        *t.sensor.lock().unwrap() = to.into();
+                    }
+                    places.push(json!({
+                        "id": "office:sensor", "where": "Office thermostat, sensor",
+                        "result": if dry { "would_change" } else { "changed" },
+                        "attribute": t.attribute, "access": "read",
+                    }));
+                }
+                if switch == from {
+                    if *t.takes.lock().unwrap() {
+                        if !dry {
+                            *t.switch.lock().unwrap() = to.into();
+                        }
+                        places.push(json!({
+                            "id": "office:switch", "where": "Office thermostat, switch",
+                            "result": if dry { "would_change" } else { "changed" },
+                        }));
+                    } else {
+                        places.push(json!({
+                            "id": "office:switch", "where": "Office thermostat, switch",
+                            "result": "refused",
+                            "reason": "Contact 3 does not take on and off",
+                        }));
+                    }
+                }
+                Some(json!({ "status": "ok", "places": places }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugins_own_settings_are_listed_replaced_and_finished_by_a_second_run() {
+        let (_dir, s) = house().await;
+        let thermo = Thermo::new("battery_pct");
+        let s = s.with_management_rpc(thermo.rpc());
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        add_plugin(
+            &s,
+            "plugin.bridge",
+            "stopped",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+
+        // Uses: the plugin's places beside homeCore's own, which `count`
+        // still is; the stopped plugin is named, not left out.
+        let u = uses(&s, OLD).await;
+        assert_eq!(u["count"], json!(8));
+        assert_eq!(u["plugin_count"], json!(2));
+        assert_eq!(u["plugins"][0]["plugin_id"], json!("plugin.bridge"));
+        assert_eq!(u["plugins"][0]["asked"], json!(false));
+        assert_eq!(u["plugins"][0]["reason"], json!("it is stopped"));
+        assert_eq!(
+            u["plugins"][1]["references"][0]["where"],
+            json!("Office thermostat, sensor")
+        );
+
+        // The preview: one place would change, one is refused with why.
+        let (status, p) = preview(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{p}");
+        assert_eq!(p["plugin_count"], json!(1));
+        let places = &p["plugins"][1]["places"];
+        assert_eq!(places[0]["result"], json!("would_change"));
+        assert_eq!(places[1]["result"], json!("refused"));
+        assert_eq!(
+            places[1]["reason"],
+            json!("Contact 3 does not take on and off")
+        );
+        assert_eq!(
+            *thermo.sensor.lock().unwrap(),
+            OLD,
+            "a preview changes nothing"
+        );
+
+        // Replacing: homeCore's places all move, the sensor moves, the
+        // switch is refused and the stopped plugin could not be asked. None
+        // of that stops the rest, and all of it is said.
+        let (status, r) = replace(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["count"], json!(8));
+        assert_eq!(r["plugin_count"], json!(1));
+        assert_eq!(r["complete"], json!(false));
+        let failed = r["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2, "{r}");
+        assert!(failed.iter().all(|f| f["step"] == json!("plugin")));
+        assert_eq!(failed[0]["plugin_id"], json!("plugin.bridge"));
+        assert!(failed[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not be asked"));
+        assert_eq!(failed[1]["name"], json!("Office thermostat, switch"));
+        assert_eq!(*thermo.sensor.lock().unwrap(), NEW);
+        assert_eq!(*thermo.switch.lock().unwrap(), OLD);
+        // homeCore's own places are done, which is what the app's own
+        // documents wait for.
+        assert_eq!(uses(&s, OLD).await["count"], json!(0));
+        assert_eq!(uses(&s, OLD).await["plugin_count"], json!(1));
+
+        // Later the plugin takes it and the other plugin runs again (and
+        // names nothing): the same request finishes the job.
+        *thermo.takes.lock().unwrap() = true;
+        s.plugins.write().await.remove("plugin.bridge");
+        s.reference_memory.forget("plugin.bridge");
+        let (status, r) = replace(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["complete"], json!(true), "{r}");
+        assert_eq!(r["count"], json!(0));
+        assert_eq!(r["plugin_count"], json!(1));
+        assert_eq!(*thermo.switch.lock().unwrap(), NEW);
+        let u = uses(&s, OLD).await;
+        assert_eq!(u["plugin_count"], json!(0));
+        assert_eq!(u["plugins"], json!([]));
+
+        // The audit entry carries what the plugins did.
+        let log = s
+            .store
+            .query_audit(&hc_state::audit_store::AuditQuery::default())
+            .await
+            .unwrap();
+        let entry = log
+            .iter()
+            .find(|e| e.event_type == "device.replaced")
+            .unwrap();
+        assert!(entry.detail["plugins"].is_array(), "{:?}", entry.detail);
+    }
+
+    #[tokio::test]
+    async fn what_a_plugin_reads_is_checked_against_the_new_device() {
+        let (_dir, s) = house().await;
+        // The new device reports no temperature.
+        let thermo = Thermo::new("temperature");
+        let s = s.with_management_rpc(thermo.rpc());
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        let (_, p) = preview(&s, OLD, body(false, false)).await;
+        let problem = p["compatibility"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == json!("temperature"))
+            .unwrap_or_else(|| panic!("{p}"));
+        assert_eq!(problem["problem"], json!("missing"));
+        assert_eq!(problem["used_by"][0]["kind"], json!("plugin"));
+        assert_eq!(problem["used_by"][0]["id"], json!("plugin.thermo"));
+        assert_eq!(
+            problem["used_by"][0]["name"],
+            json!("Office thermostat, sensor")
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_device_says_which_plugins_still_name_it_and_tells_them_nothing() {
+        let (_dir, s) = house().await;
+        let thermo = Thermo::new("battery_pct");
+        let s = s.with_management_rpc(thermo.rpc());
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        let res = crate::handlers::delete_device(
+            State(s.clone()),
+            DevicesWrite(admin()),
+            DeviceIdPath(OLD.into()),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
+        let (status, r) = answer(res).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["plugins"][0]["plugin_id"], json!("plugin.thermo"));
+        assert_eq!(r["plugins"][0]["references"].as_array().unwrap().len(), 2);
+        // The plugin keeps what it names: only a person changes that.
+        assert_eq!(*thermo.sensor.lock().unwrap(), OLD);
+        assert_eq!(uses(&s, OLD).await["plugin_count"], json!(2));
+    }
+    // ── Deleting a switch a plugin controls ──────────────────────────────
+
+    const PLUG: &str = "zigbee.plug";
+
+    /// A plugin that says it switches [`PLUG`] (`how`: the attribute it
+    /// sets, if it says), and a house holding the plug, on or off.
+    ///
+    /// homeCore publishes for real here, through a handle that keeps what
+    /// it is given instead of a broker: `Wire` is what came out of it.
+    async fn heated(on: Value, how: Option<&'static str>) -> (tempfile::TempDir, AppState, Wire) {
+        let (dir, mut s) = house().await;
+        let (ph, wire) = hc_mqtt_client::PublishHandle::keeping();
+        s.publish = Some(ph);
+        let mut attrs = json!({});
+        if !on.is_null() {
+            attrs["on"] = on;
+        }
+        s.store
+            .upsert_device(&device(PLUG, "Heater Plug", attrs))
+            .await
+            .unwrap();
+        let rpc = ManagementRpc::answered_by(move |plugin, cmd| {
+            (plugin == "plugin.thermo" && cmd["action"] == json!(LIST_ACTION)).then(|| {
+                let mut r = json!({ "id": "garage:switch", "device_id": PLUG,
+                    "where": "Garage thermostat, switch", "access": "set" });
+                if let Some(a) = how {
+                    r["attribute"] = json!(a);
+                }
+                json!({ "status": "ok", "references": [r] })
+            })
+        });
+        let s = s.with_management_rpc(rpc);
+        add_plugin(&s, "plugin.thermo", "active", &[LIST_ACTION]).await;
+        (dir, s, wire)
+    }
+
+    type Wire = tokio::sync::mpsc::UnboundedReceiver<hc_mqtt_client::Published>;
+
+    /// What turns the plug back on the moment it goes off.
+    #[derive(Clone)]
+    enum Fight {
+        Nobody,
+        /// The plugin that switches it, through the API.
+        Api,
+        Scene(uuid::Uuid),
+        Rotation(uuid::Uuid),
+        /// A rule step that writes straight to the plug's command topic.
+        Publish,
+    }
+
+    /// Whether the fight's command reached the plug.
+    async fn fight(s: &AppState, how: &Fight) -> Option<bool> {
+        Some(match how {
+            Fight::Nobody => return None,
+            Fight::Api => crate::handlers::publish_device_command(
+                s,
+                PLUG,
+                json!({ "on": true }),
+                hc_types::device::DeviceChange::homecore("api"),
+            )
+            .await
+            .is_ok(),
+            Fight::Scene(id) => {
+                let (status, r) = answer(
+                    crate::handlers::activate_scene(
+                        State(s.clone()),
+                        crate::auth_middleware::ScenesRun(admin()),
+                        axum::extract::Path(*id),
+                    )
+                    .await
+                    .into_response(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{r}");
+                match r.get("not_sent") {
+                    None => true,
+                    Some(n) => {
+                        // The scene says which device it left out, and why.
+                        assert_eq!(n[0]["device_id"], json!(PLUG), "{r}");
+                        assert!(
+                            n[0]["reason"].as_str().unwrap().contains("being deleted"),
+                            "{r}"
+                        );
+                        false
+                    }
+                }
+            }
+            Fight::Rotation(id) => {
+                let (status, r) = answer(
+                    crate::rotation_handlers::play_rotation(
+                        State(s.clone()),
+                        crate::auth_middleware::DevicesCommand(admin()),
+                        axum::extract::Path(*id),
+                        None,
+                    )
+                    .await,
+                )
+                .await;
+                if status == StatusCode::OK {
+                    true
+                } else {
+                    assert_eq!(status, StatusCode::CONFLICT, "{r}");
+                    assert_eq!(r["not_sent"][0]["device_id"], json!(PLUG), "{r}");
+                    assert!(r["error"].as_str().unwrap().contains("being deleted"));
+                    false
+                }
+            }
+            Fight::Publish => s
+                .publish
+                .as_ref()
+                .unwrap()
+                .publish(
+                    "homecore/devices/zigbee/plug/cmd",
+                    br#"{"on":true}"#.to_vec(),
+                )
+                .await
+                .is_ok(),
+        })
+    }
+
+    /// The plug itself, and the commands it was sent. `controller`: what the
+    /// plugin that switches it does the moment it sees the plug go off;
+    /// its answers are kept.
+    #[derive(Clone, Default)]
+    struct Plug {
+        sent: Arc<Mutex<Vec<Value>>>,
+        turned_back_on: Arc<Mutex<Vec<bool>>>,
+    }
+
+    fn plug(s: &AppState, wire: Wire, obeys: bool, fights: bool) -> Plug {
+        let how = if fights { Fight::Api } else { Fight::Nobody };
+        plug_fought(s, wire, obeys, false, how)
+    }
+
+    /// `through_core`: the plug reports its state as a plugin does, on its
+    /// state topic, for a running core to take in (and its rules to see);
+    /// otherwise the state is written to the store directly.
+    fn plug_fought(
+        s: &AppState,
+        mut wire: Wire,
+        obeys: bool,
+        through_core: bool,
+        how: Fight,
+    ) -> Plug {
+        let p = Plug::default();
+        let (s, plug) = (s.clone(), p.clone());
+        tokio::spawn(async move {
+            while let Some(m) = wire.recv().await {
+                if m.topic != "homecore/devices/zigbee/plug/cmd" {
+                    continue;
+                }
+                let cmd: Value = serde_json::from_slice(&m.payload).unwrap();
+                let on = cmd["on"].as_bool().unwrap();
+                plug.sent.lock().unwrap().push(json!({ "on": on }));
+                if obeys && through_core {
+                    let _ = s.event_bus.publish(hc_types::event::Event::MqttMessage {
+                        timestamp: chrono::Utc::now(),
+                        topic: "homecore/devices/zigbee/plug/state".into(),
+                        payload: serde_json::to_vec(&json!({ "on": on })).unwrap(),
+                        retain: true,
+                    });
+                } else if obeys {
+                    s.store
+                        .update_device(PLUG, move |d| {
+                            d.attributes.insert("on".into(), json!(on));
+                        })
+                        .await
+                        .unwrap();
+                }
+                // Off is answered with on, at once.
+                if !on {
+                    if let Some(got_through) = fight(&s, &how).await {
+                        plug.turned_back_on.lock().unwrap().push(got_through);
+                    }
+                }
+            }
+        });
+        p
+    }
+
+    impl Plug {
+        /// What the plug was sent, once it has been sent `n` commands.
+        async fn sent_soon(&self, n: usize) -> Vec<Value> {
+            for _ in 0..100 {
+                if self.sent.lock().unwrap().len() >= n {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let sent = self.sent.lock().unwrap().clone();
+            assert!(
+                sent.len() >= n,
+                "the plug was sent {sent:?}, fewer than {n}"
+            );
+            sent
+        }
+    }
+
+    async fn delete(s: &AppState, who: hc_auth::Claims, may_stay_on: bool) -> (StatusCode, Value) {
+        let res = crate::handlers::delete_device(
+            State(s.clone()),
+            DevicesWrite(who),
+            DeviceIdPath(PLUG.into()),
+            axum::extract::Query(crate::handlers::DeleteDeviceQuery { may_stay_on }),
+        )
+        .await
+        .into_response();
+        answer(res).await
+    }
+
+    async fn there(s: &AppState) -> bool {
+        s.store.get_device(PLUG).await.unwrap().is_some()
+    }
+
+    /// The race itself: the plugin that switches the plug turns it back on
+    /// the instant it goes off. It must not get through, and the plug's
+    /// last command is the off.
+    #[tokio::test]
+    async fn a_switch_a_plugin_controls_is_turned_off_and_stays_off_until_it_is_gone() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let p = plug(&s, wire, true, true);
+        let (status, r) = delete(&s, admin(), false).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["turned_off"], json!({ "sent": true, "confirmed": true }));
+        assert!(!there(&s).await);
+        assert_eq!(*p.sent.lock().unwrap(), vec![json!({ "on": false })]);
+        // The controller tried, at once, and was refused.
+        assert_eq!(*p.turned_back_on.lock().unwrap(), vec![false]);
+        // And the plug takes commands again once nothing is being deleted.
+        assert!(!s.publish.as_ref().unwrap().leaving(PLUG));
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_does_not_go_off_is_kept_unless_the_caller_says_so() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let p = plug(&s, wire, false, false);
+        let (status, r) = delete(&s, admin(), false).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{r}");
+        assert_eq!(r["code"], json!("may_still_be_on"));
+        assert_eq!(r["off_sent"], json!(true));
+        assert_eq!(
+            r["controlled_by"][0]["where"],
+            json!("Garage thermostat, switch")
+        );
+        // Readable by a client that knows nothing of this.
+        let said = r["error"].as_str().unwrap();
+        assert!(
+            said.contains("Heater Plug")
+                && said.contains("may still be on")
+                && said.contains("Thermo"),
+            "{said}"
+        );
+        assert!(there(&s).await);
+        assert!(
+            fight(&s, &Fight::Api).await.unwrap(),
+            "it takes commands again"
+        );
+        assert_eq!(p.sent_soon(2).await[1], json!({ "on": true }));
+        // Said so, it goes; the off is tried once more.
+        let (status, r) = delete(&s, admin(), true).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["turned_off"]["confirmed"], json!(false));
+        assert!(!there(&s).await);
+        assert_eq!(p.sent_soon(3).await[2], json!({ "on": false }));
+    }
+
+    /// Offline, state unknown, a way of switching homeCore is not told, and
+    /// a caller who may not command: none is called safe, none is commanded.
+    #[tokio::test]
+    async fn what_cannot_be_turned_off_is_said_and_nothing_is_sent() {
+        for (on, how, offline, who, why) in [
+            (json!(true), Some("on"), true, admin(), "offline"),
+            (
+                Value::Null,
+                Some("on"),
+                false,
+                admin(),
+                "does not report whether it is on",
+            ),
+            (
+                json!(true),
+                None,
+                false,
+                admin(),
+                "in a way homeCore is not told",
+            ),
+            (
+                json!(true),
+                Some("on"),
+                false,
+                may(hc_auth::Role::ReadOnly),
+                "not command it",
+            ),
+        ] {
+            let (_dir, s, wire) = heated(on, how).await;
+            if offline {
+                s.store
+                    .update_device(PLUG, |d| d.available = false)
+                    .await
+                    .unwrap();
+            }
+            let p = plug(&s, wire, true, false);
+            let (status, r) = delete(&s, who, false).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{why}: {r}");
+            assert!(r["reason"].as_str().unwrap().contains(why), "{why}: {r}");
+            assert_eq!(r["off_sent"], json!(false));
+            assert!(there(&s).await);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(p.sent.lock().unwrap().is_empty(), "{why}");
+        }
+    }
+
+    /// Off already, or something other than on and off is what the plugin
+    /// sets (a lock, a cover: never commanded): deleted at once, nothing sent.
+    #[tokio::test]
+    async fn a_switch_that_is_off_goes_at_once_and_nothing_but_on_is_ever_commanded() {
+        for (on, how) in [(json!(false), "on"), (json!(true), "locked")] {
+            let (_dir, s, wire) = heated(on, Some(how)).await;
+            let p = plug(&s, wire, true, false);
+            let began = std::time::Instant::now();
+            let (status, r) = delete(&s, admin(), false).await;
+            assert_eq!(status, StatusCode::OK, "{r}");
+            assert!(r.get("turned_off").is_none());
+            assert!(began.elapsed() < std::time::Duration::from_millis(300));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(p.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    /// In a bulk delete the others go, and the one that may still be on is
+    /// reported and kept.
+    #[tokio::test]
+    async fn a_bulk_delete_keeps_what_may_still_be_on_and_deletes_the_rest() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let _p = plug(&s, wire, false, false);
+        let bulk = |may_stay_on: bool| {
+            let s = s.clone();
+            async move {
+                let res = crate::handlers::bulk_delete_devices(
+                    State(s),
+                    DevicesWrite(admin()),
+                    Json(json!({ "ids": [PLUG, "hue.lamp"], "may_stay_on": may_stay_on })),
+                )
+                .await
+                .into_response();
+                answer(res).await
+            }
+        };
+        let (status, r) = bulk(false).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["deleted"], json!(1));
+        assert_eq!(r["may_still_be_on"][0]["device_id"], json!(PLUG));
+        assert!(there(&s).await);
+        let (_, r) = bulk(true).await;
+        assert_eq!(r["deleted"], json!(1), "{r}");
+        assert_eq!(r["turned_off"][PLUG]["confirmed"], json!(false));
+        assert!(!there(&s).await);
+    }
+
+    /// A scene, a rotation and a step that writes to the plug's command
+    /// topic each try to turn it back on the moment it goes off. None gets
+    /// through, each says why in its own answer, the off is the plug's last
+    /// command, and each works again once the delete is over.
+    #[tokio::test]
+    async fn a_scene_a_rotation_and_a_publish_step_cannot_turn_it_back_on_either() {
+        for which in ["scene", "rotation", "publish"] {
+            let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+            let scene = Scene {
+                id: uuid::Uuid::new_v4(),
+                name: "Warm".into(),
+                states: [
+                    (PLUG.to_string(), json!({ "on": true })),
+                    ("zigbee.lamp".to_string(), json!({ "on": true })),
+                ]
+                .into(),
+            };
+            s.store.upsert_scene(&scene).await.unwrap();
+            let rotation: hc_types::rotation::Rotation = serde_json::from_value(json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": "Heat",
+                "device_id": PLUG,
+                "choices": [{ "command": { "on": true } }],
+            }))
+            .unwrap();
+            s.store.upsert_rotation(&rotation).await.unwrap();
+            let how = match which {
+                "scene" => Fight::Scene(scene.id),
+                "rotation" => Fight::Rotation(rotation.id),
+                _ => Fight::Publish,
+            };
+            // The plug does not go off, so the delete is refused and the
+            // plug is still there to command afterwards.
+            let p = plug_fought(&s, wire, false, false, how.clone());
+            let (status, r) = delete(&s, admin(), false).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{which}: {r}");
+            assert_eq!(
+                *p.sent.lock().unwrap(),
+                vec![json!({ "on": false })],
+                "{which}: the off is all the plug was sent"
+            );
+            assert_eq!(*p.turned_back_on.lock().unwrap(), vec![false], "{which}");
+            // The delete is over: the same thing goes through now.
+            assert_eq!(fight(&s, &how).await, Some(true), "{which}");
+            assert_eq!(p.sent_soon(2).await[1], json!({ "on": true }), "{which}");
+        }
+    }
+
+    /// The rule the hold is for: "when the heater plug goes off, turn it
+    /// on", run by the real engine on the off that the delete sends. Its
+    /// step fails and its history says why; the plug's last command is the
+    /// off; and the rule works again once nothing is being deleted.
+    #[tokio::test]
+    async fn a_rule_that_turns_the_plug_on_when_it_goes_off_is_refused_during_the_delete() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let keep_on = rule(
+            "Keep the heater on",
+            json!({ "DeviceStateChanged": { "device_id": PLUG, "attribute": "on", "to": false } }),
+            json!([{ "SetDeviceState": { "device_id": PLUG, "state": { "on": true } } }]),
+        );
+        let core = hc_core::Core::new(
+            s.event_bus.clone(),
+            s.event_bus.clone(),
+            s.store.clone(),
+            s.publish.clone(),
+        )
+        .with_startup_delay(0);
+        let (_rules, history, _, _) = core.start(vec![keep_on.clone()]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let runs = || -> Vec<hc_core::executor::ActionOutcome> {
+            history
+                .get(&keep_on.id)
+                .map(|h| {
+                    h.iter()
+                        .flat_map(|f| f.actions.iter().map(|a| a.outcome.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let p = plug_fought(&s, wire, true, true, Fight::Nobody);
+
+        // First, with no delete: off is answered with on.
+        crate::handlers::publish_device_command(
+            &s,
+            PLUG,
+            json!({ "on": false }),
+            hc_types::device::DeviceChange::homecore("api"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.sent_soon(2).await[1], json!({ "on": true }));
+        // Let it settle: the plug is on again and the rule has run.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            s.store.get_device(PLUG).await.unwrap().unwrap().attributes["on"],
+            json!(true)
+        );
+        let before = runs();
+        assert!(
+            !before.is_empty()
+                && before
+                    .iter()
+                    .all(|o| matches!(o, hc_core::executor::ActionOutcome::Ok)),
+            "{before:?}"
+        );
+        let sent_before = p.sent.lock().unwrap().len();
+
+        // Now the delete: the rule fires on its off, and is refused.
+        let (status, r) = delete(&s, admin(), false).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["turned_off"], json!({ "sent": true, "confirmed": true }));
+        assert!(!there(&s).await);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let sent = p.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent[sent_before..],
+            [json!({ "on": false })],
+            "the off is all the plug was sent, and its last command"
+        );
+        let after = runs();
+        assert!(
+            after.len() > before.len(),
+            "the rule ran on the delete's off: {after:?}"
+        );
+        for o in &after[before.len()..] {
+            match o {
+                hc_core::executor::ActionOutcome::Error { message } => assert!(
+                    message.contains("zigbee.plug is being deleted and takes no more commands"),
+                    "{message}"
+                ),
+                other => panic!("the step should have failed, and was {other:?}"),
+            }
+        }
+        assert!(!s.publish.as_ref().unwrap().leaving(PLUG));
+    }
+
+    /// Two deletes of one device at once: the first to finish does not
+    /// reopen it under the second.
+    #[tokio::test]
+    async fn two_deletes_of_one_switch_at_once_keep_it_shut_until_both_are_done() {
+        let (_dir, s, wire) = heated(json!(true), Some("on")).await;
+        let p = plug_fought(&s, wire, false, false, Fight::Nobody);
+        let first = tokio::spawn({
+            let s = s.clone();
+            async move { delete(&s, admin(), false).await }
+        });
+        // The second starts half-way through the first, so it ends later.
+        tokio::time::sleep(crate::delete_safely::CONFIRM_WITHIN / 2).await;
+        let second = tokio::spawn({
+            let s = s.clone();
+            async move { delete(&s, admin(), false).await }
+        });
+        assert_eq!(first.await.unwrap().0, StatusCode::CONFLICT);
+        // The first is over; the second still holds the plug.
+        assert_eq!(fight(&s, &Fight::Api).await, Some(false));
+        assert_eq!(second.await.unwrap().0, StatusCode::CONFLICT);
+        assert_eq!(fight(&s, &Fight::Api).await, Some(true));
+        assert_eq!(
+            p.sent_soon(3).await,
+            vec![
+                json!({ "on": false }),
+                json!({ "on": false }),
+                json!({ "on": true })
+            ]
+        );
+    }
+
+    /// `DELETE /modes/{id}`: a plugin whose settings name the mode is asked
+    /// before it goes and named in the answer; with none, no body as ever.
+    #[tokio::test]
+    async fn deleting_a_mode_names_the_plugins_whose_settings_name_it() {
+        const MODE: &str = "core.mode_guests";
+        for named in [true, false] {
+            let (dir, mut s) = house().await;
+            let modes = dir.path().join("modes.toml");
+            std::fs::write(
+                &modes,
+                format!("[[modes]]\nid = \"{MODE}\"\nname = \"Guests\"\nkind = \"manual\"\n"),
+            )
+            .unwrap();
+            s.modes_path = Some(Arc::new(modes.clone()));
+            s.store
+                .upsert_device(&device(MODE, "Guests", json!({ "on": true })))
+                .await
+                .unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let rpc = ManagementRpc::answered_by({
+                let asked = asked.clone();
+                move |plugin, cmd| {
+                    (plugin == "plugin.thermo" && cmd["action"] == json!(LIST_ACTION)).then(|| {
+                        asked.lock().unwrap().push(cmd.clone());
+                        let references = if named {
+                            json!([{ "id": "hall:away", "device_id": MODE,
+                                "where": "Hall thermostat, away mode", "access": "read" }])
+                        } else {
+                            json!([])
+                        };
+                        json!({ "status": "ok", "references": references })
+                    })
+                }
+            });
+            let s = s.with_management_rpc(rpc);
+            add_plugin(&s, "plugin.thermo", "active", &[LIST_ACTION]).await;
+            let res = crate::handlers::delete_mode(
+                State(s.clone()),
+                DevicesWrite(admin()),
+                axum::extract::Path(MODE.to_string()),
+            )
+            .await
+            .into_response();
+            let (status, r) = answer(res).await;
+            assert_eq!(asked.lock().unwrap().len(), 1, "the plugin was asked once");
+            if named {
+                assert_eq!(status, StatusCode::OK, "{r}");
+                assert_eq!(r["plugins"][0]["plugin_id"], json!("plugin.thermo"), "{r}");
+                assert_eq!(
+                    r["plugins"][0]["references"][0]["where"],
+                    json!("Hall thermostat, away mode")
+                );
+                // The mode is a core device: nothing is turned off for it.
+                assert!(r.get("turned_off").is_none());
+            } else {
+                assert_eq!(status, StatusCode::NO_CONTENT, "{r}");
+            }
+            assert!(s.store.get_device(MODE).await.unwrap().is_none());
+            assert!(!std::fs::read_to_string(&modes).unwrap().contains(MODE));
+        }
+    }
+
+    /// A plugin that declared the contract is still named after homeCore
+    /// restarts, before it has run again; and no longer once uninstalled.
+    #[tokio::test]
+    async fn a_plugin_that_has_not_run_since_the_restart_is_still_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("plugin_device_references.json");
+        {
+            let (_d, s) = house().await;
+            let s = s.with_reference_memory(kept.clone());
+            add_plugin(
+                &s,
+                "plugin.thermo",
+                "active",
+                &[LIST_ACTION, REPLACE_ACTION],
+            )
+            .await;
+            add_plugin(&s, "plugin.other", "active", &["status"]).await;
+            uses(&s, OLD).await;
+        }
+        // homeCore again: nothing has published a manifest yet.
+        let (_d, s) = house().await;
+        let s = s.with_reference_memory(kept.clone());
+        let u = uses(&s, OLD).await;
+        assert_eq!(u["plugins"].as_array().unwrap().len(), 1, "{u}");
+        assert_eq!(u["plugins"][0]["plugin_id"], json!("plugin.thermo"));
+        assert_eq!(u["plugins"][0]["asked"], json!(false));
+        assert_eq!(
+            u["plugins"][0]["reason"],
+            json!("it has not run since homeCore started")
+        );
+        s.reference_memory.forget("plugin.thermo");
+        let (_d, s) = house().await;
+        let s = s.with_reference_memory(kept);
+        assert_eq!(uses(&s, OLD).await["plugins"], json!([]));
+    }
+
+    /// The replacement's own dry run found the plugin silent: it is not
+    /// waited for a second time in the same request.
+    #[tokio::test]
+    async fn a_plugin_that_did_not_answer_the_dry_run_is_not_asked_again() {
+        let (_dir, s) = house().await;
+        let asked = Arc::new(Mutex::new(0));
+        let n = asked.clone();
+        let s = s.with_management_rpc(ManagementRpc::answered_by(move |_, _| {
+            *n.lock().unwrap() += 1;
+            None
+        }));
+        add_plugin(
+            &s,
+            "plugin.thermo",
+            "active",
+            &[LIST_ACTION, REPLACE_ACTION],
+        )
+        .await;
+        let (status, r) = replace(&s, OLD, body(false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["plugins"][0]["asked"], json!(false));
+        assert_eq!(*asked.lock().unwrap(), 1);
     }
 }

@@ -280,6 +280,12 @@ async fn publish_device_command(
     // Boxed, as `publish_command` is: this runs inside the recursive step
     // future, where every byte counts against a deep rule chain's stack.
     if let Some(ph) = &ctx.publish {
+        // A device being deleted takes no command (one atomic load when no
+        // delete is under way): the step fails with that as its reason,
+        // before the command is held for a confirmation that cannot come.
+        if ph.leaving(device_id) {
+            return Err(hc_mqtt_client::DeviceLeaving(device_id.to_string()).into());
+        }
         Box::pin(ph.wait_connected()).await?;
     }
     // Stamped first: the held command keeps the id the plugin answers with.

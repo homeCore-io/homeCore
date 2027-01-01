@@ -317,6 +317,64 @@ pub fn judged_at(high: &mut Option<NaiveDateTime>, now: NaiveDateTime) -> NaiveD
     }
 }
 
+/// The homeCore modes the periods follow, as homeCore's `device_references`
+/// lists them: only those in `only`, when given.
+pub fn references(periods: &[Period], only: Option<&[&str]>) -> Vec<serde_json::Value> {
+    periods
+        .iter()
+        .filter_map(|p| {
+            let mode = p.mode.as_deref()?;
+            only.is_none_or(|ids| ids.contains(&mode)).then(|| {
+                serde_json::json!({
+                    "id": format!("period:{}", p.id),
+                    "device_id": mode,
+                    "where": format!("Times of day, {}", p.name),
+                    "attribute": "on",
+                    "access": "read",
+                })
+            })
+        })
+        .collect()
+}
+
+/// Have every period that follows the mode `from` follow `to`, or with
+/// `dry_run` only say so. One answer per period that follows `from`; a `to`
+/// that is not one of homeCore's modes is refused and changes nothing.
+pub fn replace_mode(
+    periods: &mut [Period],
+    from: &str,
+    to: &str,
+    dry_run: bool,
+) -> Vec<serde_json::Value> {
+    let refusal = (!to.starts_with("core.mode_"))
+        .then(|| format!("a time of day follows only one of homeCore's modes, and {to} isn't one"));
+    let mut places = Vec::new();
+    for p in periods.iter_mut() {
+        if p.mode.as_deref() != Some(from) {
+            continue;
+        }
+        let mut place = serde_json::json!({
+            "id": format!("period:{}", p.id),
+            "where": format!("Times of day, {}", p.name),
+            "attribute": "on",
+            "access": "read",
+        });
+        match &refusal {
+            Some(why) => {
+                place["result"] = "refused".into();
+                place["reason"] = why.as_str().into();
+            }
+            None if dry_run => place["result"] = "would_change".into(),
+            None => {
+                p.mode = Some(to.to_string());
+                place["result"] = "changed".into();
+            }
+        }
+        places.push(place);
+    }
+    places
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -622,5 +680,41 @@ mod tests {
         let mut bad = week();
         bad[0].starts.clear();
         assert!(check(&bad).is_err(), "neither a start nor a mode");
+    }
+
+    #[test]
+    fn a_replaced_mode_is_followed_by_the_periods_that_followed_the_old_one() {
+        let period = |id: &str, mode: Option<&str>| Period {
+            id: id.into(),
+            name: id.to_uppercase(),
+            starts: Vec::new(),
+            mode: mode.map(str::to_string),
+        };
+        let mut periods = vec![
+            period("night", Some("core.mode_night")),
+            period("guests", Some("core.mode_guests")),
+            period("day", None),
+        ];
+        let only = ["core.mode_guests"];
+        let refs = references(&periods, Some(&only));
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["where"], "Times of day, GUESTS");
+        assert_eq!(references(&periods, None).len(), 2);
+
+        // Not a mode: refused, nothing changed.
+        let got = replace_mode(&mut periods, "core.mode_guests", "hue.lamp", false);
+        assert_eq!(got[0]["result"], "refused");
+        assert_eq!(periods[1].mode.as_deref(), Some("core.mode_guests"));
+        // A dry run says so and changes nothing.
+        let got = replace_mode(&mut periods, "core.mode_guests", "core.mode_company", true);
+        assert_eq!(got[0]["result"], "would_change");
+        assert_eq!(periods[1].mode.as_deref(), Some("core.mode_guests"));
+        let got = replace_mode(&mut periods, "core.mode_guests", "core.mode_company", false);
+        assert_eq!(got[0]["result"], "changed");
+        assert_eq!(periods[1].mode.as_deref(), Some("core.mode_company"));
+        // Again: nothing follows the old mode any more.
+        assert!(
+            replace_mode(&mut periods, "core.mode_guests", "core.mode_company", false).is_empty()
+        );
     }
 }

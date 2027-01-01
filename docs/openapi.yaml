@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.28"
+  version: "0.3.29"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -706,6 +706,15 @@ paths:
         Scenes, alert rules, alert ignores and helper groups and thresholds
         that named a deleted device are cleaned as `DELETE /devices/{id}`
         cleans them (since 0.3.28), reported per device in `cleaned`.
+        Plugins whose own settings name any of them are asked once, before
+        anything is deleted, and reported in `plugins` as for the single
+        delete (since 0.3.29); each reference carries its `device_id`.
+        A switch a plugin controls is turned off first, as the single
+        delete does it. One that may still be on is **left in homeCore**
+        and listed in `may_still_be_on` (each entry as the single delete's
+        409 body), while the rest of the batch goes; send the list again
+        with `may_stay_on: true` to delete those all the same. `turned_off`
+        says, by device id, what became of each off.
         Unknown device ids are not an error: they are reported in `not_found`
         and the rest of the batch still applies. A successful delete of one or
         more devices emits a `device.bulk_deleted` audit entry.
@@ -729,6 +738,11 @@ paths:
                   description: Device IDs to delete
                   items:
                     type: string
+                may_stay_on:
+                  type: boolean
+                  description: >-
+                    Delete a switch a plugin controls even when it could not
+                    be turned off first (since 0.3.29).
             example:
               ids:
                 - light.living_room_main
@@ -766,6 +780,14 @@ paths:
                       listed. Since 0.3.28.
                     additionalProperties:
                       $ref: "#/components/schemas/DeviceCleanup"
+                  plugins:
+                    type: array
+                    description: >-
+                      The plugins whose own settings still name one of them
+                      (each reference with its `device_id`), and those that
+                      could not be asked. Since 0.3.29.
+                    items:
+                      $ref: "#/components/schemas/PluginDeviceReferences"
               example:
                 deleted: 2
                 not_found: []
@@ -898,6 +920,47 @@ paths:
           `source_device_id` becomes `DELETED:{id}` and it keeps its last
           state (`left_empty: true`).
 
+        **Plugins' own settings are not cleaned** (since 0.3.29 they are
+        reported). A plugin that names the device keeps doing so: what a
+        thermostat reads or switches is for a person to choose, not for a
+        deletion to remove. Before the device goes, every running plugin
+        that declares `device_references` is asked (3 s for all), and
+        `plugins` lists the places that still name it and the plugins that
+        could not be asked. `GET /devices/{id}/uses` shows the same before
+        deleting.
+
+        **A switch a plugin controls is turned off first** (since 0.3.29).
+        When a plugin's answer says a place **sets** the device's `on`
+        (`access: set`, `attribute: on`) and the device is on, homeCore
+        sends it `{"on": false}` as any command goes, sends it no other
+        command meanwhile (so nothing can turn it back on: a command
+        through the API is answered 409, an automation's step fails and
+        says why in its history, a scene lists the device in `not_sent`,
+        a rotation answers 409), waits up to 5 s for it to report off, and
+        then deletes it. `turned_off` in the answer says so (`sent`, `confirmed`).
+        Nothing but `on` is ever commanded.
+
+        When off cannot be confirmed, the device is **not deleted** and the
+        answer is 409 with `code: may_still_be_on`: the `device_id` and
+        `name`, `controlled_by` (each plugin and place), the `reason`
+        (offline, no report of off in time, turned on again, its state not
+        known, or the caller may delete but not command it), `off_sent`,
+        and an `error` sentence that says all of it for a client that knows
+        nothing of this. A place that sets the device without saying what
+        (no attribute or action) cannot be turned off by homeCore either,
+        and is answered the same way unless the device reports
+        `on: false`. Send `may_stay_on=true` to delete it all the same,
+        once a person has said so; the off is tried again, and the answer's
+        `turned_off.confirmed` is then false with the reason.
+
+        A device that is off, one a plugin only reads, and one where a
+        plugin sets another attribute or calls an action (a lock, a cover)
+        are deleted at once as before. A plugin that could not be asked
+        does not hold a delete up: it is in `plugins` with `asked: false`,
+        and whether it switched the device is not known. Each off, and
+        whether it was confirmed, is in the log and the audit
+        (`device.turned_off_for_delete`).
+
         Rotations made for the device are left as they are. A place that
         could not be rewritten is in `cleaned.failed` and keeps the id;
         `GET /devices/{id}/uses` lists what a removed device left behind, and
@@ -939,6 +1002,14 @@ paths:
                       type: string
                   cleaned:
                     $ref: "#/components/schemas/DeviceCleanup"
+                  plugins:
+                    type: array
+                    description: >-
+                      The plugins whose own settings still name it, and those
+                      that could not be asked. Nothing in them was changed.
+                      Since 0.3.29.
+                    items:
+                      $ref: "#/components/schemas/PluginDeviceReferences"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -1053,6 +1124,10 @@ paths:
         groups and thresholds, and rotations. For seeing what a device is
         part of before replacing or deleting it.
 
+        `?plugins=false` (since 0.3.29) leaves the plugins out: none is
+        asked, so the answer waits for none, and `plugins` and
+        `plugin_count` are absent.
+
         It answers for an id that is no longer a device too, with what the
         device left behind (`exists: false`): automations holding its
         `DELETED:{id}` placeholder, an alert rule or threshold doing the
@@ -1064,10 +1139,21 @@ paths:
         (in a topic, also as `instance/local_id`): homeCore never rewrites
         those, and an automation with only such mentions has empty `parts`.
 
-        **Not covered:** a plugin's own settings (they name devices by the
-        plugin's ids and may hold secrets, so homeCore does not read them
-        for this), and anything a client keeps (an app's pages and
-        favorites).
+        **Plugins' own settings** (since 0.3.29). homeCore does not read a
+        plugin's settings. A plugin that keeps other plugins' device ids (a
+        thermostat's sensor and switch, a bridge's shared devices) declares
+        the action `device_references`, and every such plugin that is
+        running is asked, all at once, with 3 s for all of them. Their
+        answers are in `plugins`, one entry per plugin that names the
+        device. A plugin that declares it but is stopped, answers with an
+        error or does not answer in time is listed with `asked: false` and a
+        `reason`, never left out: its settings may still name the device.
+        A plugin that was never started since homeCore started is not known
+        to declare it, and is not listed. `count` stays what homeCore itself
+        holds; `plugin_count` is the places in plugins.
+
+        **Not covered:** a plugin that does not declare the action, and
+        anything a client keeps (an app's pages and favorites).
 
         Since 0.3.28. Needs `devices:read` and `automations:read`.
       tags: [devices]
@@ -1096,6 +1182,14 @@ paths:
                       by_hand_count:
                         type: integer
                         description: Mentions in scripts, expressions, topics and text.
+                      plugin_count:
+                        type: integer
+                        description: Places in plugins' own settings (`plugins`). Not part of `count`. Since 0.3.29.
+                      plugins:
+                        type: array
+                        description: Since 0.3.29.
+                        items:
+                          $ref: "#/components/schemas/PluginDeviceReferences"
         "400":
           $ref: "#/components/responses/InvalidDeviceId"
         "401":
@@ -1136,6 +1230,18 @@ paths:
         declares nothing cannot be judged for commands, so none are
         reported for it.
 
+        **Plugins' own settings** (since 0.3.29). Every running plugin that
+        declares `replace_device_reference` is sent it with `dry_run: true`
+        (all at once, 5 s for all of them) and its answer is in `plugins`:
+        each place with `would_change`, or `refused` with the plugin's
+        reason (a thermostat's switch that the new device cannot be), or
+        `not_allowed` when the caller may not run that plugin's action. A
+        plugin that could not be asked has `asked: false`. A place that
+        would change and says which attribute or action it uses joins
+        `compatibility`, with `used_by.kind: plugin`. `count` stays
+        homeCore's own places; `plugin_count` is the places plugins would
+        change.
+
         Since 0.3.28. Needs `devices:write`, `automations:write` and
         `scenes:write`.
       tags: [devices]
@@ -1170,6 +1276,14 @@ paths:
                       are only those with `parts`, without `by_hand`.
                   count:
                     type: integer
+                  plugin_count:
+                    type: integer
+                    description: Places plugins would change in their own settings. Since 0.3.29.
+                  plugins:
+                    type: array
+                    description: What each plugin would do. Since 0.3.29.
+                    items:
+                      $ref: "#/components/schemas/PluginDevicePlaces"
                   by_hand:
                     type: array
                     items:
@@ -1248,10 +1362,40 @@ paths:
 
         **What does not:** scripts, expressions, MQTT topics and other text
         are never rewritten; they come back in `by_hand`, for a person to
-        change. History stays with the old device. A plugin's own settings
-        are not read or changed. What a client keeps (an app's pages and
-        favorites) is the client's to follow. The old device is not
-        deleted or turned off.
+        change. History stays with the old device. What a client keeps (an
+        app's pages and favorites) is the client's to follow. The old device
+        is not deleted or turned off.
+
+        **Plugins' own settings** (since 0.3.29). homeCore does not read or
+        write them. After its own steps it sends `replace_device_reference`
+        to every running plugin that declares it (all at once, 10 s for all
+        of them), and each plugin changes its own places and answers per
+        place; the answers are in `plugins`, and `plugin_count` is how many
+        changed. None of this stops or undoes the rest:
+
+        - a place the plugin `refused` (with its `reason`) stays as it was;
+        - a plugin that is stopped, answers with an error or does not answer
+          in time has `asked: false` and a `reason`;
+        - a plugin whose action the caller may not run (it declares a role,
+          as for `POST /plugins/{id}/command`: `plugins:write`, and the
+          admin role for `admin`) is not sent it. Its places are listed
+          with `not_allowed` and stay as they are, so replacing a device
+          never changes a plugin's settings for someone who could not
+          change them directly.
+
+        Each of those is also an entry in `failed` (`step: plugin`, with
+        `plugin_id`) and makes `complete` false. Send the same request again
+        once the plugin runs, or as someone who may: it changes only what
+        still names the old device. A plugin that declares only
+        `device_references` is listed, and its places are `not_allowed`:
+        change them in the plugin. A plugin that declares neither is not
+        known to name devices and is not asked.
+
+        The two actions are homeCore's to call. `GET /plugins`,
+        `GET /plugins/{id}`, `GET /plugins/{id}/capabilities` and the
+        `plugin_capabilities` event leave them
+        out of the manifest they serve, so no client lists them as
+        something for a person to run.
 
         **Options**
 
@@ -1284,7 +1428,8 @@ paths:
         stream (`rule_changed`, `scene_changed`), helpers and renamed
         devices as device changes, and alerts are worked out again.
         Audited as `device.replaced` about the old device, with `to`, the
-        options and the whole `changed`, `failed` and `by_hand` lists.
+        options and the whole `changed`, `plugins`, `failed` and `by_hand`
+        lists.
 
         A caller who is not an admin is refused (403) when a command that
         would move to the new device is one its plugin keeps for admins.
@@ -1359,7 +1504,15 @@ paths:
                         description: The room or a flag changed in this call
                   count:
                     type: integer
-                    description: Places changed by this call
+                    description: Places homeCore itself holds that this call changed
+                  plugin_count:
+                    type: integer
+                    description: Places plugins changed in their own settings. Since 0.3.29.
+                  plugins:
+                    type: array
+                    description: What each plugin did. Since 0.3.29.
+                    items:
+                      $ref: "#/components/schemas/PluginDevicePlaces"
                   by_hand:
                     type: array
                     items:
@@ -2448,6 +2601,19 @@ paths:
                   activated:
                     type: string
                     description: Name of the activated scene
+                  not_sent:
+                    type: array
+                    description: |
+                      Devices the scene did not command, and why; the rest
+                      of the scene was sent. Absent when all were. Today
+                      only a device that is being deleted. Added in core
+                      0.3.29.
+                    items:
+                      type: object
+                      required: [device_id, reason]
+                      properties:
+                        device_id: { type: string }
+                        reason: { type: string }
         "404":
           $ref: "#/components/responses/NotFound"
         "503":
@@ -2618,7 +2784,9 @@ paths:
         "409":
           description: |
             Nothing played: none of its choices is for now, or of those that
-            are, the device offers none any more (listed in `missing`)
+            are, the device offers none any more (listed in `missing`), or
+            the device is being deleted (listed in `not_sent` with the
+            reason, since 0.3.29). The rotation is left where it was.
         "422":
           description: |
             The device can't take it: gone from homeCore, or another plugin's
@@ -9698,7 +9866,9 @@ paths:
         it are turned off with a reason, and the answer lists them in
         `affected_rules`. A device that isn't a helper is refused (400) —
         delete it under `/devices`. Before 0.1.82 it deleted any device and
-        left rules naming it as they were.
+        left rules naming it as they were. A helper switch a plugin controls
+        is turned off first, with the same 409 and `may_stay_on=true` as
+        `DELETE /devices/{id}` (since 0.3.29).
 
         Requires scope `devices:write`.
       tags: [devices]
@@ -10123,6 +10293,13 @@ paths:
         turned off with `error: "references deleted device: <mode id>"`, and an
         `automation` alert says it is off. Repointing the placeholder at
         another mode (`POST /automations/repoint`) turns it on again.
+
+        Plugins whose own settings follow the mode keep its id (since
+        0.3.29): they are asked before it goes, and when any names it or
+        could not be asked the answer is 200 with `plugins`, as
+        `DELETE /devices/{id}` gives it. Otherwise 204 with no body, as
+        before. `GET /devices/{id}/uses` with the mode's id shows them
+        beforehand.
 
         Requires scope `devices:write`.
       tags: [devices]
@@ -13313,10 +13490,98 @@ components:
             properties:
               kind:
                 type: string
-                enum: [automation, scene, alert_rule, helper, rotation]
+                enum: [automation, scene, alert_rule, helper, rotation, plugin]
+                description: For `plugin`, `id` is the plugin id and `name` the place in its settings.
               id:
                 type: string
               name:
+                type: string
+
+    PluginDeviceReferences:
+      type: object
+      description: What one plugin says its own settings name, or why it could not be asked.
+      required: [plugin_id, asked, references]
+      properties:
+        plugin_id:
+          type: string
+          example: plugin.thermostat
+        asked:
+          type: boolean
+          description: False when it could not be asked; its settings may still name the device.
+        reason:
+          type: string
+          description: Why it could not be asked.
+          example: it is stopped
+        references:
+          type: array
+          items:
+            type: object
+            required: [id, device_id, where]
+            properties:
+              id:
+                type: string
+                description: The plugin's own name for the place, the same between calls.
+                example: office:sensor
+              device_id:
+                type: string
+              where:
+                type: string
+                description: The place, for a person.
+                example: Office thermostat, sensor
+              attribute:
+                type: string
+                description: The attribute it reads or sets, when the plugin says.
+              access:
+                type: string
+                enum: [read, set]
+              action:
+                type: string
+                description: The device action it calls, when the plugin says.
+
+    PluginDevicePlaces:
+      type: object
+      description: What one plugin did, or would do, in its own settings for a replacement.
+      required: [plugin_id, asked, places]
+      properties:
+        plugin_id:
+          type: string
+        asked:
+          type: boolean
+        reason:
+          type: string
+          description: Why it could not be asked.
+        places:
+          type: array
+          items:
+            type: object
+            required: [id, where, result]
+            properties:
+              id:
+                type: string
+              where:
+                type: string
+              result:
+                type: string
+                enum: [changed, would_change, unchanged, refused, not_allowed]
+                description: |
+                  `would_change` in a preview, `changed` after. `refused`:
+                  the plugin will not use the new device there (`reason`).
+                  `not_allowed`: the caller may not run the plugin's
+                  action, or the plugin only lists its places.
+              reason:
+                type: string
+              note:
+                type: string
+                description: >-
+                  Something a person should know about a place that changed
+                  or would: a thermostat's old switch was on and cannot be
+                  reached to turn it off.
+              attribute:
+                type: string
+              access:
+                type: string
+                enum: [read, set]
+              action:
                 type: string
 
     ReplaceFailure:
@@ -13325,7 +13590,12 @@ components:
       properties:
         step:
           type: string
-          enum: [automations, rotations, scenes, alert_rules, alert_ignores, helpers, name, room]
+          enum: [automations, rotations, scenes, alert_rules, alert_ignores, helpers, name, room, plugin]
+        plugin_id:
+          type: string
+          description: >-
+            For `step: plugin`. With `id` and `name` null the plugin could
+            not be asked; otherwise they are the place it did not change.
         id:
           type: [string, "null"]
         name:

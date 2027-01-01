@@ -339,6 +339,23 @@ pub async fn play_rotation(
             return err(crate::handlers::command_status(&e), e.to_string());
         }
     }
+    // A device being deleted takes no command: said before the command is
+    // held for a confirmation that cannot come, and the rotation stays put.
+    if s.publish
+        .as_ref()
+        .is_some_and(|ph| ph.leaving(&c.device_id))
+    {
+        let _ = rotations::undo(&s.store, &c).await;
+        let e = anyhow::Error::from(hc_mqtt_client::DeviceLeaving(c.device_id.clone()));
+        return (
+            crate::handlers::command_status(&e),
+            Json(json!({
+                "error": format!("{} was not played: {e}", c.name),
+                "not_sent": [{ "device_id": c.device_id, "reason": e.to_string() }],
+            })),
+        )
+            .into_response();
+    }
     let change = DeviceChange::homecore("rotation")
         .with_actor(Some(claims.uid.clone()), Some(claims.sub.clone()))
         .with_correlation_id(Some(Uuid::new_v4().to_string()));

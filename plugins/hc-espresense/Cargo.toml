@@ -1,13 +1,13 @@
 [package]
 name        = "hc-espresense"
-version = "0.1.25"
+version = "0.1.26"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Room presence from ESPresense Bluetooth nodes: who is in which room, and room scenes that follow them"
 repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
-min_core = "0.3.11"
+min_core = "0.3.29"
 name = "ESPresense"
 category = "Presence"
 # Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
