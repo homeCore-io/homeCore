@@ -32,6 +32,7 @@ pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
+pub mod delete_safely;
 mod device_action_roles;
 pub mod device_replace;
 pub mod diagnostics;
@@ -542,6 +543,12 @@ pub struct AppState {
         Option<Arc<tokio::sync::watch::Sender<hc_core::battery_watcher::BatteryConfig>>>,
     /// The alert engine's active alerts (H4) — `None` when it isn't running.
     pub alerts: Option<hc_core::alerts::AlertsHandle>,
+    /// Devices being deleted, which take no command but homeCore's own off
+    /// (see `delete_safely`).
+    pub leaving: Arc<delete_safely::Leaving>,
+    /// Which installed plugins say they name other plugins' devices, kept
+    /// over restarts so one that has not started yet is still named.
+    pub reference_memory: Arc<plugin_references::Remembered>,
     /// The embedded broker's connections, knock-offs and deny list (core
     /// 0.1.133). `None` with an external broker: `/broker/*` answers 503.
     pub broker: Option<broker_handlers::BrokerState>,
@@ -1128,6 +1135,8 @@ impl AppState {
             stream_cache: streaming::StreamCache::new(),
             battery_config: None,
             alerts: None,
+            leaving: Arc::default(),
+            reference_memory: Arc::default(),
             broker: None,
             unit_conversions: Default::default(),
             homecore_config_path: None,
@@ -1430,6 +1439,12 @@ impl AppState {
 
     pub fn with_sources(mut self, sources: Arc<sources::Sources>) -> Self {
         self.sources = Some(sources);
+        self
+    }
+
+    /// Keep which plugins declare the device-reference contract in `path`.
+    pub fn with_reference_memory(mut self, path: std::path::PathBuf) -> Self {
+        self.reference_memory = Arc::new(plugin_references::Remembered::at(path));
         self
     }
 

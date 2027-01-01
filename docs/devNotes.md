@@ -1221,6 +1221,24 @@ curl -s -X POST $API/devices/yolink.door1/replace-with \
     places are only listed, as `not_allowed`. Listing is not gated by the
     plugin's role: whoever may read a device's uses sees them.
   - Deleting asks before the device goes and changes nothing in a plugin.
+  - A switch a plugin sets `on` of, that is on, is turned off before a
+    person's delete (`delete_safely`): single, bulk and helper deletes.
+    `AppState.leaving` shuts the device to every other command while that
+    runs (`publish_device_command` answers `BeingDeleted`, 409), so the
+    controlling plugin cannot turn it back on between the off and the
+    delete; off must be reported within 5 s and hold 400 ms. Unconfirmed is
+    409 `may_still_be_on` unless `may_stay_on`; a bulk delete keeps those
+    and deletes the rest. Only `on` is commanded. A plugin not asked does
+    not hold a delete up. Audit: `device.turned_off_for_delete`.
+  - Which plugins declare the contract is kept in
+    `plugin_device_references.json` beside the state db
+    (`plugin_references::Remembered`), so a plugin that has not run since
+    homeCore started is named as not asked. Dropped on uninstall.
+  - A replacement's own dry run and its real run ask each plugin once: one
+    that did not answer the dry run is not waited for again. The app's
+    follow-up asks `uses?plugins=false`.
+  - `DELETE /modes/{id}` answers 200 with `plugins` when a plugin's
+    settings follow the mode, else 204 as before.
   - The two actions are left out of the manifest served to clients
     (`plugin_references::hide_from_clients`, on `GET /plugins`,
     `/plugins/{id}`, `/plugins/{id}/capabilities`, and `plugin_capabilities`

@@ -894,12 +894,38 @@ pub(crate) fn command_status(e: &anyhow::Error) -> StatusCode {
         .is_some()
     {
         StatusCode::SERVICE_UNAVAILABLE
+    } else if e
+        .downcast_ref::<crate::delete_safely::BeingDeleted>()
+        .is_some()
+    {
+        StatusCode::CONFLICT
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
 pub(crate) async fn publish_device_command(
+    s: &AppState,
+    device_id: &str,
+    body: Value,
+    change: DeviceChange,
+) -> anyhow::Result<()> {
+    // A device on its way out takes homeCore's own off and nothing else, so
+    // whatever controls it cannot turn it back on before it is gone.
+    if s.leaving.has(device_id) {
+        tracing::info!(
+            device_id,
+            "A command to {device_id} was not sent: the device is being deleted and was just \
+             turned off for that. Whoever sent it is told (409)"
+        );
+        return Err(crate::delete_safely::BeingDeleted(device_id.to_string()).into());
+    }
+    publish_device_command_held(s, device_id, body, change).await
+}
+
+/// [`publish_device_command`] without the check for a device being deleted:
+/// for the off that the delete itself sends.
+pub(crate) async fn publish_device_command_held(
     s: &AppState,
     device_id: &str,
     body: Value,
@@ -1306,10 +1332,19 @@ async fn forget_mode_deleted_as_device(s: &AppState, id: &str) {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteDeviceQuery {
+    /// Delete it even when a switch a plugin controls could not be turned
+    /// off first (see `delete_safely`).
+    #[serde(default)]
+    pub may_stay_on: bool,
+}
+
 pub async fn delete_device(
     State(s): State<AppState>,
-    _: DevicesWrite,
+    DevicesWrite(claims): DevicesWrite,
     DeviceIdPath(id): DeviceIdPath,
+    Query(ack): Query<DeleteDeviceQuery>,
 ) -> impl IntoResponse {
     if is_built_in_mode(&id) {
         return built_in_mode_refusal(&id);
@@ -1331,6 +1366,25 @@ pub async fn delete_device(
     } else {
         Vec::new()
     };
+    // A switch a plugin controls is turned off first, and takes no other
+    // command from here until it is gone.
+    let leaving = devices_before_delete.iter().find(|d| d.device_id == id);
+    let controls = crate::delete_safely::controls(&named_by, &id);
+    let mut turned_off = crate::delete_safely::Off::NotNeeded;
+    let mut _held = None;
+    if let Some(d) = leaving.filter(|d| crate::delete_safely::needed(d, &controls)) {
+        _held = Some(s.leaving.hold(&id));
+        turned_off = crate::delete_safely::turn_off(&s, &claims, d, &controls).await;
+        let unconfirmed = matches!(turned_off, crate::delete_safely::Off::Unconfirmed { .. });
+        if unconfirmed && !ack.may_stay_on {
+            _held = None;
+            crate::delete_safely::record(&s, &claims, d, &turned_off, false).await;
+            let mut body = crate::delete_safely::refusal(d, &controls, &turned_off);
+            body["plugins"] = json!(named_by);
+            return (StatusCode::CONFLICT, Json(body)).into_response();
+        }
+        crate::delete_safely::record(&s, &claims, d, &turned_off, true).await;
+    }
     remember_removed(&s, &devices_before_delete, &id).await;
     match s.store.delete_device(&id).await {
         Ok(false) => {
@@ -1364,18 +1418,19 @@ pub async fn delete_device(
     // helper groups and thresholds. They used to keep the dead id.
     let cleaned = crate::device_replace::clean_up_removed(&s, &id, canonical.as_deref()).await;
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "deleted": true,
-            "affected_rules": affected_rules,
-            "cleaned": cleaned,
-            // Not cleaned: the plugins whose own settings still name it, and
-            // those that could not be asked.
-            "plugins": named_by,
-        })),
-    )
-        .into_response()
+    let mut out = json!({
+        "deleted": true,
+        "affected_rules": affected_rules,
+        "cleaned": cleaned,
+        // Not cleaned: the plugins whose own settings still name it, and
+        // those that could not be asked.
+        "plugins": named_by,
+    });
+    // Whether it was turned off first, when a plugin switches it.
+    if let Some(off) = turned_off.json() {
+        out["turned_off"] = off;
+    }
+    (StatusCode::OK, Json(out)).into_response()
 }
 
 /// `PATCH /api/v1/devices`
@@ -1532,7 +1587,32 @@ pub async fn bulk_delete_devices(
         crate::device_replace::plugins_naming(&s, &known).await
     };
 
+    let may_stay_on = body.get("may_stay_on").and_then(Value::as_bool) == Some(true);
+    // Left in homeCore: switches a plugin controls that could not be turned
+    // off. And those that were, or went although they could not be.
+    let mut may_still_be_on: Vec<Value> = Vec::new();
+    let mut turned_off = serde_json::Map::new();
     for id in &ids {
+        let controls = crate::delete_safely::controls(&named_by, id);
+        let mut _held = None;
+        if let Some(d) = devices_before_delete
+            .iter()
+            .find(|d| d.device_id == *id)
+            .filter(|d| crate::delete_safely::needed(d, &controls))
+        {
+            _held = Some(s.leaving.hold(id));
+            let off = crate::delete_safely::turn_off(&s, &claims, d, &controls).await;
+            let unconfirmed = matches!(off, crate::delete_safely::Off::Unconfirmed { .. });
+            if unconfirmed && !may_stay_on {
+                crate::delete_safely::record(&s, &claims, d, &off, false).await;
+                may_still_be_on.push(crate::delete_safely::refusal(d, &controls, &off));
+                continue;
+            }
+            crate::delete_safely::record(&s, &claims, d, &off, true).await;
+            if let Some(v) = off.json() {
+                turned_off.insert(id.clone(), v);
+            }
+        }
         remember_removed(&s, &devices_before_delete, id).await;
         match s.store.delete_device(id).await {
             Ok(false) => not_found.push(id.clone()),
@@ -1589,6 +1669,9 @@ pub async fn bulk_delete_devices(
             "affected_rules": affected_rules,
             "cleaned": cleaned,
             "plugins": named_by,
+            // Not deleted: each with why, as the single delete's 409 has it.
+            "may_still_be_on": may_still_be_on,
+            "turned_off": turned_off,
         })),
     )
         .into_response()
@@ -2293,6 +2376,7 @@ pub async fn delete_glue(
     State(s): State<AppState>,
     w: DevicesWrite,
     Path(id): Path<String>,
+    Query(ack): Query<DeleteDeviceQuery>,
 ) -> axum::response::Response {
     match s.store.get_device(&id).await {
         Ok(Some(d)) if d.plugin_id == "core.glue" => {}
@@ -2318,7 +2402,7 @@ pub async fn delete_glue(
                 .into_response()
         }
     }
-    delete_device(State(s), w, DeviceIdPath(id))
+    delete_device(State(s), w, DeviceIdPath(id), Query(ack))
         .await
         .into_response()
 }
@@ -3074,9 +3158,9 @@ pub async fn delete_mode(
                 .into_response();
         }
     };
-    // The plugins whose own settings follow it keep its id: said in the log
-    // (this route answers with no body), while they can still be asked.
-    crate::device_replace::plugins_naming(&s, std::slice::from_ref(&id)).await;
+    // The plugins whose own settings follow it keep its id: asked while
+    // they can still answer for it, and said in the answer.
+    let named_by = crate::device_replace::plugins_naming(&s, std::slice::from_ref(&id)).await;
     if let Err(e) = hc_core::mode_manager::remove_mode(&path, &id) {
         return (
             StatusCode::NOT_FOUND,
@@ -3115,7 +3199,12 @@ pub async fn delete_mode(
             );
         }
     }
-    (StatusCode::NO_CONTENT, Json(json!({}))).into_response()
+    // No body, as ever, unless a plugin's settings still name the mode (or
+    // one could not be asked): then who, as a device's delete says it.
+    if named_by.is_empty() {
+        return (StatusCode::NO_CONTENT, Json(json!({}))).into_response();
+    }
+    (StatusCode::OK, Json(json!({ "plugins": named_by }))).into_response()
 }
 
 // ---------- Areas ----------
@@ -6052,6 +6141,7 @@ pub async fn deregister_plugin(
             });
     }
     if removed {
+        s.reference_memory.forget(&id);
         if let Err(e) = s.store.plugin_state_delete(&id).await {
             tracing::warn!(
                 plugin_id = %id,
@@ -13877,6 +13967,7 @@ mod bridge_edge_tests {
             State(s.clone()),
             DevicesWrite(admin()),
             DeviceIdPath("hue.gone".into()),
+            Query(Default::default()),
         )
         .await
         .into_response();

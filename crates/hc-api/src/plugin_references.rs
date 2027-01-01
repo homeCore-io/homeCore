@@ -156,29 +156,151 @@ struct Declared {
     replace_role: Option<RequiresRole>,
 }
 
-/// Every plugin whose manifest declares [`LIST_ACTION`], running or not:
-/// homeCore keeps the manifest a plugin last published for as long as it
-/// runs itself, so one that has since stopped is still known to name devices.
+/// Which installed plugins declare the contract, kept over homeCore's
+/// restarts. A plugin's manifest is held in memory only, so without this a
+/// plugin that has not started since homeCore did would not be known to name
+/// devices, and would be left out in silence instead of named as not asked.
+/// One small entry per plugin that declares it (its id and what its replace
+/// action needs), written when that changes and dropped when the plugin is
+/// uninstalled or stops declaring it.
+#[derive(Default)]
+pub struct Remembered {
+    path: Option<std::path::PathBuf>,
+    known: std::sync::Mutex<std::collections::BTreeMap<String, Option<RequiresRole>>>,
+}
+
+impl Remembered {
+    /// Kept in `path`. A file that cannot be read starts it empty, and says so.
+    pub fn at(path: std::path::PathBuf) -> Self {
+        let known = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Could not read which plugins name other plugins' devices from {} ({e}). \
+                     Starting without: a plugin that is stopped is not named where a device is \
+                     used until it has run once",
+                    path.display()
+                );
+                Default::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Could not read which plugins name other plugins' devices from {} ({e}). \
+                     Starting without: a plugin that is stopped is not named where a device is \
+                     used until it has run once",
+                    path.display()
+                );
+                Default::default()
+            }
+        };
+        Self {
+            path: Some(path),
+            known: std::sync::Mutex::new(known),
+        }
+    }
+
+    /// What a plugin's manifest says now: it declares the contract (and what
+    /// its replace action needs), or it does not.
+    pub fn note(&self, plugin_id: &str, declares: Option<Option<RequiresRole>>) {
+        let mut known = self.known.lock().unwrap();
+        let changed = match declares {
+            Some(role) => known.insert(plugin_id.to_string(), role) != Some(role),
+            None => known.remove(plugin_id).is_some(),
+        };
+        if changed {
+            self.save(&known);
+        }
+    }
+
+    /// The plugin was uninstalled.
+    pub fn forget(&self, plugin_id: &str) {
+        self.note(plugin_id, None);
+    }
+
+    fn get(&self) -> std::collections::BTreeMap<String, Option<RequiresRole>> {
+        self.known.lock().unwrap().clone()
+    }
+
+    fn save(&self, known: &std::collections::BTreeMap<String, Option<RequiresRole>>) {
+        let Some(path) = &self.path else { return };
+        let written = serde_json::to_vec_pretty(known)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                let tmp = path.with_extension("json.tmp");
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(&tmp, path)
+            });
+        if let Err(e) = written {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "Could not save which plugins name other plugins' devices to {} ({e}). It is \
+                 still known while homeCore runs; after a restart a stopped plugin may not be \
+                 named where a device is used. Saved again at the next change",
+                path.display()
+            );
+        }
+    }
+}
+
+/// What a manifest declares of the contract: `None` when it does not list.
+fn declares(caps: &hc_types::Capabilities) -> Option<Option<RequiresRole>> {
+    caps.actions.iter().find(|a| a.id == LIST_ACTION)?;
+    Some(
+        caps.actions
+            .iter()
+            .find(|a| a.id == REPLACE_ACTION)
+            .map(|a| a.requires_role),
+    )
+}
+
+/// Keep [`Remembered`] in step with the manifests plugins publish.
+pub fn spawn_remembering(s: AppState) {
+    let mut rx = s.event_bus.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(hc_types::event::Event::PluginCapabilities {
+                    plugin_id,
+                    capabilities,
+                    ..
+                }) => s.reference_memory.note(&plugin_id, declares(&capabilities)),
+                Ok(_) => {}
+                // What was missed is caught up the next time a device's uses
+                // are asked for: `declared` notes every manifest it sees.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Every plugin that declares [`LIST_ACTION`], running or not: by the
+/// manifest it last published, or, for one that has not published since
+/// homeCore started, by what [`Remembered`] kept of its last one.
 async fn declared(s: &AppState) -> Vec<Declared> {
     let map = s.plugins.read().await;
-    let mut out: Vec<Declared> = map
-        .values()
-        .filter_map(|rec| {
-            let caps = rec.capabilities.as_ref()?;
-            caps.actions.iter().find(|a| a.id == LIST_ACTION)?;
-            Some(Declared {
-                plugin_id: rec.plugin_id.clone(),
-                status: rec.status.clone(),
-                replace_role: caps
-                    .actions
-                    .iter()
-                    .find(|a| a.id == REPLACE_ACTION)
-                    .map(|a| a.requires_role),
-            })
+    for rec in map.values() {
+        if let Some(caps) = &rec.capabilities {
+            s.reference_memory.note(&rec.plugin_id, declares(caps));
+        }
+    }
+    s.reference_memory
+        .get()
+        .into_iter()
+        .map(|(plugin_id, replace_role)| Declared {
+            // Not heard from at all since homeCore started.
+            status: map
+                .get(&plugin_id)
+                .map_or_else(|| "not_started".to_string(), |r| r.status.clone()),
+            plugin_id,
+            replace_role,
         })
-        .collect();
-    out.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
-    out
+        .collect()
 }
 
 /// Why a plugin in this state is not asked, in words for a person.
@@ -188,6 +310,7 @@ fn not_running(status: &str) -> Option<String> {
         "stopped" => Some("it is stopped".into()),
         "offline" => Some("it is offline".into()),
         "starting" => Some("it is still starting".into()),
+        "not_started" => Some("it has not run since homeCore started".into()),
         "not_responding" => Some("it is not responding".into()),
         other => Some(format!("it is {other}")),
     }
@@ -419,24 +542,15 @@ pub async fn replace(
     from_exists: bool,
     to_device: &Value,
     dry_run: bool,
+    not_again: &[PluginPlaces],
 ) -> Vec<PluginPlaces> {
+    // Plugins in `not_again` could not be asked a moment ago in the same
+    // request (its dry run): they are not waited for a second time.
     let limit = if dry_run {
         PREVIEW_LIMIT
     } else {
         REPLACE_LIMIT
     };
-    replace_within(s, claims, from, from_exists, to_device, dry_run, limit).await
-}
-
-async fn replace_within(
-    s: &AppState,
-    claims: &Claims,
-    from: &str,
-    from_exists: bool,
-    to_device: &Value,
-    dry_run: bool,
-    limit: Duration,
-) -> Vec<PluginPlaces> {
     let caller = crate::plugin_access::caller_json(&s.store, claims).await;
     let to = to_device["device_id"]
         .as_str()
@@ -460,6 +574,10 @@ async fn replace_within(
                 .is_some_and(|role| crate::plugin_access::may_run(claims, Some(role)).is_ok());
             let lists_only = p.replace_role.is_none();
             let plugin_id = p.plugin_id.clone();
+            let just_failed = not_again
+                .iter()
+                .find(|x| x.plugin_id == p.plugin_id && !x.asked)
+                .map(|x| x.reason.clone().unwrap_or_default());
             (plugin_id, async move {
                 let could_not = |reason: String| PluginPlaces {
                     plugin_id: p.plugin_id.clone(),
@@ -468,6 +586,9 @@ async fn replace_within(
                     places: Vec::new(),
                 };
                 if let Some(why) = not_running(&p.status) {
+                    return could_not(why);
+                }
+                if let Some(why) = just_failed {
                     return could_not(why);
                 }
                 if !allowed {
@@ -733,9 +854,9 @@ pub(crate) mod tests {
         let to = json!({ "device_id": "zigbee.door", "attributes": { "temperature": 20.5 } });
 
         let admin = claims(hc_auth::Role::Admin);
-        let dry = replace(&s, &admin, "yolink.door", true, &to, true).await;
+        let dry = replace(&s, &admin, "yolink.door", true, &to, true, &[]).await;
         assert_eq!(dry[0].places[0].result, "would_change");
-        let done = replace(&s, &admin, "yolink.door", true, &to, false).await;
+        let done = replace(&s, &admin, "yolink.door", true, &to, false, &[]).await;
         assert_eq!(done[0].places[0].result, "changed");
         assert_eq!(done[0].places[1].result, "refused");
         assert_eq!(
@@ -771,7 +892,7 @@ pub(crate) mod tests {
         member.role = hc_auth::Role::User;
         member.scopes = vec!["devices:write".into()];
         assert!(!member.has_scope("plugins:write"));
-        let got = replace(&s, &member, "yolink.door", true, &to, false).await;
+        let got = replace(&s, &member, "yolink.door", true, &to, false, &[]).await;
         assert_eq!(got.len(), 2);
         for p in &got {
             assert_eq!(p.places[0].result, "not_allowed", "{p:?}");
@@ -789,7 +910,7 @@ pub(crate) mod tests {
 
         // An admin still cannot replace through a plugin that only lists.
         let admin = claims(hc_auth::Role::Admin);
-        let got = replace(&s, &admin, "yolink.door", true, &to, false).await;
+        let got = replace(&s, &admin, "yolink.door", true, &to, false, &[]).await;
         let lister = got.iter().find(|p| p.plugin_id == "plugin.lister").unwrap();
         assert_eq!(lister.places[0].result, "not_allowed");
     }

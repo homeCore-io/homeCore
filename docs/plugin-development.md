@@ -422,6 +422,27 @@ offer them. Keep them off your own screens too.
 and shows the places. It never tells you to drop one: decide yourself what a
 missing device means, keep the house safe, and say so with an alert.
 
+**A switch you control is turned off before it is deleted.** Once a device
+is deleted your commands to it are answered 404, so a heater left on stays
+on. When a place says `"access": "set", "attribute": "on"` and the device is
+on, homeCore sends it `{"on": false}`, refuses your commands to it meanwhile
+(409 "is being deleted"; treat it like any failed command and do not retry
+in a tight loop), waits for it to report off, and deletes it. If it cannot
+confirm off, the person is asked a second time before anything is deleted.
+So say `access` and `attribute` truthfully:
+
+- `set` + `on`: homeCore can turn it off for you.
+- `set` with no attribute (you switch it with payloads of your own):
+  homeCore cannot, and asks the person unless the device reports
+  `on: false`.
+- `set` with another attribute or an action (a lock, a cover): never
+  commanded, deleted as before.
+- `read`: deleted as before.
+
+**Remembered.** homeCore keeps the fact that your plugin declares
+`device_references` across its own restarts, so while your plugin is
+stopped it is named as "could not be asked" instead of being left out.
+
 Examples: `plugins/hc-thermostat` (`controller.rs`, `replace_reference`),
 `plugins/hc-espresense` (`periods.rs`, `replace_mode`), and hc-matter's
 `src/bridge/service.ts`.

@@ -709,6 +709,12 @@ paths:
         Plugins whose own settings name any of them are asked once, before
         anything is deleted, and reported in `plugins` as for the single
         delete (since 0.3.29); each reference carries its `device_id`.
+        A switch a plugin controls is turned off first, as the single
+        delete does it. One that may still be on is **left in homeCore**
+        and listed in `may_still_be_on` (each entry as the single delete's
+        409 body), while the rest of the batch goes; send the list again
+        with `may_stay_on: true` to delete those all the same. `turned_off`
+        says, by device id, what became of each off.
         Unknown device ids are not an error: they are reported in `not_found`
         and the rest of the batch still applies. A successful delete of one or
         more devices emits a `device.bulk_deleted` audit entry.
@@ -732,6 +738,11 @@ paths:
                   description: Device IDs to delete
                   items:
                     type: string
+                may_stay_on:
+                  type: boolean
+                  description: >-
+                    Delete a switch a plugin controls even when it could not
+                    be turned off first (since 0.3.29).
             example:
               ids:
                 - light.living_room_main
@@ -918,6 +929,36 @@ paths:
         could not be asked. `GET /devices/{id}/uses` shows the same before
         deleting.
 
+        **A switch a plugin controls is turned off first** (since 0.3.29).
+        When a plugin's answer says a place **sets** the device's `on`
+        (`access: set`, `attribute: on`) and the device is on, homeCore
+        sends it `{"on": false}` as any command goes, refuses every other
+        command to it meanwhile (409, so what controls it cannot turn it
+        back on), waits up to 5 s for it to report off, and then deletes
+        it. `turned_off` in the answer says so (`sent`, `confirmed`).
+        Nothing but `on` is ever commanded.
+
+        When off cannot be confirmed, the device is **not deleted** and the
+        answer is 409 with `code: may_still_be_on`: the `device_id` and
+        `name`, `controlled_by` (each plugin and place), the `reason`
+        (offline, no report of off in time, turned on again, its state not
+        known, or the caller may delete but not command it), `off_sent`,
+        and an `error` sentence that says all of it for a client that knows
+        nothing of this. A place that sets the device without saying what
+        (no attribute or action) cannot be turned off by homeCore either,
+        and is answered the same way unless the device reports
+        `on: false`. Send `may_stay_on=true` to delete it all the same,
+        once a person has said so; the off is tried again, and the answer's
+        `turned_off.confirmed` is then false with the reason.
+
+        A device that is off, one a plugin only reads, and one where a
+        plugin sets another attribute or calls an action (a lock, a cover)
+        are deleted at once as before. A plugin that could not be asked
+        does not hold a delete up: it is in `plugins` with `asked: false`,
+        and whether it switched the device is not known. Each off, and
+        whether it was confirmed, is in the log and the audit
+        (`device.turned_off_for_delete`).
+
         Rotations made for the device are left as they are. A place that
         could not be rewritten is in `cleaned.failed` and keeps the id;
         `GET /devices/{id}/uses` lists what a removed device left behind, and
@@ -1080,6 +1121,10 @@ paths:
         the part naming it), scenes, alert rules, alert ignores, helper
         groups and thresholds, and rotations. For seeing what a device is
         part of before replacing or deleting it.
+
+        `?plugins=false` (since 0.3.29) leaves the plugins out: none is
+        asked, so the answer waits for none, and `plugins` and
+        `plugin_count` are absent.
 
         It answers for an id that is no longer a device too, with what the
         device left behind (`exists: false`): automations holding its
@@ -9804,7 +9849,9 @@ paths:
         it are turned off with a reason, and the answer lists them in
         `affected_rules`. A device that isn't a helper is refused (400) —
         delete it under `/devices`. Before 0.1.82 it deleted any device and
-        left rules naming it as they were.
+        left rules naming it as they were. A helper switch a plugin controls
+        is turned off first, with the same 409 and `may_stay_on=true` as
+        `DELETE /devices/{id}` (since 0.3.29).
 
         Requires scope `devices:write`.
       tags: [devices]
@@ -10229,6 +10276,13 @@ paths:
         turned off with `error: "references deleted device: <mode id>"`, and an
         `automation` alert says it is off. Repointing the placeholder at
         another mode (`POST /automations/repoint`) turns it on again.
+
+        Plugins whose own settings follow the mode keep its id (since
+        0.3.29): they are asked before it goes, and when any names it or
+        could not be asked the answer is 200 with `plugins`, as
+        `DELETE /devices/{id}` gives it. Otherwise 204 with no body, as
+        before. `GET /devices/{id}/uses` with the mode's id shows them
+        beforehand.
 
         Requires scope `devices:write`.
       tags: [devices]
