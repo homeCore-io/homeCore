@@ -318,13 +318,36 @@ fn walk(
     schemas: &HashMap<String, DeviceSchema>,
     out: &mut BTreeSet<Finding>,
 ) {
+    walk_touches(v, &mut |touch| match touch {
+        Touch::Write { device, state } => write(device, state, place, devices, schemas, out),
+        Touch::Read { device, attribute } => read(device, attribute, place, devices, schemas, out),
+    });
+}
+
+/// One thing an automation does with a device, as [`walk_touches`] finds it.
+/// `device` is the reference as written: an id, or a name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Touch<'a> {
+    /// A command sent to it: a step's `state`, a fade's `target`, a per-mode
+    /// step's states.
+    Write { device: &'a str, state: &'a Value },
+    /// An attribute read from it: a trigger's or a check's.
+    Read { device: &'a str, attribute: &'a str },
+}
+
+/// Every command an automation sends a device and every attribute it reads
+/// from one, found by shape in the automation as JSON (see the module's
+/// note), so a step added later is seen without being listed here. The
+/// vocabulary check reads them, and so does replacing a device
+/// (`hc_core::device_uses`), to say what the new one must have.
+pub fn walk_touches<'a>(v: &'a Value, f: &mut dyn FnMut(Touch<'a>)) {
     match v {
         Value::Object(o) => {
             let attribute = o.get("attribute").and_then(Value::as_str);
-            if let Some(dev) = o.get("device_id").and_then(Value::as_str) {
+            if let Some(device) = o.get("device_id").and_then(Value::as_str) {
                 for key in ["state", "target", "default_state"] {
-                    if let Some(st) = o.get(key) {
-                        write(dev, st, place, devices, schemas, out);
+                    if let Some(state) = o.get(key) {
+                        f(Touch::Write { device, state });
                     }
                 }
                 for m in o
@@ -333,34 +356,78 @@ fn walk(
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(st) = m.get("state") {
-                        write(dev, st, place, devices, schemas, out);
+                    if let Some(state) = m.get("state") {
+                        f(Touch::Write { device, state });
                     }
                 }
-                if let Some(attr) = attribute {
-                    read(dev, attr, place, devices, schemas, out);
+                if let Some(attribute) = attribute {
+                    f(Touch::Read { device, attribute });
                 }
             }
-            if let (Some(ids), Some(attr)) =
+            if let (Some(ids), Some(attribute)) =
                 (o.get("device_ids").and_then(Value::as_array), attribute)
             {
-                for dev in ids.iter().filter_map(Value::as_str) {
-                    read(dev, attr, place, devices, schemas, out);
+                for device in ids.iter().filter_map(Value::as_str) {
+                    f(Touch::Read { device, attribute });
                 }
             }
             for (k, child) in o {
                 if !matches!(k.as_str(), "state" | "target" | "default_state") {
-                    walk(child, place, devices, schemas, out);
+                    walk_touches(child, f);
                 }
             }
         }
         Value::Array(a) => {
             for child in a {
-                walk(child, place, devices, schemas, out);
+                walk_touches(child, f);
             }
         }
         _ => {}
     }
+}
+
+/// What a command asks of its device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked<'a> {
+    /// One of the device's actions (`{"action": "identify", …}`, or the
+    /// retired `{"command": …}`); the rest of the command is its parameters.
+    Action(&'a str),
+    /// Attributes set (`{"on": true, "brightness_pct": 40}`): every key
+    /// addressed to the device. A fade's `transition_ms` beside a change
+    /// travels with it and is not one.
+    Set(Vec<&'a str>),
+}
+
+/// What `state`, a command, asks of the device it is sent to. `None` for a
+/// command that is not an object.
+pub fn asked(state: &Value) -> Option<Asked<'_>> {
+    let state = state.as_object()?;
+    for key in ["command", "action"] {
+        if let Some(action) = state.get(key).and_then(Value::as_str) {
+            return Some(Asked::Action(action));
+        }
+    }
+    let has_change = state
+        .keys()
+        .any(|k| !is_metadata(k) && k.as_str() != "transition_ms");
+    Some(Asked::Set(
+        state
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !is_metadata(k) && !(*k == "transition_ms" && has_change))
+            .collect(),
+    ))
+}
+
+/// Whether two declared units are the same unit, however they are spelled.
+pub fn units_agree(a: &str, b: &str) -> bool {
+    same_unit(a, b)
+}
+
+/// Whether an attribute declared as `have` carries the values of one declared
+/// as `want`: a whole number carries a decimal's, an enum a string's.
+pub fn kinds_carry(want: AttributeKind, have: AttributeKind) -> bool {
+    kinds_agree(want, have)
 }
 
 /// The device a step names, or a finding that it isn't there.

@@ -416,7 +416,19 @@ pub struct AlertRule {
     /// (`all` for every channel). None: shown, not sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
+    /// Why homeCore turned the rule off, set by homeCore: the only device it
+    /// watched was removed ([`AlertRule::deleted_device_error`]). Its
+    /// `device_ids` then hold `DELETED:<id>`, as an automation's do. Saving
+    /// the rule clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
+
+/// What a device's id becomes, where something keeps it after the device is
+/// removed so it can be pointed at another later: `DELETED:{id}`. Automations
+/// use it, an alert rule left with no other device, and a threshold helper's
+/// source.
+pub const DELETED_DEVICE: &str = "DELETED:";
 
 /// Alerts a person has chosen not to see: a kind (low battery), a device's,
 /// one time rule's — or a kind on one device. For good, or `until` a time.
@@ -531,6 +543,17 @@ pub fn parse_time_of_day(s: &str) -> Option<NaiveTime> {
 }
 
 impl AlertRule {
+    /// What a rule's `error` says once the only device it watched is removed.
+    /// `was_on`: the removal is what turned it off, so pointing it at another
+    /// device turns it on again; a rule that was off already stays off.
+    pub fn deleted_device_error(device_id: &str, was_on: bool) -> String {
+        if was_on {
+            format!("watched only device {device_id}, which was removed")
+        } else {
+            format!("watched only device {device_id}, which was removed; it was already off")
+        }
+    }
+
     /// What a person must fix before the rule can be saved.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
@@ -681,6 +704,7 @@ mod tests {
 
     fn rule(after: Option<&str>, until: Option<&str>) -> AlertRule {
         AlertRule {
+            error: None,
             id: "r".into(),
             name: "Garage at night".into(),
             enabled: true,

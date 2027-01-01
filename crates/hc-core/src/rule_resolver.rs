@@ -134,6 +134,42 @@ fn visit_refs_mut(rule: &mut Rule, f: &mut Visit<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The part of a rule a reference sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulePart {
+    Trigger,
+    Condition,
+    Action,
+}
+
+/// Every device and mode a rule names, with the part of the rule naming it,
+/// in the order they are visited, duplicates included. A mode is a device
+/// too, so "what uses this device" reads both kinds.
+pub fn refs_by_part(rule: &Rule) -> Vec<(RulePart, String)> {
+    let mut copy = rule.clone();
+    let mut refs = Vec::new();
+    for trigger in copy.all_triggers_mut() {
+        let _ = visit_trigger(trigger, &mut |_, r| {
+            refs.push((RulePart::Trigger, r.clone()));
+            Ok(())
+        });
+    }
+    for condition in &mut copy.conditions {
+        let _ = visit_condition(condition, &mut |_, r| {
+            refs.push((RulePart::Condition, r.clone()));
+            Ok(())
+        });
+    }
+    for RuleAction { action, .. } in &mut copy.actions {
+        let _ = visit_action(action, &mut |_, r| {
+            refs.push((RulePart::Action, r.clone()));
+            Ok(())
+        });
+    }
+    refs
+}
+
 /// Every mode `rule` names, in the order they are visited, duplicates
 /// included.
 pub fn mode_refs(rule: &Rule) -> Vec<String> {

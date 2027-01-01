@@ -71,6 +71,7 @@ async fn a_time_rule_raises_and_clears_an_alert() -> Result<()> {
     // Always, so the test doesn't depend on the time of day.
     store
         .upsert_alert_rule(AlertRule {
+            error: None,
             id: "r1".into(),
             name: "Garage left open".into(),
             enabled: true,
