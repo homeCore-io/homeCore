@@ -596,6 +596,10 @@ pub struct Problem {
 /// device. `from` is the old device's schema, when it is still there to
 /// compare kinds and units with.
 ///
+/// A command the old device's own schema did not take either (an attribute
+/// it only reported, an action it never declared) is listed but does not
+/// block: moving it loses nothing.
+///
 /// A device that declares nothing (no schema, or an empty one) is judged by
 /// what it reports: a read of something it reports is fine, and a command
 /// cannot be judged at all, so it is let through, as the vocabulary check
@@ -610,16 +614,32 @@ pub fn compatibility(
     let mut out = Vec::new();
     for n in needs {
         let declared = to_schema.and_then(|s| s.attributes.get(&n.name));
-        let mut problem = |problem: &'static str, what: &'static str, blocks, message: String| {
-            out.push(Problem {
-                problem,
-                what,
-                name: n.name.clone(),
-                blocks,
-                message,
-                used_by: n.used_by.clone(),
-            });
+        // A command the old device did not take either (its schema says so)
+        // loses nothing by moving: it is said, and does not block.
+        let old_took = match (n.ask, from) {
+            (Ask::Read, _) | (_, None) => true,
+            (_, Some(s)) if s.attributes.is_empty() && s.actions.is_empty() => true,
+            (Ask::Action, Some(s)) => s.actions.iter().any(|a| a.id == n.name),
+            (Ask::Set, Some(s)) => {
+                s.attributes.get(&n.name).is_some_and(|a| a.writable)
+                    || s.actions.iter().any(|a| a.id == n.name)
+            }
         };
+        let mut problem =
+            |problem: &'static str, what: &'static str, blocks: bool, message: String| {
+                out.push(Problem {
+                    problem,
+                    what,
+                    name: n.name.clone(),
+                    blocks: blocks && old_took,
+                    message: if blocks && !old_took {
+                        format!("{message}; the old device did not take it either")
+                    } else {
+                        message
+                    },
+                    used_by: n.used_by.clone(),
+                });
+            };
         match n.ask {
             Ask::Action => {
                 if declares && !to_schema.is_some_and(|s| s.actions.iter().any(|a| a.id == n.name))
@@ -1299,6 +1319,36 @@ mod tests {
                 ("missing", "action", "chime", true),
             ]
         );
+    }
+
+    #[test]
+    fn what_the_old_device_did_not_take_either_does_not_block() {
+        let mut f = fixture();
+        // Both only report `on`, which the scene sets; neither has `chime`.
+        let sensor = schema(
+            &[
+                ("open", AttributeKind::Bool, false, None),
+                ("battery_pct", AttributeKind::Integer, false, None),
+                ("on", AttributeKind::Bool, false, None),
+            ],
+            &["identify"],
+        );
+        f.schemas.insert(OLD.into(), sensor.clone());
+        f.schemas.insert(NEW.into(), sensor);
+        let needs = needs_of(OLD, &f.house());
+        let to = f.devices.iter().find(|d| d.device_id == NEW).unwrap();
+        let problems = compatibility(&needs, f.schemas.get(OLD), to, f.schemas.get(NEW));
+        let got: Vec<(&str, &str, bool)> = problems
+            .iter()
+            .map(|p| (p.problem, p.name.as_str(), p.blocks))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("read_only", "on", false), ("missing", "chime", false)]
+        );
+        assert!(problems[0]
+            .message
+            .ends_with("the old device did not take it either"));
     }
 
     #[test]

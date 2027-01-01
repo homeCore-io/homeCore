@@ -1130,7 +1130,9 @@ paths:
           value may need changing.
 
         `missing` and `read_only` entries have `blocks: true`: the real call
-        is refused until it carries `accept_missing: true`. A device that
+        is refused until it carries `accept_missing: true`. A command the
+        old device's own schema did not take either is listed with
+        `blocks: false`: moving it loses nothing. A device that
         declares nothing cannot be judged for commands, so none are
         reported for it.
 
@@ -1181,6 +1183,12 @@ paths:
                       from:
                         type: [string, "null"]
                         description: The old device's room (its slug)
+                      from_after:
+                        type: [string, "null"]
+                        description: >-
+                          Where the old device is afterwards. With `take_room`
+                          it leaves a room a person put it in (null) and stays
+                          in one its plugin reports.
                       to_before:
                         type: [string, "null"]
                       to_after:
@@ -1257,7 +1265,10 @@ paths:
         - `take_room`: the new device takes the old one's room, and what a
           person set on it: `security`, `status_icon`, `ui_hint`. A flag
           the old device left unset stays the new device's own. Its schema,
-          battery state and button names are its own.
+          battery state and button names are its own. The old device then
+          leaves a room a person put it in; a room its plugin reports is
+          the plugin's, and it stays there. An old device in no room gives
+          none: the new one stays where it is.
         - `accept_missing`: go ahead although `compatibility` has entries
           that block (see the preview). Without it such a call is 409 and
           nothing changes.

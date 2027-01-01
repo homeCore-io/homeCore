@@ -174,6 +174,9 @@ pub struct ReplaceBody {
 /// What the new device's room and flags become with `take_room`.
 struct RoomChange {
     from: Option<String>,
+    /// Where the old device is afterwards: out of a room a person put it in,
+    /// still in one its plugin reports.
+    from_after: Option<String>,
     to_before: Option<String>,
     to_after: Option<String>,
     flags: Vec<&'static str>,
@@ -270,6 +273,9 @@ async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<
         from: old
             .as_ref()
             .and_then(|d| d.effective_area().map(str::to_string)),
+        from_after: old
+            .as_ref()
+            .and_then(|d| d.effective_area().map(str::to_string)),
         to_before: new.effective_area().map(str::to_string),
         to_after: new.effective_area().map(str::to_string),
         flags: Vec::new(),
@@ -278,7 +284,13 @@ async fn plan(s: &AppState, from: &str, body: &ReplaceBody) -> Result<Plan, Box<
     if body.take_room {
         match &old {
             Some(old) => {
-                room.to_after = old.effective_area().map(str::to_string);
+                // A device in no room has none to give: the new one keeps its own.
+                if let Some(area) = old.effective_area() {
+                    room.to_after = Some(area.to_string());
+                    if old.area_override.is_some() {
+                        room.from_after = old.area.clone();
+                    }
+                }
                 if old.security.is_some() {
                     room.flags.push("security");
                 }
@@ -343,6 +355,7 @@ impl Plan {
     fn room_json(&self) -> Value {
         json!({
             "from": self.room.from,
+            "from_after": self.room.from_after,
             "to_before": self.room.to_before,
             "to_after": self.room.to_after,
             "flags": self.room.flags,
@@ -863,22 +876,33 @@ async fn take_name(s: &AppState, p: &Plan) -> anyhow::Result<bool> {
 
 /// The new device takes the old one's room and what a person set on it.
 /// Only what was set: a flag the old device left to its type stays the new
-/// device's own.
+/// device's own, and an old device in no room leaves the new one where it
+/// is (which is also what a second call finds once the first has finished).
+///
+/// The old device then leaves the room, when a person put it there. A room
+/// its plugin reports is the plugin's to change: it stays in that one.
+///
+/// The new device is written first, so a call that stops between the two
+/// leaves both in the room, and the next one finishes it.
 async fn take_room(s: &AppState, old: &DeviceState, to: &str) -> anyhow::Result<bool> {
     let Some(before) = s.store.get_device(to).await? else {
         return Ok(false);
     };
     let room = old.effective_area().map(str::to_string);
+    let takes_room = room.is_some();
+    let leaves = takes_room && old.area_override.is_some();
     let (security, status_icon, ui_hint) =
         (old.security, old.status_icon.clone(), old.ui_hint.clone());
     let after = s
         .store
         .update_device(to, move |d| {
             // The room its plugin reports needs no override to be its room.
-            d.area_override = match &room {
-                Some(r) if Some(r.as_str()) == d.area.as_deref() => None,
-                other => other.clone(),
-            };
+            if takes_room {
+                d.area_override = match &room {
+                    Some(r) if Some(r.as_str()) == d.area.as_deref() => None,
+                    other => other.clone(),
+                };
+            }
             if security.is_some() {
                 d.security = security;
             }
@@ -890,12 +914,18 @@ async fn take_room(s: &AppState, old: &DeviceState, to: &str) -> anyhow::Result<
             }
         })
         .await?;
-    Ok(after.is_some_and(|a| {
-        a.effective_area() != before.effective_area()
-            || a.security != before.security
-            || a.status_icon != before.status_icon
-            || a.ui_hint != before.ui_hint
-    }))
+    if leaves {
+        s.store
+            .update_device(&old.device_id, |d| d.area_override = None)
+            .await?;
+    }
+    Ok(leaves
+        || after.is_some_and(|a| {
+            a.effective_area() != before.effective_area()
+                || a.security != before.security
+                || a.status_icon != before.status_icon
+                || a.ui_hint != before.ui_hint
+        }))
 }
 
 /// A device was removed: the places that named it, beyond the automations
@@ -1144,7 +1174,7 @@ mod tests {
             json!({"open": false, "battery_pct": 80}),
         );
         old.canonical_name = Some("laundry_room.laundry_door".into());
-        old.area = Some("laundry_room".into());
+        old.area_override = Some("laundry_room".into());
         old.security = Some(true);
         let mut new = device(NEW, "Contact 3", json!({"open": false, "battery_pct": 100}));
         new.canonical_name = Some("contact_3".into());
@@ -1358,6 +1388,8 @@ mod tests {
             json!("laundry_room.laundry_door")
         );
         assert_eq!(p["room"]["to_after"], json!("laundry_room"));
+        assert_eq!(p["room"]["from"], json!("laundry_room"));
+        assert_eq!(p["room"]["from_after"], json!(null));
         assert_eq!(p["room"]["flags"], json!(["security"]));
         // The rotation sets `open`, which nothing says the new device takes
         // or refuses (it declares nothing): no problem, nothing blocks.
@@ -1411,6 +1443,8 @@ mod tests {
             from.canonical_name.as_deref(),
             Some("laundry_room.laundry_door_replaced")
         );
+        // A person put it in the room, so it leaves it to the new one.
+        assert_eq!(from.effective_area(), None);
         let group = s
             .store
             .get_device("core.group_doors")
@@ -1450,6 +1484,8 @@ mod tests {
         assert_eq!(from.effective_name(), "Laundry Door (replaced)");
         let to = s.store.get_device(NEW).await.unwrap().unwrap();
         assert_eq!(to.effective_name(), "Laundry Door");
+        // The old device has no room now, and that is not taken.
+        assert_eq!(to.effective_area(), Some("laundry_room"));
     }
 
     #[tokio::test]

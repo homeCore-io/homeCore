@@ -1204,7 +1204,14 @@ curl -s -X POST $API/devices/yolink.door1/replace-with \
   `device_uses::needs_of` reads automations with the vocabulary check's own
   walk (`vocabulary_check::walk_touches` / `asked`), plus scenes, rotations,
   alert rules and helpers, and `compatibility` looks each need up on the new
-  device. `missing` and `read_only` block until `accept_missing`.
+  device. `missing` and `read_only` block until `accept_missing`, except
+  a command the old device's own schema did not take either (a scene that
+  sets a sensor's `open`): listed with `blocks: false`.
+- **The room.** With `take_room` the new device takes the old one's room
+  and the old one leaves it, when a person put it there (`area_override`).
+  A room the plugin reports (`area`) cannot be overridden to "none", so the
+  old device stays in it. An old device in no room gives none, which is
+  also what a second call finds.
 - **No transaction.** Rules are files, the rest are separate tables. The
   handler runs steps in a fixed order (automations first, to ids, names
   last), each moving only what still names the old device, so a failed step
