@@ -10,6 +10,8 @@ repository  = "https://github.com/homeCore-io/homeCore"
 min_core = "0.3.11"
 name = "ESPresense"
 category = "Presence"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 # ESPresense nodes speak only their own MQTT topics: this plugin owns them on
 # homeCore's broker (the nodes sign in with a device login).
 topics = ["espresense"]

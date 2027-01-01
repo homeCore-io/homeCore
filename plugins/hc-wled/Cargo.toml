@@ -14,6 +14,8 @@ min_core = "0.3.7"
 name = "WLED"
 # Where the web app's Catalog groups it.
 category = "Lighting"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 # One per homeCore: one WLED plugin serves every controller, and a second given
 # the same ones would list them twice.
 single_instance = true

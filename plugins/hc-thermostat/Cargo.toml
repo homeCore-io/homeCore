@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Thermostat"
 # Where the web app's Catalog groups it.
 category = "Climate"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: homeCore's own drawing.
+icon = "icon.svg"
 # One per homeCore: one Thermostat plugin runs every thermostat it is given.
 single_instance = true
 

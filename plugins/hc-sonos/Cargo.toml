@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Sonos"
 # Where the web app's Catalog groups it.
 category = "Media"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 # One per homeCore: one Sonos plugin finds every speaker on the network, and a
 # second would add each of them again.
 single_instance = true

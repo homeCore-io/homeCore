@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Weather"
 # Where the web app's Catalog groups it.
 category = "Weather"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: homeCore's own drawing.
+icon = "icon.svg"
 # One per homeCore: one Weather plugin serves every place it is given.
 single_instance = true
 # What it keeps beside its settings that it fetches again: no backup carries

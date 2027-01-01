@@ -14,6 +14,8 @@ min_core = "0.3.7"
 name = "YoLink"
 # Where the web app's Catalog groups it.
 category = "Hubs"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 
 [[bin]]
 name = "hc-yolink"
