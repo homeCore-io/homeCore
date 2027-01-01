@@ -174,6 +174,56 @@ impl Instances {
     }
 }
 
+/// The copies of one plugin heard from, and whether one has just said it is
+/// stopping: what tells one of two copies leaving from the plugin stopping.
+/// Kept by whoever has to tell (the plugin registry for the plugin's own
+/// `offline`, the state bridge for its devices'), each from the messages in
+/// the order it reads them.
+#[derive(Debug, Clone, Default)]
+pub struct Copies {
+    instances: Instances,
+    /// When a copy's stopping heartbeat came; its goodbyes follow at once.
+    left: Option<DateTime<Utc>>,
+}
+
+/// How long after a stopping heartbeat a plugin's `offline`, and its devices'
+/// before it, are taken to be that copy's goodbye. The heartbeat is sent
+/// first and a stop takes 2 s at most.
+pub const GOODBYE_FOLLOWS_WITHIN: Duration = Duration::seconds(10);
+
+impl Copies {
+    /// A heartbeat. One that says its copy is stopping is no sign of life:
+    /// the copy is forgotten, and its goodbyes are expected.
+    pub fn beat(&mut self, instance: &PluginInstance, at: DateTime<Utc>, stopping: bool) {
+        if stopping {
+            self.instances.leave(instance);
+            self.left = Some(at);
+        } else {
+            self.instances.beat(instance, at);
+        }
+    }
+
+    /// Whether, at `now`, a copy has just said it is stopping while another
+    /// copy still beats: what is said offline now is the leaving copy's
+    /// word, not the plugin's. Never so without a stopping heartbeat (an
+    /// older SDK, a Last Will) or for a plugin's only copy.
+    pub fn a_copy_is_leaving(&self, now: DateTime<Utc>) -> bool {
+        self.left
+            .is_some_and(|at| now - at <= GOODBYE_FOLLOWS_WITHIN)
+            && self.instances.any_running(now)
+    }
+
+    /// The plugin's `offline` arrived at `now`, which ends a copy's
+    /// goodbyes. Whether it was a leaving copy's while another runs on
+    /// ([`a_copy_is_leaving`](Self::a_copy_is_leaving)), so the plugin
+    /// itself stays.
+    pub fn goodbye(&mut self, now: DateTime<Utc>) -> bool {
+        let leaving = self.a_copy_is_leaving(now);
+        self.left = None;
+        leaving
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

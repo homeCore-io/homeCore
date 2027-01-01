@@ -5391,14 +5391,14 @@ mod robustness_tests {
             })
             .collect();
         let topics: Vec<&str> = said.iter().map(|(t, _)| t.as_str()).collect();
-        // The device offline, the one last heartbeat, the plugin offline,
-        // and nothing after.
+        // The one last heartbeat first, then the device offline and the
+        // plugin offline, and nothing after.
         let n = topics.len();
         assert_eq!(
             topics[n - 3..],
             [
-                "homecore/devices/devbeat-stop/a/availability",
                 "homecore/plugins/plugin.devbeat-stop/heartbeat",
+                "homecore/devices/devbeat-stop/a/availability",
                 "homecore/plugins/plugin.devbeat-stop/status",
             ],
             "{topics:?}"

@@ -591,44 +591,6 @@ fn announce_back(
     });
 }
 
-/// The copies of one plugin heard from, for the registry: which are beating,
-/// and whether one has just said it is stopping.
-#[derive(Default)]
-struct Copies {
-    instances: hc_core::plugin_identity::Instances,
-    /// When a copy's stopping heartbeat came; its `offline` follows at once.
-    left: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// How long after a stopping heartbeat an `offline` is taken to be that
-/// copy's goodbye. They are sent one after the other; a stop takes 2 s at
-/// most.
-const GOODBYE_FOLLOWS_WITHIN: chrono::Duration = chrono::Duration::seconds(10);
-
-impl Copies {
-    /// A copy's last heartbeat, saying it is stopping.
-    fn leaving(
-        &mut self,
-        instance: &hc_types::plugin_instance::PluginInstance,
-        at: chrono::DateTime<chrono::Utc>,
-    ) {
-        self.instances.leave(instance);
-        self.left = Some(at);
-    }
-
-    /// An `offline` arrived at `now`. Whether it is the goodbye of a copy
-    /// that said it was stopping while another copy still beats, so the
-    /// plugin itself runs on. An `offline` with no stopping heartbeat before
-    /// it (an older SDK, a Last Will) is always the plugin's.
-    fn another_runs_on(&mut self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        let said = self
-            .left
-            .take()
-            .is_some_and(|at| now - at <= GOODBYE_FOLLOWS_WITHIN);
-        said && self.instances.any_running(now)
-    }
-}
-
 /// The log level a plugin's config file starts it at (`[logging] level`),
 /// for its record before it says anything itself.
 pub fn configured_log_level(path: impl AsRef<std::path::Path>) -> Option<String> {
@@ -659,7 +621,7 @@ pub fn spawn_plugin_registry_listener(
     tokio::spawn(async move {
         // Which copies of each plugin are beating, to tell one of two
         // leaving from the plugin stopping.
-        let mut copies: HashMap<String, Copies> = HashMap::new();
+        let mut copies: HashMap<String, hc_core::plugin_identity::Copies> = HashMap::new();
         loop {
             match rx.recv().await {
                 Ok(hc_types::event::Event::PluginRegistered {
@@ -716,7 +678,7 @@ pub fn spawn_plugin_registry_listener(
                     // runs on.
                     if copies
                         .get_mut(&plugin_id)
-                        .is_some_and(|c| c.another_runs_on(timestamp))
+                        .is_some_and(|c| c.goodbye(timestamp))
                     {
                         info!(
                             plugin_id = %plugin_id,
@@ -752,15 +714,17 @@ pub fn spawn_plugin_registry_listener(
                     instance,
                     stopping,
                 }) => {
-                    let copy = copies.entry(plugin_id.clone()).or_default();
+                    copies
+                        .entry(plugin_id.clone())
+                        .or_default()
+                        .beat(&instance, timestamp, stopping);
                     if stopping {
-                        // Its last beat, before its `offline`: that copy is
-                        // leaving. Not a sign of life, so nothing it says is
-                        // taken and an offline plugin stays offline.
-                        copy.leaving(&instance, timestamp);
+                        // The beat a copy sends first as it stops, before
+                        // its goodbyes: that copy is leaving. Not a sign of
+                        // life, so nothing it says is taken and an offline
+                        // plugin stays offline.
                         continue;
                     }
-                    copy.instances.beat(&instance, timestamp);
                     let mut map = plugins.write().await;
                     let rec = map
                         .entry(plugin_id.clone())
