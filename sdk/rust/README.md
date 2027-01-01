@@ -245,6 +245,12 @@ Raising or clearing a notice wakes the heartbeat, so the change reaches
 homeCore within a second rather than at the next interval. Re-raising one
 unchanged sends nothing extra, so raising from a polling loop is fine.
 
+The set of registered devices wakes it too: a heartbeat goes out 2 s after
+the last device was registered or removed, and no later than 5 s after the
+first of a burst, so homeCore's count of the plugin's devices does not wait
+for the next regular heartbeat. Registering a device it already has sends
+nothing extra.
+
 For devices that stop answering, `NotAnswering` keeps one
 `devices_not_answering` warning that names them all:
 

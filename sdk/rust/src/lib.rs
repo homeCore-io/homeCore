@@ -165,6 +165,57 @@ fn state_payload(payload: &[u8]) -> serde_json::Result<Option<Value>> {
 pub(crate) struct DeviceTrackerInner {
     set: HashSet<String>,
     persist_path: Option<std::path::PathBuf>,
+    /// Tells the heartbeat task when the set changes, and when the plugin
+    /// is stopping.
+    pub(crate) watch: Arc<DeviceSetWatch>,
+}
+
+/// After the set of registered devices changes, a heartbeat goes out this
+/// long after the last change of a burst, so homeCore's count of the plugin's
+/// devices does not wait for the next regular beat. The same two numbers in
+/// the Python, Node.js and .NET SDKs.
+pub(crate) const DEVICE_CHANGE_QUIET: Duration = Duration::from_secs(2);
+
+/// And no later than this after the first change of a burst, however long
+/// the changes keep coming.
+pub(crate) const DEVICE_CHANGE_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// What the device tracker and the stop path share with the heartbeat task.
+#[derive(Debug, Default)]
+pub(crate) struct DeviceSetWatch {
+    /// A device joined or left the set.
+    changed: tokio::sync::Notify,
+    /// The plugin is stopping: no heartbeat from here on.
+    stopping: std::sync::atomic::AtomicBool,
+    /// Held by the heartbeat task while it queues a beat, so a beat is
+    /// either queued ahead of the goodbye or not sent at all.
+    sending: tokio::sync::Mutex<()>,
+}
+
+impl DeviceSetWatch {
+    /// Called first thing when the plugin is asked to stop.
+    pub(crate) async fn stop(&self, plugin_id: &str) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // A beat being queued right now goes first. One that cannot be
+        // queued (the client's queue is full, with no connection to empty
+        // it) is not waited for: the goodbye queues behind it anyway.
+        if tokio::time::timeout(Duration::from_millis(100), self.sending.lock())
+            .await
+            .is_err()
+        {
+            debug!(
+                plugin_id = %plugin_id,
+                "Plugin {plugin_id} is stopping while a heartbeat waits for room in the client's queue; not waiting for it, the goodbye is queued behind it"
+            );
+        }
+        // Ends the heartbeat task if it is waiting.
+        self.changed.notify_one();
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Insert `plugin_id` into a device-snapshot filename so two plugins sharing a
@@ -234,6 +285,9 @@ impl DeviceTrackerInner {
                         count = ids.len(),
                         "Loaded published-device snapshot"
                     );
+                    if !ids.is_empty() {
+                        self.watch.changed.notify_one();
+                    }
                     self.set.extend(ids);
                     if !foreign.is_empty() {
                         warn!(
@@ -275,12 +329,14 @@ impl DeviceTrackerInner {
     fn insert(&mut self, id: &str) {
         if self.set.insert(id.to_string()) {
             self.save();
+            self.watch.changed.notify_one();
         }
     }
 
     fn remove(&mut self, id: &str) {
         if self.set.remove(id) {
             self.save();
+            self.watch.changed.notify_one();
         }
     }
 
@@ -3035,8 +3091,10 @@ pub(crate) fn after_failure(
     Duration::from_secs(2)
 }
 
-/// Send a heartbeat every `interval_secs`, and soon after a notice changes.
-/// Stops when the client is gone.
+/// Send a heartbeat every `interval_secs`, soon after a notice changes, and
+/// soon after the set of registered devices changes (2 s after the last
+/// change of a burst, 5 s after the first at the latest). Stops when the
+/// client is gone or the plugin is stopping.
 pub(crate) fn spawn_heartbeat(
     client: AsyncClient,
     plugin_id: String,
@@ -3047,14 +3105,31 @@ pub(crate) fn spawn_heartbeat(
     interval_secs: u64,
 ) {
     let wake = telemetry.wake_handle();
+    let watch = Arc::clone(&devices.lock().unwrap().watch);
     let started_at = std::time::Instant::now();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
         let mut last_sent: Option<tokio::time::Instant> = None;
         let mut too_large_said = false;
+        // A burst of device changes not yet reported: when it began, and
+        // when its heartbeat is due.
+        let mut burst: Option<(tokio::time::Instant, tokio::time::Instant)> = None;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
+                _ = watch.changed.notified() => {
+                    if watch.is_stopping() {
+                        debug!(plugin_id = %plugin_id, "Plugin stopping; heartbeat stopping");
+                        break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    let first = burst.map_or(now, |(first, _)| first);
+                    let due = (now + DEVICE_CHANGE_QUIET).min(first + DEVICE_CHANGE_MAX_WAIT);
+                    burst = Some((first, due));
+                    continue;
+                }
+                _ = tokio::time::sleep_until(burst.map_or_else(tokio::time::Instant::now, |(_, due)| due)),
+                    if burst.is_some() => {}
                 _ = wake.notified() => {
                     // A changed notice goes out now, but at most one extra
                     // beat a second however often notices change.
@@ -3096,7 +3171,18 @@ pub(crate) fn spawn_heartbeat(
                     continue;
                 }
             };
+            // Not once the plugin is stopping: a heartbeat after its goodbye
+            // would tell homeCore it is running again.
+            let sending = watch.sending.lock().await;
+            if watch.is_stopping() {
+                debug!(plugin_id = %plugin_id, "Plugin stopping; heartbeat stopping");
+                break;
+            }
             let sent = client.publish(&topic, QoS::AtMostOnce, false, bytes).await;
+            drop(sending);
+            // Whatever woke this beat, it carried the device count as it is
+            // now: a burst waiting to be reported has been.
+            burst = None;
             if sent.is_err() {
                 // Only fails once the client's event loop is gone: a heartbeat
                 // for a client that no longer exists would tell core a plugin
@@ -5127,6 +5213,129 @@ mod robustness_tests {
         }
         assert_eq!(woke.len(), 1, "one extra beat for the notice");
         assert_eq!(woke[0]["notices"][0]["code"], "upstream_down");
+    }
+
+    /// A client with management on, an hour between regular beats, whose
+    /// requests the test reads back. The first, immediate beat is read off.
+    async fn device_beat_client(id: &str, port: u16) -> (PluginClient, flume::Receiver<Request>) {
+        let mut client = PluginClient::connect(config(id, port)).await.unwrap();
+        let (tx, rx) = flume::unbounded();
+        client.client = AsyncClient::from_senders(tx);
+        let _mgmt = client
+            .enable_management(3600, None, None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = heartbeats(&rx);
+        assert_eq!(first.len(), 1, "the interval's immediate first beat");
+        assert_eq!(first[0]["device_count"], 0);
+        (client, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_registrations_sends_one_heartbeat_with_the_new_count() {
+        let (client, rx) = device_beat_client("plugin.devbeat-burst", 4).await;
+        for i in 0..60 {
+            client
+                .register_device(&format!("devbeat-burst.d{i}"), "Lamp", json!({}))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // 2 s after the last change, not before.
+        tokio::time::sleep(Duration::from_millis(1900)).await;
+        assert!(heartbeats(&rx).is_empty(), "still inside the quiet time");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let beats = heartbeats(&rx);
+        assert_eq!(beats.len(), 1, "one extra beat for the whole burst");
+        assert_eq!(beats[0]["device_count"], 60);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(heartbeats(&rx).is_empty(), "and no more after it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changes_that_keep_coming_are_reported_within_five_seconds() {
+        let (client, rx) = device_beat_client("plugin.devbeat-long", 4).await;
+        // One a second never leaves 2 quiet seconds.
+        for i in 0..5 {
+            client
+                .register_device(&format!("devbeat-long.d{i}"), "Lamp", json!({}))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(heartbeats(&rx).is_empty(), "4.9 s into the burst");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let beats = heartbeats(&rx);
+        assert_eq!(beats.len(), 1, "5 s after the first change");
+        assert_eq!(beats[0]["device_count"], 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registering_a_known_device_again_sends_no_extra_heartbeat() {
+        let (client, rx) = device_beat_client("plugin.devbeat-same", 4).await;
+        client
+            .register_device("devbeat-same.a", "Lamp", json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(heartbeats(&rx).len(), 1);
+        client
+            .register_device("devbeat-same.a", "Lamp", json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(heartbeats(&rx).is_empty(), "the set did not change");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_a_device_sends_one_heartbeat_with_the_new_count() {
+        let (client, rx) = device_beat_client("plugin.devbeat-gone", 4).await;
+        for id in ["devbeat-gone.a", "devbeat-gone.b"] {
+            client.register_device(id, "Lamp", json!({})).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let beats = heartbeats(&rx);
+        assert_eq!(beats.len(), 1);
+        assert_eq!(beats[0]["device_count"], 2);
+        client.unregister_device("devbeat-gone.a").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let beats = heartbeats(&rx);
+        assert_eq!(beats.len(), 1, "one extra beat for the removal");
+        assert_eq!(beats[0]["device_count"], 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_plugin_sends_no_heartbeat_after_its_goodbye() {
+        let (client, rx) = device_beat_client("plugin.devbeat-stop", 4).await;
+        client
+            .register_device("devbeat-stop.a", "Lamp", json!({}))
+            .await
+            .unwrap();
+        // The extra beat is pending when the plugin is asked to stop.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stopping::goodbye(
+            client.client.clone(),
+            "plugin.devbeat-stop".into(),
+            Arc::clone(&client.devices),
+            None,
+        )
+        .await;
+        // Past the extra beat's time and past several regular ones.
+        tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
+        let after: Vec<String> = rx
+            .try_iter()
+            .filter_map(|r| match r {
+                Request::Publish(p) => Some(p.topic),
+                _ => None,
+            })
+            .skip_while(|t| !t.ends_with("/status"))
+            .collect();
+        assert_eq!(
+            after,
+            ["homecore/plugins/plugin.devbeat-stop/status"],
+            "nothing may follow the plugin's offline status"
+        );
     }
 
     #[tokio::test]

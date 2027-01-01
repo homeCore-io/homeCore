@@ -64,6 +64,10 @@ pub(crate) async fn goodbye(
     devices: DeviceTracker,
     handler: Option<StopHandler>,
 ) {
+    // No heartbeat from here on: one sent after the goodbye would tell
+    // homeCore the plugin is running again.
+    let watch = Arc::clone(&devices.lock().unwrap().watch);
+    watch.stop(&plugin_id).await;
     if let Some(handler) = handler {
         if tokio::time::timeout(HANDLER_LIMIT, handler())
             .await

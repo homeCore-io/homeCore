@@ -1,6 +1,6 @@
 [package]
 name    = "plugin-sdk-rs"
-version    = "0.6.21"
+version    = "0.6.22"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -43,6 +43,8 @@ schema = ["dep:schemars"]
 testing = ["dep:flume"]
 
 [dev-dependencies]
+# A clock the heartbeat tests can move: `#[tokio::test(start_paused = true)]`.
+tokio = { version = "1", features = ["full", "test-util"] }
 # A client whose requests a test can read back: rumqttc's AsyncClient::from_senders.
 flume = "0.11"
 # homeCore's own broker, for tests of what it does to a client: hangs up on a

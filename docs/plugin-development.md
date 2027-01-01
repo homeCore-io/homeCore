@@ -532,6 +532,13 @@ devices (`zwave-2.<local>`). The SDK builds ids and topics from
 
 ### What the heartbeat says, and command results
 
+A heartbeat goes out at the plugin's interval (60 s by default), at once when
+a notice changes, and soon after the set of registered devices changes: 2 s
+after the last device was registered or removed, 5 s after the first of a
+burst at the latest. So the device count homeCore holds for a plugin is a few
+seconds old, not up to a minute, after an install or a device coming or going.
+All four SDKs do this, with the same two numbers.
+
 Besides version, uptime, device count and notices, every heartbeat carries
 (all optional on the wire; core accepts heartbeats without them):
 
