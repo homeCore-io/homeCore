@@ -7,7 +7,7 @@ description = "Room presence from ESPresense Bluetooth nodes: who is in which ro
 repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
-min_core = "0.3.11"
+min_core = "0.3.29"
 name = "ESPresense"
 category = "Presence"
 # Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.

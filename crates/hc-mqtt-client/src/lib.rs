@@ -293,6 +293,10 @@ impl PublishHandle {
                 return Err(DeviceLeaving(device_id.to_string()).into());
             }
             self.wait_connected().await?;
+            // Again: a delete may have begun while this waited for the broker.
+            if self.leaving(device_id) {
+                return Err(DeviceLeaving(device_id.to_string()).into());
+            }
             self.send(&topic, QoS::AtMostOnce, false, payload).await
         })
     }
