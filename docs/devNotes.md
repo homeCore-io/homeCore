@@ -242,6 +242,21 @@ plugins/hc-*     plugin-sdk-rs (every Rust plugin)
   a while (audited as `broker.deny_added`); it is checked at login, so a connection
   already up stays up until it next reconnects, it never refuses `internal.core`, it
   only works when the broker asks for logins, and a restart clears it.
+- **Heartbeat after a device change, SDK 0.6.22** (py 0.5.21, js 0.4.20, .NET
+  0.4.19). Besides the regular beat, a plugin sends one 2 s after the last
+  change to its set of registered devices (5 s after the first of a burst at the
+  latest), so `device_count` and the orphan check do not work from a count up to
+  a minute old. Same message, same path; none once the plugin is stopping.
+- **Stopping heartbeat, SDK 0.6.22** (py 0.5.21, js 0.4.20, .NET 0.4.19). A
+  stopping plugin's last heartbeat carries `"stopping": true` and is sent
+  first, before its devices' and its own `offline`. `PluginHeartbeat.stopping`
+  (absent = false): the copy is dropped from `plugin_identity::Instances` at
+  once (`leave`), and the beat does not refresh `last_heartbeat` or bring an
+  offline plugin back. While another copy is within its window
+  (`plugin_identity::Copies`, 10 s at most), the state bridge does not apply
+  that plugin's device `offline`s and the registry keeps the plugin active at
+  its `offline`. A lone copy, and a plain `offline` (older SDK, Last Will), are
+  handled as before.
 - **Plugin health, 0.1.133.** Heartbeats may carry `instance_id`, `pid`,
   `connects`, `replaced`, `dropped_commands` and `diagnostics`; core shows them on
   the plugin as `instance`. Two overlapping `instance_id`s are `duplicate_instance`

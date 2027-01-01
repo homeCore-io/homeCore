@@ -532,6 +532,13 @@ devices (`zwave-2.<local>`). The SDK builds ids and topics from
 
 ### What the heartbeat says, and command results
 
+A heartbeat goes out at the plugin's interval (60 s by default), at once when
+a notice changes, and soon after the set of registered devices changes: 2 s
+after the last device was registered or removed, 5 s after the first of a
+burst at the latest. So the device count homeCore holds for a plugin is a few
+seconds old, not up to a minute, after an install or a device coming or going.
+All four SDKs do this, with the same two numbers.
+
 Besides version, uptime, device count and notices, every heartbeat carries
 (all optional on the wire; core accepts heartbeats without them):
 
@@ -543,6 +550,18 @@ Besides version, uptime, device count and notices, every heartbeat carries
 | `replaced` | disconnects within 5 s of a ConnAck (likely pushed off by another client with this id) |
 | `dropped_commands` | commands the plugin received but could not queue or handle |
 | `diagnostics` | free-form object the plugin fills in; core passes it through |
+| `stopping` | `true` only in a stopping plugin's last heartbeat, sent first, before it marks its devices and itself offline (SDK 0.6.22, py 0.5.21, js 0.4.20, .NET 0.4.19) |
+
+A heartbeat with `stopping` is not a sign of life. homeCore forgets that copy
+at once, so two copies stop reading as a duplicate the moment one leaves.
+While another copy of the plugin is still beating, what the leaving copy says
+next is taken as its own goodbye: its devices' `offline` (for up to 10 s, or
+until its plugin `offline`) is not applied, and the plugin stays active. A
+plugin's only copy stopping takes its devices and itself offline at once, as
+before. So does an `offline` without the field before it (an older SDK, or a
+plugin that was killed and whose `offline` the broker says). The broker still
+keeps the leaving copy's retained `offline` for each device until the other
+copy next reports it, which is what a restarted homeCore reads first.
 
 The SDK fills in all but two of these itself. **Count commands you drop:** a
 command callback that queues with `try_send` must not discard a failure.
@@ -1294,11 +1313,16 @@ carries `containment_pending: true` until the plugin has started again and
     Links (`href`, `url(…)`) may point only inside the file (`#name`) or
     carry an embedded PNG or JPEG (`data:image/png;…`); nothing is loaded
     from anywhere else. Export "plain SVG" and convert text to paths.
-  - **Design for a 40 px tile.** The app shows the icon about 22 to 40 px
-    wide on a neutral rounded tile, light or dark. Keep it simple, fill the
-    canvas (leave little margin; the tile adds its own), and check it at
-    that size. Ship `icon_dark` when the usual one disappears on a dark
-    tile; it is used only beside `icon`.
+  - **Fill the canvas.** The icon is the first thing people look for, so
+    the app draws it large: about 34 to 55 px wide, on a rounded tile of 40
+    to 64 px that adds only a thin rim. Keep it simple, trim empty margins
+    from the file, and check it at that size.
+  - **One file sits on a white plate.** With `icon` alone the tile is white
+    with a hairline edge in every theme. Draw for white; a maker's mark
+    usually is already. The official plugins each ship one file.
+  - **`icon_dark` is for an icon drawn for both grounds.** With both files
+    the tile takes the theme's own color, with no plate: `icon` in a light
+    theme, `icon_dark` in a dark one. It is used only beside `icon`.
   - **A bad icon never stops anything.** The registry lists the version
     without it and the release run says why in a warning; homeCore installs
     the package without it and the install's answer says why (`warning`).

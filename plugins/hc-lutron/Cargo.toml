@@ -1,6 +1,6 @@
 [package]
 name        = "hc-lutron"
-version = "0.2.8"
+version = "0.2.9"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Lutron RadioRA2 dimmers, switches and scenes, over telnet to the main repeater"
@@ -14,6 +14,8 @@ min_core = "0.3.7"
 name = "Lutron"
 # Where the web app's Catalog groups it.
 category = "Lighting"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 
 [[bin]]
 name = "hc-lutron"

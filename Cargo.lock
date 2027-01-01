@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "hc-caseta"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "hc-ecowitt"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "hc-espresense"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "hc-hue"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "hc-isy"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "hc-lutron"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "hc-mysa"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "hc-nuheat"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "hc-reolink"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "aes",
  "anyhow",
@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "hc-roku"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "hc-sonos"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "hc-thermostat"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "hc-weather"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "hc-wled"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "hc-yolink"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "hc-zwave"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2143,7 +2143,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "homecore"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
@@ -3414,7 +3414,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-sdk-rs"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "anyhow",
  "base64 0.23.0",

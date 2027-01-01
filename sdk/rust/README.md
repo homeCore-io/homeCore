@@ -245,6 +245,12 @@ Raising or clearing a notice wakes the heartbeat, so the change reaches
 homeCore within a second rather than at the next interval. Re-raising one
 unchanged sends nothing extra, so raising from a polling loop is fine.
 
+The set of registered devices wakes it too: a heartbeat goes out 2 s after
+the last device was registered or removed, and no later than 5 s after the
+first of a burst, so homeCore's count of the plugin's devices does not wait
+for the next regular heartbeat. Registering a device it already has sends
+nothing extra.
+
 For devices that stop answering, `NotAnswering` keeps one
 `devices_not_answering` warning that names them all:
 
@@ -318,6 +324,13 @@ subscribe it didn't see shifts every answer after it, and a refusal is
 reported against the wrong topic.
 
 ## Heartbeat fields, dropped commands, diagnostics
+
+A plugin that is asked to stop sends one last heartbeat with
+`"stopping": true` first, before it marks its devices and itself offline, and
+no heartbeat after it. homeCore then forgets that copy at once: if another
+copy of the plugin is still running, the plugin and its devices stay as they
+are and the "copies are running at once" problem ends right away. A plugin that is killed sends neither; the broker
+says `offline` for it.
 
 Each heartbeat carries `instance_id` (random per process), `pid`,
 `connects`, `replaced` (disconnects within 5 s of connecting) and

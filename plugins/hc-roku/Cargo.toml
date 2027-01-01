@@ -1,6 +1,6 @@
 [package]
 name        = "hc-roku"
-version = "0.2.9"
+version = "0.2.10"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Roku streaming players and Roku TVs, over the External Control Protocol"
@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Roku"
 # Where the web app's Catalog groups it.
 category = "Media"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 # One per homeCore: one Roku plugin finds every Roku on the network, and a
 # second would add each of them again.
 single_instance = true

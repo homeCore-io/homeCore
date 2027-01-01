@@ -33,6 +33,8 @@ struct Installed {
     _dir: tempfile::TempDir,
     data: PathBuf,
     config: PathBuf,
+    /// `plugins/<id>/<version>/`: the program and its `ui/`.
+    version: PathBuf,
     /// A file of homeCore's that a plugin must not reach.
     secret: PathBuf,
 }
@@ -44,6 +46,8 @@ fn installed(broker_host: &str) -> Installed {
     let config = data.join("config").join(format!("{ID}.toml"));
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::create_dir_all(tmp_dir(&data)).unwrap();
+    let version = home.join("plugins").join(ID).join("0.0.0");
+    std::fs::create_dir_all(&version).unwrap();
     std::fs::write(
         &config,
         format!(
@@ -60,21 +64,29 @@ fn installed(broker_host: &str) -> Installed {
         _dir: dir,
         data,
         config,
+        version,
         secret,
     }
 }
 
 /// `program` set up to run as homeCore runs a contained plugin, or `None`
-/// (said aloud) on a machine that cannot contain a process.
+/// (said aloud) on a machine that cannot contain a process. A program in the
+/// plugin's version folder gets that folder, as an installed plugin does; one
+/// anywhere else gets only its own file.
 fn contained(program: &Path, at: &Installed) -> Option<Command> {
+    let installed = program.starts_with(&at.version);
     if let Support::Unsupported(why) = probe() {
         eprintln!("SKIPPED: this machine cannot contain a process: {why}");
         return None;
     }
     let sandbox = plugin_policy(&PluginPlaces {
         config: at.config.clone(),
-        program: Some(program.to_path_buf()),
-        program_dirs: Vec::new(),
+        program: (!installed).then(|| program.to_path_buf()),
+        program_dirs: if installed {
+            vec![at.version.clone()]
+        } else {
+            Vec::new()
+        },
         runtime_dirs: Vec::new(),
         data_dir: at.data.clone(),
         listen: Vec::new(),
@@ -101,14 +113,29 @@ fn files_in(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The plugin itself: it loads its settings, takes the lock beside them,
-/// writes its device list beside them, resolves the broker's name and tries
-/// to connect. It fails only at the connection, which is refused.
+/// The plugin itself, installed as homeCore installs it (its program and its
+/// `ui/` in its version folder): it loads its settings, takes the lock beside
+/// them, writes its device list beside them, reads its screens, resolves the
+/// broker's name and tries to connect. It fails only at the connection, which
+/// is refused.
+///
+/// Run from `target/` instead, the plugin would look for its screens in the
+/// source tree (`ui/dist`, when built), which no installed plugin does and
+/// containment rightly refuses.
 #[test]
 fn the_plugin_runs_contained_up_to_the_broker() {
     // By name, so the resolver's files are read (`/etc/hosts`, `resolv.conf`).
     let at = installed("localhost");
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_hc-plugin-template"));
+    let program = at.version.join("hc-plugin-template");
+    std::fs::copy(env!("CARGO_BIN_EXE_hc-plugin-template"), &program).unwrap();
+    let ui = at.version.join("ui");
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(
+        ui.join("manifest.json"),
+        r#"{"host_api":1,"entry":"index.js","slots":[{"slot":"plugin.page","element":"hc-template-page"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(ui.join("index.js"), "export {};\n").unwrap();
     let Some(mut command) = contained(&program, &at) else {
         return;
     };
@@ -152,6 +179,10 @@ fn the_plugin_runs_contained_up_to_the_broker() {
 
     assert!(still_running, "it stopped by itself:\n{said}");
     assert!(snapshot.is_file(), "no device list was written:\n{said}");
+    assert!(
+        said.contains("offers its own screens"),
+        "it did not read the screens beside its program:\n{said}"
+    );
     assert!(
         said.contains("Connection refused"),
         "it did not get as far as the broker:\n{said}"

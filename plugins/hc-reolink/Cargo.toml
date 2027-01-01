@@ -1,6 +1,6 @@
 [package]
 name        = "hc-reolink"
-version = "0.2.9"
+version = "0.2.10"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Reolink cameras, NVRs and Home Hubs: detections, snapshots, spotlight, siren, PTZ, and live video through go2rtc"
@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Reolink"
 # Where the web app's Catalog groups it.
 category = "Security"
+# Its icon in the Catalog and on the Plugins page, a file in this folder: the maker's mark.
+icon = "icon.png"
 # One per homeCore: one Reolink plugin serves every camera and recorder, and a
 # second given the same ones would list them twice.
 single_instance = true

@@ -64,6 +64,33 @@ pub(crate) async fn goodbye(
     devices: DeviceTracker,
     handler: Option<StopHandler>,
 ) {
+    // No heartbeat from here on: one sent after the goodbye would tell
+    // homeCore the plugin is running again.
+    let watch = Arc::clone(&devices.lock().unwrap().watch);
+    watch.stop(&plugin_id).await;
+    // First, the last heartbeat, saying this copy is stopping: homeCore
+    // forgets the copy at once, and with another copy of the plugin still
+    // running takes what follows (its devices offline, the plugin offline)
+    // as this copy's goodbye, not the plugin's. Never waited for: the stop
+    // has its own limits.
+    match watch.stopping_beat() {
+        Some(Ok((topic, bytes))) => {
+            if let Err(e) = client.try_publish(&topic, QoS::AtMostOnce, false, bytes) {
+                warn!(
+                    plugin_id = %plugin_id,
+                    error = %e,
+                    "Plugin {plugin_id} could not send its last heartbeat, the one that says it is stopping: {e}. Its queue of messages for the broker is full or its connection is no longer running. It stops anyway; homeCore takes the offline that follows as the whole plugin stopping"
+                );
+            }
+        }
+        Some(Err(e)) => warn!(
+            plugin_id = %plugin_id,
+            error = %e,
+            "Plugin {plugin_id} could not write its last heartbeat, the one that says it is stopping, as JSON: {e}. It stops anyway; homeCore takes the offline that follows as the whole plugin stopping"
+        ),
+        // No heartbeats from this plugin, so none to end them.
+        None => {}
+    }
     if let Some(handler) = handler {
         if tokio::time::timeout(HANDLER_LIMIT, handler())
             .await

@@ -17,11 +17,15 @@ use serde::Serialize;
 use crate::plugin_health::{HealthProblem, HealthState};
 
 pub const DUPLICATE_INSTANCE: &str = "duplicate_instance";
-/// The heartbeat interval assumed until one is seen.
+/// The heartbeat interval assumed until one is seen, and the shortest one
+/// taken from what is seen. A plugin sends beats between its regular ones
+/// (a second after a notice changes, 2 to 5 s after its devices change, at
+/// any moment of its interval), so a short gap says nothing about the
+/// interval: a plugin's first two beats are often its first regular one and
+/// the one after it registered its devices. Taken as the interval, that gap
+/// would let a duplicate clear mid-fight, or not show, until a whole
+/// interval had passed.
 pub const DEFAULT_INTERVAL: Duration = Duration::seconds(30);
-/// Gaps between one copy's beats shorter than this are early beats, not
-/// its interval.
-pub const MIN_GAP: Duration = Duration::seconds(5);
 /// How long a copy not heard from is remembered.
 pub const KEPT_FOR: Duration = Duration::minutes(10);
 
@@ -33,10 +37,7 @@ pub struct Seen {
     pub pid: Option<u32>,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
-    /// The longest gap seen between two of its heartbeats, leaving out
-    /// those under [`MIN_GAP`]: the SDK sends an early one when a notice
-    /// changes, and taking that as the interval would let a duplicate clear
-    /// mid-fight.
+    /// The longest gap seen between two of its heartbeats.
     #[serde(skip)]
     pub gap: Option<Duration>,
 }
@@ -64,9 +65,7 @@ impl Instances {
         match self.seen.get_mut(&id) {
             Some(s) => {
                 let gap = at - s.last_seen;
-                if gap >= MIN_GAP {
-                    s.gap = Some(s.gap.map_or(gap, |g| g.max(gap)));
-                }
+                s.gap = Some(s.gap.map_or(gap, |g| g.max(gap)));
                 s.last_seen = at;
                 s.pid = inst.pid.or(s.pid);
                 false
@@ -87,15 +86,34 @@ impl Instances {
         }
     }
 
-    /// The heartbeat interval: the longest gap seen between one copy's beats
-    /// (early beats left out, see [`Seen::gap`]).
+    /// A copy said it is stopping (its last heartbeat, before its `offline`):
+    /// it is forgotten at once, not after it has missed two intervals, so a
+    /// duplicate ends the moment one of the two leaves. Whether it was
+    /// known. A copy never heard from, or a beat without an instance id,
+    /// changes nothing.
+    pub fn leave(&mut self, inst: &PluginInstance) -> bool {
+        inst.instance_id
+            .as_ref()
+            .is_some_and(|id| self.seen.remove(id).is_some())
+    }
+
+    /// Whether a copy was heard from within the window a running copy is
+    /// heard in (two intervals).
+    pub fn any_running(&self, now: DateTime<Utc>) -> bool {
+        let window = self.interval() * 2;
+        self.seen.values().any(|s| now - s.last_seen <= window)
+    }
+
+    /// The heartbeat interval: the longest gap seen between one copy's
+    /// beats, and never less than [`DEFAULT_INTERVAL`], since the beats in
+    /// between make short gaps (see there).
     pub fn interval(&self) -> Duration {
         self.seen
             .values()
             .filter_map(|s| s.gap)
             .max()
             .unwrap_or(DEFAULT_INTERVAL)
-            .clamp(MIN_GAP, Duration::minutes(5))
+            .clamp(DEFAULT_INTERVAL, Duration::minutes(5))
     }
 
     /// The copies running at once, oldest first: empty unless there are two
@@ -156,6 +174,56 @@ impl Instances {
     }
 }
 
+/// The copies of one plugin heard from, and whether one has just said it is
+/// stopping: what tells one of two copies leaving from the plugin stopping.
+/// Kept by whoever has to tell (the plugin registry for the plugin's own
+/// `offline`, the state bridge for its devices'), each from the messages in
+/// the order it reads them.
+#[derive(Debug, Clone, Default)]
+pub struct Copies {
+    instances: Instances,
+    /// When a copy's stopping heartbeat came; its goodbyes follow at once.
+    left: Option<DateTime<Utc>>,
+}
+
+/// How long after a stopping heartbeat a plugin's `offline`, and its devices'
+/// before it, are taken to be that copy's goodbye. The heartbeat is sent
+/// first and a stop takes 2 s at most.
+pub const GOODBYE_FOLLOWS_WITHIN: Duration = Duration::seconds(10);
+
+impl Copies {
+    /// A heartbeat. One that says its copy is stopping is no sign of life:
+    /// the copy is forgotten, and its goodbyes are expected.
+    pub fn beat(&mut self, instance: &PluginInstance, at: DateTime<Utc>, stopping: bool) {
+        if stopping {
+            self.instances.leave(instance);
+            self.left = Some(at);
+        } else {
+            self.instances.beat(instance, at);
+        }
+    }
+
+    /// Whether, at `now`, a copy has just said it is stopping while another
+    /// copy still beats: what is said offline now is the leaving copy's
+    /// word, not the plugin's. Never so without a stopping heartbeat (an
+    /// older SDK, a Last Will) or for a plugin's only copy.
+    pub fn a_copy_is_leaving(&self, now: DateTime<Utc>) -> bool {
+        self.left
+            .is_some_and(|at| now - at <= GOODBYE_FOLLOWS_WITHIN)
+            && self.instances.any_running(now)
+    }
+
+    /// The plugin's `offline` arrived at `now`, which ends a copy's
+    /// goodbyes. Whether it was a leaving copy's while another runs on
+    /// ([`a_copy_is_leaving`](Self::a_copy_is_leaving)), so the plugin
+    /// itself stays.
+    pub fn goodbye(&mut self, now: DateTime<Utc>) -> bool {
+        let leaving = self.a_copy_is_leaving(now);
+        self.left = None;
+        leaving
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +281,72 @@ mod tests {
                 "duplicate cleared at t={now}"
             );
         }
+    }
+
+    /// A plugin's first minute: its first regular beat, then the one the
+    /// SDK sends a few seconds after its devices are registered (2 to 5 s
+    /// after the change, whenever that is). Those gaps are not its interval.
+    #[test]
+    fn the_beat_after_a_device_change_is_not_taken_as_the_interval() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let s = Duration::seconds;
+        for extra in [2, 5, 6, 8, 12, 25] {
+            let mut i = Instances::default();
+            i.beat(&hb("aaaa", 10), t0);
+            i.beat(&hb("aaaa", 10), t0 + s(extra));
+            assert_eq!(i.interval(), DEFAULT_INTERVAL, "extra beat at {extra} s");
+            // The regular beat a minute after the first: gaps of 60 - extra
+            // and, a minute on with no extra beat, 60.
+            i.beat(&hb("aaaa", 10), t0 + s(60));
+            assert_eq!(i.interval(), s(60 - extra).max(DEFAULT_INTERVAL));
+            i.beat(&hb("aaaa", 10), t0 + s(120));
+            assert_eq!(i.interval(), s(60));
+        }
+    }
+
+    /// Two copies in their first minute, each with its early beat: the
+    /// duplicate shows and stays, though no regular gap has been seen yet.
+    #[test]
+    fn a_duplicate_shows_in_the_first_minute_despite_early_beats() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let s = Duration::seconds;
+        let mut i = Instances::default();
+        i.beat(&hb("aaaa", 10), t0);
+        i.beat(&hb("bbbb", 20), t0 + s(3));
+        i.beat(&hb("aaaa", 10), t0 + s(8));
+        i.beat(&hb("bbbb", 20), t0 + s(9));
+        for now in 9..=59 {
+            assert!(
+                i.duplicate(t0 + s(now)).is_some(),
+                "duplicate not shown at t={now}"
+            );
+        }
+    }
+
+    /// One of two copies says it is stopping: the duplicate ends at once,
+    /// and the other still counts as running.
+    #[test]
+    fn a_copy_that_says_it_is_stopping_ends_the_duplicate_at_once() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let mut i = Instances::default();
+        for n in 0..3 {
+            let at = t0 + Duration::seconds(60 * n);
+            i.beat(&hb("aaaa", 10), at);
+            i.beat(&hb("bbbb", 20), at + Duration::seconds(7));
+        }
+        let now = t0 + Duration::seconds(130);
+        assert!(i.duplicate(now).is_some());
+        assert!(i.leave(&hb("aaaa", 10)));
+        assert!(i.duplicate(now).is_none());
+        assert!(i.any_running(now), "bbbb still runs");
+        // Said twice, by a copy never heard from, or with no id: harmless.
+        assert!(!i.leave(&hb("aaaa", 10)));
+        assert!(!i.leave(&hb("cccc", 30)));
+        assert!(!i.leave(&PluginInstance::default()));
+        assert!(i.any_running(now));
+        // The last copy leaves too.
+        assert!(i.leave(&hb("bbbb", 20)));
+        assert!(!i.any_running(now));
     }
 
     #[test]
@@ -279,6 +413,7 @@ mod health_tests {
                 pid: Some(1),
                 ..Default::default()
             },
+            stopping: false,
         }
     }
 
@@ -308,6 +443,50 @@ mod health_tests {
         assert_eq!(h.problems[0].code, DUPLICATE_INSTANCE);
         assert!(
             alerts(&p, &BTreeMap::new(), now).contains_key("plugin_health:plugin.hue:connection")
+        );
+    }
+
+    /// One of the two says it is stopping: the plugin is well again at
+    /// once, and the alert goes.
+    #[test]
+    fn a_copy_saying_it_is_stopping_ends_the_failing_at_once() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.absorb(&heartbeat("aaaa", now - Duration::seconds(40)));
+        p.absorb(&heartbeat("bbbb", now - Duration::seconds(35)));
+        p.absorb(&heartbeat("aaaa", now - Duration::seconds(10)));
+        p.absorb(&heartbeat("bbbb", now - Duration::seconds(5)));
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Failing);
+        let Event::PluginHeartbeat {
+            timestamp,
+            plugin_id,
+            instance,
+            ..
+        } = heartbeat("aaaa", now)
+        else {
+            unreachable!()
+        };
+        let leaving = Event::PluginHeartbeat {
+            timestamp,
+            plugin_id,
+            version: None,
+            sdk_version: None,
+            uptime_secs: None,
+            device_count: None,
+            notices: vec![],
+            instance,
+            stopping: true,
+        };
+        assert!(p.absorb(&leaving), "health changed");
+        assert!(!p.absorb(&leaving), "said again, nothing changes");
+        let h = health("plugin.hue", &p, now);
+        assert!(
+            h.problems.iter().all(|x| x.code != DUPLICATE_INSTANCE),
+            "{:?}",
+            h.problems
+        );
+        assert!(
+            !alerts(&p, &BTreeMap::new(), now).contains_key("plugin_health:plugin.hue:connection")
         );
     }
 

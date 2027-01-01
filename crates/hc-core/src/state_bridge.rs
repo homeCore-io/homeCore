@@ -90,6 +90,12 @@ pub struct StateBridge {
     /// arrive every 30s and we don't want a periodic warn-spam if a
     /// plugin is on a divergent SDK. Component versioning plan, Phase B.
     seen_sdk_versions: Mutex<HashSet<String>>,
+    /// The copies of each plugin heard from, by instance (`hue`), as the
+    /// device loop read their heartbeats: a copy that says it is stopping
+    /// marks its devices offline next, and with another copy still running
+    /// those are not the devices going offline. See
+    /// [`note_copies`](Self::note_copies).
+    copies: Mutex<HashMap<String, crate::plugin_identity::Copies>>,
     /// Topics under `homecore/devices/` that are no device topic, already
     /// warned of (once each). See [`handle_mqtt`](Self::handle_mqtt).
     not_device_topics: Mutex<HashSet<String>>,
@@ -128,6 +134,7 @@ impl StateBridge {
             pending_command_changes: DashMap::new(),
             registered_plugins: Mutex::new(HashSet::new()),
             seen_sdk_versions: Mutex::new(HashSet::new()),
+            copies: Mutex::new(HashMap::new()),
             not_device_topics: Mutex::new(HashSet::new()),
             described_profile_devices: Mutex::new(HashMap::new()),
             log_tx: None,
@@ -264,8 +271,11 @@ impl StateBridge {
                 }
             };
             match received {
-                // The other loop's.
-                Ok(Event::MqttMessage { topic, .. }) if is_plugin_control(&topic) => {}
+                // The other loop's. Read here only for which copies of a
+                // plugin are running, in step with the device reports.
+                Ok(Event::MqttMessage { topic, payload, .. }) if is_plugin_control(&topic) => {
+                    bridge.note_copies(&topic, &payload);
+                }
                 Ok(Event::MqttMessage {
                     topic,
                     payload,
@@ -304,9 +314,65 @@ impl StateBridge {
         self.handle_message(topic, payload, false).await
     }
 
+    /// Keep up with which copies of a plugin are running, from its
+    /// heartbeats and its `offline`, on the loop that reads device reports.
+    ///
+    /// A stopping copy says so in a heartbeat first, then marks each of its
+    /// devices offline, then the plugin. The heartbeat is the other loop's
+    /// to handle, and the two loops are not in step: read there alone, a
+    /// device's `offline` could be handled before the heartbeat that
+    /// explains it.
+    fn note_copies(&self, topic: &str, payload: &[u8]) {
+        let parts: Vec<&str> = topic.split('/').collect();
+        let [_, _, plugin_id, kind] = parts[..] else {
+            return;
+        };
+        let instance = hc_types::device_id::instance_of(plugin_id);
+        let now = Utc::now();
+        match kind {
+            "heartbeat" => {
+                let Ok(hb) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                    return; // said by the loop that handles heartbeats
+                };
+                self.copies
+                    .lock()
+                    .unwrap()
+                    .entry(instance.to_string())
+                    .or_default()
+                    .beat(
+                        &hc_types::plugin_instance::PluginInstance::from_heartbeat(&hb),
+                        now,
+                        hb["stopping"].as_bool().unwrap_or(false),
+                    );
+            }
+            // The end of a copy's goodbyes, or the plugin's own.
+            "status" if payload == b"offline" => {
+                if let Some(c) = self.copies.lock().unwrap().get_mut(instance) {
+                    c.goodbye(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `device_id`'s plugin has a copy saying its goodbyes right now
+    /// while another copy of it still runs.
+    fn a_copy_is_leaving(&self, device_id: &str) -> bool {
+        hc_types::device_id::owning_instance(device_id).is_some_and(|instance| {
+            self.copies
+                .lock()
+                .unwrap()
+                .get(instance)
+                .is_some_and(|c| c.a_copy_is_leaving(Utc::now()))
+        })
+    }
+
     /// One message; `retain` when the broker kept it and handed it over as
     /// core subscribed.
     async fn handle_message(&self, topic: &str, payload: &[u8], retain: bool) -> Result<()> {
+        if is_plugin_control(topic) {
+            self.note_copies(topic, payload);
+        }
         if self.plugin_control(topic, payload) {
             return Ok(());
         }
@@ -466,6 +532,16 @@ impl StateBridge {
                         std::str::from_utf8(payload).unwrap_or("").trim(),
                         "online" | "Online" | "1" | "true"
                     );
+                    // One of two copies of the plugin is stopping and marks
+                    // the devices it had offline as it goes. The other copy
+                    // still runs them, so they are not offline.
+                    if !available && self.a_copy_is_leaving(device_id) {
+                        info!(
+                            device_id,
+                            "Not marking {device_id} offline: a copy of its plugin said so while stopping, and another copy of the plugin is still running and has the device"
+                        );
+                        return Ok(());
+                    }
                     return self.handle_availability(device_id, available).await;
                 }
                 "schema" => {
@@ -831,6 +907,8 @@ impl StateBridge {
                     device_count: hb["device_count"].as_u64().map(|n| n as u32),
                     notices,
                     instance: hc_types::plugin_instance::PluginInstance::from_heartbeat(&hb),
+                    // Only `true` says so; anything else is an ordinary beat.
+                    stopping: hb["stopping"].as_bool().unwrap_or(false),
                 });
             }
             return true;
@@ -3885,6 +3963,123 @@ mod management_response_tests {
             public.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// A stopping copy's last heartbeat says so; a heartbeat without the
+    /// field, or with anything but `true` in it, is an ordinary one.
+    #[tokio::test]
+    async fn a_heartbeat_says_whether_its_copy_is_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_bus = EventBus::new(16);
+        let mut public = pub_bus.subscribe();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store);
+        for (payload, expected) in [
+            (r#"{"instance_id":"a1","stopping":true}"#, true),
+            (r#"{"instance_id":"a1"}"#, false),
+            (r#"{"instance_id":"a1","stopping":false}"#, false),
+            (r#"{"instance_id":"a1","stopping":"yes"}"#, false),
+        ] {
+            bridge
+                .handle_mqtt("homecore/plugins/plugin.demo/heartbeat", payload.as_bytes())
+                .await
+                .unwrap();
+            match public.try_recv() {
+                Ok(Event::PluginHeartbeat {
+                    stopping, instance, ..
+                }) => {
+                    assert_eq!(stopping, expected, "{payload}");
+                    assert_eq!(instance.instance_id.as_deref(), Some("a1"));
+                }
+                other => panic!("no heartbeat event for {payload}: {other:?}"),
+            }
+        }
+    }
+
+    /// One of two copies of a plugin stops: it says so in a heartbeat, then
+    /// marks its devices offline, then the plugin. The other copy still has
+    /// the devices, so they stay online. A plugin's only copy stopping, and
+    /// a goodbye with no stopping heartbeat, take the devices offline as
+    /// they always did.
+    #[tokio::test]
+    async fn a_leaving_copys_device_offlines_are_ignored_while_another_copy_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(16), EventBus::new(64), store.clone());
+        let say = |topic: &'static str, payload: &'static str| {
+            let bridge = &bridge;
+            async move { bridge.handle_mqtt(topic, payload.as_bytes()).await.unwrap() }
+        };
+        let available = |id: &'static str| {
+            let store = store.clone();
+            async move { store.get_device(id).await.unwrap().unwrap().available }
+        };
+        say(
+            "homecore/plugins/plugin.hue/register",
+            r#"{"device_id":"hue.a","plugin_id":"plugin.hue","name":"Lamp","device_type":"light"}"#,
+        )
+        .await;
+        const HB: &str = "homecore/plugins/plugin.hue/heartbeat";
+        const AVAIL: &str = "homecore/devices/hue/a/availability";
+        const STATUS: &str = "homecore/plugins/plugin.hue/status";
+        say(AVAIL, "online").await;
+        assert!(available("hue.a").await);
+
+        // Two copies beating; one leaves.
+        say(HB, r#"{"instance_id":"aaaa"}"#).await;
+        say(HB, r#"{"instance_id":"bbbb"}"#).await;
+        say(HB, r#"{"instance_id":"aaaa","stopping":true}"#).await;
+        say(AVAIL, "offline").await;
+        assert!(available("hue.a").await, "the other copy still has it");
+        say(STATUS, "offline").await;
+        // After the goodbye, an offline is the running copy's own word.
+        say(AVAIL, "offline").await;
+        assert!(!available("hue.a").await);
+        say(AVAIL, "online").await;
+
+        // The copy left is the only one: its devices go offline with it.
+        say(HB, r#"{"instance_id":"bbbb","stopping":true}"#).await;
+        say(AVAIL, "offline").await;
+        assert!(!available("hue.a").await, "a lone copy takes its devices");
+        say(STATUS, "offline").await;
+        say(AVAIL, "online").await;
+
+        // No stopping heartbeat (an older SDK): as it always was, also
+        // with two copies running.
+        say(HB, r#"{"instance_id":"cccc"}"#).await;
+        say(HB, r#"{"instance_id":"dddd"}"#).await;
+        say(AVAIL, "offline").await;
+        assert!(!available("hue.a").await);
+        say(AVAIL, "online").await;
+
+        // Another plugin's copy leaving says nothing about this device.
+        say(
+            "homecore/plugins/plugin.wled/heartbeat",
+            r#"{"instance_id":"w1"}"#,
+        )
+        .await;
+        say(
+            "homecore/plugins/plugin.wled/heartbeat",
+            r#"{"instance_id":"w2"}"#,
+        )
+        .await;
+        say(
+            "homecore/plugins/plugin.wled/heartbeat",
+            r#"{"instance_id":"w1","stopping":true}"#,
+        )
+        .await;
+        say(AVAIL, "offline").await;
+        assert!(!available("hue.a").await);
     }
 
     #[test]
