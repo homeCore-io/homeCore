@@ -550,6 +550,15 @@ Besides version, uptime, device count and notices, every heartbeat carries
 | `replaced` | disconnects within 5 s of a ConnAck (likely pushed off by another client with this id) |
 | `dropped_commands` | commands the plugin received but could not queue or handle |
 | `diagnostics` | free-form object the plugin fills in; core passes it through |
+| `stopping` | `true` only in a stopping plugin's last heartbeat, sent just before its `offline` status (SDK 0.6.22, py 0.5.21, js 0.4.20, .NET 0.4.19) |
+
+A heartbeat with `stopping` is not a sign of life. homeCore forgets that copy
+at once, so two copies stop reading as a duplicate the moment one leaves, and
+the `offline` that follows takes the plugin offline only when no other copy of
+it is still beating. Without the field (an older SDK, or a plugin that was
+killed and whose `offline` the broker says) an `offline` is the whole plugin's,
+as before. Devices both copies had registered are still marked offline by the
+one that leaves, until the other next reports them.
 
 The SDK fills in all but two of these itself. **Count commands you drop:** a
 command callback that queues with `try_send` must not discard a failure.

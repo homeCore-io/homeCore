@@ -106,6 +106,27 @@ pub(crate) async fn goodbye(
             );
         }
     }
+    // The last heartbeat, saying this copy is stopping: homeCore forgets it
+    // at once, and with another copy of the plugin still running keeps the
+    // plugin active. Never waited for: the stop has its own limits.
+    match watch.stopping_beat() {
+        Some(Ok((topic, bytes))) => {
+            if let Err(e) = client.try_publish(&topic, QoS::AtMostOnce, false, bytes) {
+                warn!(
+                    plugin_id = %plugin_id,
+                    error = %e,
+                    "Plugin {plugin_id} could not send its last heartbeat, the one that says it is stopping: {e}. Its queue of messages for the broker is full or its connection is no longer running. It stops anyway; homeCore takes the offline that follows as the whole plugin stopping"
+                );
+            }
+        }
+        Some(Err(e)) => warn!(
+            plugin_id = %plugin_id,
+            error = %e,
+            "Plugin {plugin_id} could not write its last heartbeat, the one that says it is stopping, as JSON: {e}. It stops anyway; homeCore takes the offline that follows as the whole plugin stopping"
+        ),
+        // No heartbeats from this plugin, so none to end them.
+        None => {}
+    }
     if let Err(e) = client
         .publish(
             format!("homecore/plugins/{plugin_id}/status"),

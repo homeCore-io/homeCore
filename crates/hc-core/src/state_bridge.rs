@@ -831,6 +831,8 @@ impl StateBridge {
                     device_count: hb["device_count"].as_u64().map(|n| n as u32),
                     notices,
                     instance: hc_types::plugin_instance::PluginInstance::from_heartbeat(&hb),
+                    // Only `true` says so; anything else is an ordinary beat.
+                    stopping: hb["stopping"].as_bool().unwrap_or(false),
                 });
             }
             return true;
@@ -3885,6 +3887,42 @@ mod management_response_tests {
             public.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// A stopping copy's last heartbeat says so; a heartbeat without the
+    /// field, or with anything but `true` in it, is an ordinary one.
+    #[tokio::test]
+    async fn a_heartbeat_says_whether_its_copy_is_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_bus = EventBus::new(16);
+        let mut public = pub_bus.subscribe();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store);
+        for (payload, expected) in [
+            (r#"{"instance_id":"a1","stopping":true}"#, true),
+            (r#"{"instance_id":"a1"}"#, false),
+            (r#"{"instance_id":"a1","stopping":false}"#, false),
+            (r#"{"instance_id":"a1","stopping":"yes"}"#, false),
+        ] {
+            bridge
+                .handle_mqtt("homecore/plugins/plugin.demo/heartbeat", payload.as_bytes())
+                .await
+                .unwrap();
+            match public.try_recv() {
+                Ok(Event::PluginHeartbeat {
+                    stopping, instance, ..
+                }) => {
+                    assert_eq!(stopping, expected, "{payload}");
+                    assert_eq!(instance.instance_id.as_deref(), Some("a1"));
+                }
+                other => panic!("no heartbeat event for {payload}: {other:?}"),
+            }
+        }
     }
 
     #[test]

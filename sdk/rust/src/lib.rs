@@ -181,7 +181,7 @@ pub(crate) const DEVICE_CHANGE_QUIET: Duration = Duration::from_secs(2);
 pub(crate) const DEVICE_CHANGE_MAX_WAIT: Duration = Duration::from_secs(5);
 
 /// What the device tracker and the stop path share with the heartbeat task.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct DeviceSetWatch {
     /// A device joined or left the set.
     changed: tokio::sync::Notify,
@@ -190,6 +190,21 @@ pub(crate) struct DeviceSetWatch {
     /// Held by the heartbeat task while it queues a beat, so a beat is
     /// either queued ahead of the goodbye or not sent at all.
     sending: tokio::sync::Mutex<()>,
+    /// Makes the plugin's last heartbeat, the one that says it is stopping.
+    /// Set once heartbeats are on; a plugin that sends none has none to end.
+    last_beat: Mutex<Option<LastBeat>>,
+}
+
+/// The topic and payload of a stopping plugin's last heartbeat, or why it
+/// could not be made. `None` when the client it was for is gone.
+type LastBeat = Box<dyn Fn() -> Option<Result<(String, Vec<u8>)>> + Send + Sync>;
+
+impl std::fmt::Debug for DeviceSetWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceSetWatch")
+            .field("stopping", &self.stopping)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeviceSetWatch {
@@ -215,6 +230,17 @@ impl DeviceSetWatch {
 
     fn is_stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The stopping plugin's last heartbeat (`"stopping": true`), for the
+    /// goodbye to send just before the plugin's `offline`. `None` when the
+    /// plugin sends no heartbeats.
+    pub(crate) fn stopping_beat(&self) -> Option<Result<(String, Vec<u8>)>> {
+        self.last_beat
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|make| make())
     }
 }
 
@@ -3107,6 +3133,40 @@ pub(crate) fn spawn_heartbeat(
     let wake = telemetry.wake_handle();
     let watch = Arc::clone(&devices.lock().unwrap().watch);
     let started_at = std::time::Instant::now();
+    // The last heartbeat, made when the plugin stops: the same message with
+    // `stopping` in it, so homeCore knows this copy is leaving and not to
+    // count it as running. Weak, as the watch is held by what it reads.
+    {
+        let topic = format!("homecore/plugins/{plugin_id}/heartbeat");
+        let version = version.clone();
+        let devices = Arc::downgrade(&devices);
+        let telemetry = Arc::downgrade(&telemetry);
+        let notices = notices.clone();
+        *watch.last_beat.lock().unwrap() = Some(Box::new(move || {
+            let (devices, telemetry) = (devices.upgrade()?, telemetry.upgrade()?);
+            let device_count = devices.lock().unwrap().len() as u64;
+            let beat = |notices: &[PluginNotice]| -> Result<Vec<u8>> {
+                let mut payload = telemetry::heartbeat_payload(
+                    version.as_deref(),
+                    started_at.elapsed().as_secs(),
+                    device_count,
+                    notices,
+                    &telemetry,
+                );
+                payload["stopping"] = Value::Bool(true);
+                Ok(serde_json::to_vec(&payload)?)
+            };
+            let bytes = beat(&notices.current()).and_then(|bytes| {
+                // Too large with its notices: without them, as any beat.
+                if bytes.len() + topic.len() + 7 <= MAX_PUBLISH_BYTES {
+                    Ok(bytes)
+                } else {
+                    beat(&[])
+                }
+            });
+            Some(bytes.map(|bytes| (topic.clone(), bytes)))
+        }));
+    }
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
         let mut last_sent: Option<tokio::time::Instant> = None;
@@ -5323,19 +5383,50 @@ mod robustness_tests {
         .await;
         // Past the extra beat's time and past several regular ones.
         tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
-        let after: Vec<String> = rx
+        let said: Vec<(String, Vec<u8>)> = rx
             .try_iter()
             .filter_map(|r| match r {
-                Request::Publish(p) => Some(p.topic),
+                Request::Publish(p) => Some((p.topic, p.payload.to_vec())),
                 _ => None,
             })
-            .skip_while(|t| !t.ends_with("/status"))
             .collect();
+        let topics: Vec<&str> = said.iter().map(|(t, _)| t.as_str()).collect();
+        // The device offline, the one last heartbeat, the plugin offline,
+        // and nothing after.
+        let n = topics.len();
         assert_eq!(
-            after,
-            ["homecore/plugins/plugin.devbeat-stop/status"],
-            "nothing may follow the plugin's offline status"
+            topics[n - 3..],
+            [
+                "homecore/devices/devbeat-stop/a/availability",
+                "homecore/plugins/plugin.devbeat-stop/heartbeat",
+                "homecore/plugins/plugin.devbeat-stop/status",
+            ],
+            "{topics:?}"
         );
+        let beats: Vec<Value> = said
+            .iter()
+            .filter(|(t, _)| t.ends_with("/heartbeat"))
+            .map(|(_, p)| serde_json::from_slice(p).unwrap())
+            .collect();
+        assert_eq!(beats.len(), 1, "only the stopping beat follows the stop");
+        assert_eq!(beats[0]["stopping"], true);
+        assert_eq!(beats[0]["device_count"], 1);
+        assert_eq!(beats[0]["instance_id"], instance_id());
+        assert_eq!(beats[0]["pid"], std::process::id());
+    }
+
+    /// An ordinary heartbeat has no `stopping` in it.
+    #[tokio::test(start_paused = true)]
+    async fn a_running_plugins_heartbeats_do_not_say_stopping() {
+        let (client, rx) = device_beat_client("plugin.devbeat-run", 4).await;
+        client
+            .register_device("devbeat-run.a", "Lamp", json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let beats = heartbeats(&rx);
+        assert_eq!(beats.len(), 1);
+        assert!(beats[0].get("stopping").is_none(), "{}", beats[0]);
     }
 
     #[tokio::test]

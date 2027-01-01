@@ -96,6 +96,12 @@ pub enum Event {
         /// (core 0.1.133). Empty from plugins that predate it.
         #[serde(default)]
         instance: crate::plugin_instance::PluginInstance,
+        /// The last heartbeat of a copy that is stopping (`"stopping": true`,
+        /// SDK 0.6.22), sent just before its `offline` status: that copy is
+        /// leaving, and this beat is no sign of life. False from plugins
+        /// that predate it, whose goodbye is the `offline` alone.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopping: bool,
     },
     /// A plugin's status changed (started, stopped, offline, etc.).
     PluginStatusChanged {

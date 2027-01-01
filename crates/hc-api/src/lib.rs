@@ -591,6 +591,44 @@ fn announce_back(
     });
 }
 
+/// The copies of one plugin heard from, for the registry: which are beating,
+/// and whether one has just said it is stopping.
+#[derive(Default)]
+struct Copies {
+    instances: hc_core::plugin_identity::Instances,
+    /// When a copy's stopping heartbeat came; its `offline` follows at once.
+    left: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// How long after a stopping heartbeat an `offline` is taken to be that
+/// copy's goodbye. They are sent one after the other; a stop takes 2 s at
+/// most.
+const GOODBYE_FOLLOWS_WITHIN: chrono::Duration = chrono::Duration::seconds(10);
+
+impl Copies {
+    /// A copy's last heartbeat, saying it is stopping.
+    fn leaving(
+        &mut self,
+        instance: &hc_types::plugin_instance::PluginInstance,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.instances.leave(instance);
+        self.left = Some(at);
+    }
+
+    /// An `offline` arrived at `now`. Whether it is the goodbye of a copy
+    /// that said it was stopping while another copy still beats, so the
+    /// plugin itself runs on. An `offline` with no stopping heartbeat before
+    /// it (an older SDK, a Last Will) is always the plugin's.
+    fn another_runs_on(&mut self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let said = self
+            .left
+            .take()
+            .is_some_and(|at| now - at <= GOODBYE_FOLLOWS_WITHIN);
+        said && self.instances.any_running(now)
+    }
+}
+
 /// The log level a plugin's config file starts it at (`[logging] level`),
 /// for its record before it says anything itself.
 pub fn configured_log_level(path: impl AsRef<std::path::Path>) -> Option<String> {
@@ -619,6 +657,9 @@ pub fn spawn_plugin_registry_listener(
 ) {
     let mut rx = event_bus.subscribe();
     tokio::spawn(async move {
+        // Which copies of each plugin are beating, to tell one of two
+        // leaving from the plugin stopping.
+        let mut copies: HashMap<String, Copies> = HashMap::new();
         loop {
             match rx.recv().await {
                 Ok(hc_types::event::Event::PluginRegistered {
@@ -670,6 +711,19 @@ pub fn spawn_plugin_registry_listener(
                     plugin_id,
                     timestamp,
                 }) => {
+                    // The goodbye of a copy that said it was stopping, while
+                    // another copy of the plugin still beats: the plugin
+                    // runs on.
+                    if copies
+                        .get_mut(&plugin_id)
+                        .is_some_and(|c| c.another_runs_on(timestamp))
+                    {
+                        info!(
+                            plugin_id = %plugin_id,
+                            "A copy of {plugin_id} stopped and said so, and another copy of it is still running: the plugin stays active"
+                        );
+                        continue;
+                    }
                     let mut map = plugins.write().await;
                     if let Some(rec) = map.get_mut(&plugin_id) {
                         // Only a running plugin goes offline. One starting, or
@@ -695,8 +749,18 @@ pub fn spawn_plugin_registry_listener(
                     uptime_secs,
                     device_count,
                     notices,
-                    instance: _,
+                    instance,
+                    stopping,
                 }) => {
+                    let copy = copies.entry(plugin_id.clone()).or_default();
+                    if stopping {
+                        // Its last beat, before its `offline`: that copy is
+                        // leaving. Not a sign of life, so nothing it says is
+                        // taken and an offline plugin stays offline.
+                        copy.leaving(&instance, timestamp);
+                        continue;
+                    }
+                    copy.instances.beat(&instance, timestamp);
                     let mut map = plugins.write().await;
                     let rec = map
                         .entry(plugin_id.clone())
@@ -2372,5 +2436,230 @@ mod plugin_state_tests {
         )
         .await
         .is_err());
+    }
+}
+
+/// One of two copies of a plugin stopping, a lone copy stopping, and
+/// heartbeats from before there was a `stopping` field, through the
+/// registry's listener as core runs it.
+#[cfg(test)]
+mod stopping_copy_tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use hc_types::event::Event;
+    use hc_types::plugin_instance::PluginInstance;
+
+    const ID: &str = "plugin.hue";
+
+    fn beat(copy: &str, at: chrono::DateTime<Utc>, stopping: bool) -> Event {
+        Event::PluginHeartbeat {
+            timestamp: at,
+            plugin_id: ID.into(),
+            version: None,
+            sdk_version: None,
+            uptime_secs: Some(1),
+            device_count: Some(if stopping { 99 } else { 4 }),
+            notices: vec![],
+            instance: PluginInstance {
+                instance_id: (!copy.is_empty()).then(|| copy.to_string()),
+                pid: Some(1),
+                ..Default::default()
+            },
+            stopping,
+        }
+    }
+
+    fn offline(at: chrono::DateTime<Utc>) -> Event {
+        Event::PluginOffline {
+            timestamp: at,
+            plugin_id: ID.into(),
+        }
+    }
+
+    struct Registry {
+        bus: EventBus,
+        plugins: Arc<RwLock<HashMap<String, PluginRecord>>>,
+        changes: tokio::sync::broadcast::Receiver<Event>,
+    }
+
+    impl Registry {
+        fn start() -> Self {
+            let bus = EventBus::new(256);
+            let plugins = Arc::new(RwLock::new(HashMap::new()));
+            let changes = bus.subscribe();
+            spawn_plugin_registry_listener(bus.clone(), plugins.clone());
+            Self {
+                bus,
+                plugins,
+                changes,
+            }
+        }
+
+        /// Send `events` and wait until the listener has taken them all: a
+        /// registration sent last is seen in the record.
+        async fn send(&self, events: Vec<Event>) {
+            let mark = Utc::now();
+            for e in events {
+                self.bus.publish(e).unwrap();
+            }
+            self.bus
+                .publish(Event::PluginRegistered {
+                    plugin_id: "plugin.mark".into(),
+                    timestamp: mark,
+                })
+                .unwrap();
+            for _ in 0..500 {
+                let taken = self
+                    .plugins
+                    .read()
+                    .await
+                    .get("plugin.mark")
+                    .is_some_and(|r| r.registered_at == mark);
+                if taken {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the registry did not take the events");
+        }
+
+        async fn status(&self) -> String {
+            self.plugins.read().await[ID].status.clone()
+        }
+
+        /// The statuses announced for the plugin so far.
+        fn announced(&mut self) -> Vec<String> {
+            let mut out = Vec::new();
+            while let Ok(e) = self.changes.try_recv() {
+                if let Event::PluginStatusChanged {
+                    plugin_id, status, ..
+                } = e
+                {
+                    if plugin_id == ID {
+                        out.push(status);
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    #[tokio::test]
+    async fn one_of_two_copies_stopping_leaves_the_plugin_active() {
+        let mut r = Registry::start();
+        let t = Utc::now();
+        let s = Duration::seconds;
+        r.send(vec![
+            beat("aaaa", t - s(60), false),
+            beat("bbbb", t - s(50), false),
+            beat("aaaa", t - s(2), false),
+            beat("bbbb", t - s(1), false),
+            beat("aaaa", t, true),
+            offline(t),
+        ])
+        .await;
+        assert_eq!(r.status().await, "active");
+        assert!(!r.announced().contains(&"offline".to_string()));
+        // What the leaving copy said last is not taken.
+        let rec = r.plugins.read().await[ID].clone();
+        assert_eq!(rec.device_count, 4);
+        assert_eq!(rec.last_heartbeat, Some(t - s(1)));
+
+        // The other copy then stops too: offline at once.
+        r.send(vec![beat("bbbb", t + s(5), true), offline(t + s(5))])
+            .await;
+        assert_eq!(r.status().await, "offline");
+        assert_eq!(r.announced(), ["offline"]);
+    }
+
+    #[tokio::test]
+    async fn a_lone_copy_stopping_goes_offline_at_once() {
+        let mut r = Registry::start();
+        let t = Utc::now();
+        r.send(vec![
+            beat("aaaa", t - Duration::seconds(30), false),
+            beat("aaaa", t, true),
+            offline(t),
+        ])
+        .await;
+        assert_eq!(r.status().await, "offline");
+        assert_eq!(r.announced(), ["offline"]);
+        let rec = r.plugins.read().await[ID].clone();
+        assert_eq!(rec.last_heartbeat, Some(t - Duration::seconds(30)));
+
+        // A stopping beat is no sign of life: an offline plugin stays so.
+        r.send(vec![beat("aaaa", t + Duration::seconds(1), true)])
+            .await;
+        assert_eq!(r.status().await, "offline");
+        assert!(r.announced().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopping_beat_from_a_copy_never_heard_from_is_harmless() {
+        let mut r = Registry::start();
+        let t = Utc::now();
+        // Before anything else is known of the plugin: no record is made.
+        r.send(vec![beat("zzzz", t, true)]).await;
+        assert!(!r.plugins.read().await.contains_key(ID));
+
+        // With one copy running: the stranger's goodbye does not take the
+        // plugin offline, and the copy that runs is not forgotten.
+        r.send(vec![
+            beat("aaaa", t, false),
+            beat("zzzz", t, true),
+            offline(t),
+        ])
+        .await;
+        assert_eq!(r.status().await, "active");
+        // And one with no instance id at all.
+        r.send(vec![beat("", t, true), offline(t)]).await;
+        assert_eq!(r.status().await, "active");
+        assert!(!r.announced().contains(&"offline".to_string()));
+    }
+
+    /// An SDK from before the field: its heartbeats have no `stopping`, and
+    /// its goodbye is the `offline` alone. As it always was, also with two
+    /// copies: the plugin reads offline until the other copy's next beat.
+    #[tokio::test]
+    async fn a_goodbye_without_a_stopping_beat_is_as_it_was() {
+        let old: Event = serde_json::from_value(serde_json::json!({
+            "type": "plugin_heartbeat",
+            "timestamp": Utc::now(),
+            "plugin_id": ID,
+            "version": null,
+            "sdk_version": null,
+            "uptime_secs": 1,
+            "device_count": 4,
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            Event::PluginHeartbeat {
+                stopping: false,
+                ..
+            }
+        ));
+        let mut r = Registry::start();
+        let t = Utc::now();
+        r.send(vec![
+            beat("aaaa", t - Duration::seconds(2), false),
+            beat("bbbb", t - Duration::seconds(1), false),
+            offline(t),
+        ])
+        .await;
+        assert_eq!(r.status().await, "offline");
+        r.send(vec![beat("bbbb", t + Duration::seconds(20), false)])
+            .await;
+        assert_eq!(r.status().await, "active");
+        assert_eq!(r.announced(), ["offline", "active"]);
+
+        // A stopping beat long before an unrelated `offline` (a Last Will,
+        // say) does not cover it.
+        r.send(vec![
+            beat("aaaa", t + Duration::seconds(21), true),
+            offline(t + Duration::seconds(60)),
+        ])
+        .await;
+        assert_eq!(r.status().await, "offline");
     }
 }

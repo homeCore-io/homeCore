@@ -268,8 +268,17 @@ impl PluginAlerts {
                 notices,
                 instance,
                 timestamp,
+                stopping,
                 ..
             } => {
+                // A copy's last beat as it stops: it leaves, which can end a
+                // duplicate. Its notices are no longer anybody's to hear.
+                if *stopping {
+                    return self
+                        .instances
+                        .get_mut(plugin_id)
+                        .is_some_and(|i| i.leave(instance));
+                }
                 let new_copy = self
                     .instances
                     .entry(plugin_id.clone())

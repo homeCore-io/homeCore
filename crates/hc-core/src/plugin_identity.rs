@@ -86,6 +86,24 @@ impl Instances {
         }
     }
 
+    /// A copy said it is stopping (its last heartbeat, before its `offline`):
+    /// it is forgotten at once, not after it has missed two intervals, so a
+    /// duplicate ends the moment one of the two leaves. Whether it was
+    /// known. A copy never heard from, or a beat without an instance id,
+    /// changes nothing.
+    pub fn leave(&mut self, inst: &PluginInstance) -> bool {
+        inst.instance_id
+            .as_ref()
+            .is_some_and(|id| self.seen.remove(id).is_some())
+    }
+
+    /// Whether a copy was heard from within the window a running copy is
+    /// heard in (two intervals).
+    pub fn any_running(&self, now: DateTime<Utc>) -> bool {
+        let window = self.interval() * 2;
+        self.seen.values().any(|s| now - s.last_seen <= window)
+    }
+
     /// The heartbeat interval: the longest gap seen between one copy's
     /// beats, and never less than [`DEFAULT_INTERVAL`], since the beats in
     /// between make short gaps (see there).
@@ -255,6 +273,32 @@ mod tests {
         }
     }
 
+    /// One of two copies says it is stopping: the duplicate ends at once,
+    /// and the other still counts as running.
+    #[test]
+    fn a_copy_that_says_it_is_stopping_ends_the_duplicate_at_once() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let mut i = Instances::default();
+        for n in 0..3 {
+            let at = t0 + Duration::seconds(60 * n);
+            i.beat(&hb("aaaa", 10), at);
+            i.beat(&hb("bbbb", 20), at + Duration::seconds(7));
+        }
+        let now = t0 + Duration::seconds(130);
+        assert!(i.duplicate(now).is_some());
+        assert!(i.leave(&hb("aaaa", 10)));
+        assert!(i.duplicate(now).is_none());
+        assert!(i.any_running(now), "bbbb still runs");
+        // Said twice, by a copy never heard from, or with no id: harmless.
+        assert!(!i.leave(&hb("aaaa", 10)));
+        assert!(!i.leave(&hb("cccc", 30)));
+        assert!(!i.leave(&PluginInstance::default()));
+        assert!(i.any_running(now));
+        // The last copy leaves too.
+        assert!(i.leave(&hb("bbbb", 20)));
+        assert!(!i.any_running(now));
+    }
+
     #[test]
     fn a_restart_is_not_a_duplicate() {
         let t0 = Utc::now() - Duration::minutes(3);
@@ -319,6 +363,7 @@ mod health_tests {
                 pid: Some(1),
                 ..Default::default()
             },
+            stopping: false,
         }
     }
 
@@ -348,6 +393,50 @@ mod health_tests {
         assert_eq!(h.problems[0].code, DUPLICATE_INSTANCE);
         assert!(
             alerts(&p, &BTreeMap::new(), now).contains_key("plugin_health:plugin.hue:connection")
+        );
+    }
+
+    /// One of the two says it is stopping: the plugin is well again at
+    /// once, and the alert goes.
+    #[test]
+    fn a_copy_saying_it_is_stopping_ends_the_failing_at_once() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.absorb(&heartbeat("aaaa", now - Duration::seconds(40)));
+        p.absorb(&heartbeat("bbbb", now - Duration::seconds(35)));
+        p.absorb(&heartbeat("aaaa", now - Duration::seconds(10)));
+        p.absorb(&heartbeat("bbbb", now - Duration::seconds(5)));
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Failing);
+        let Event::PluginHeartbeat {
+            timestamp,
+            plugin_id,
+            instance,
+            ..
+        } = heartbeat("aaaa", now)
+        else {
+            unreachable!()
+        };
+        let leaving = Event::PluginHeartbeat {
+            timestamp,
+            plugin_id,
+            version: None,
+            sdk_version: None,
+            uptime_secs: None,
+            device_count: None,
+            notices: vec![],
+            instance,
+            stopping: true,
+        };
+        assert!(p.absorb(&leaving), "health changed");
+        assert!(!p.absorb(&leaving), "said again, nothing changes");
+        let h = health("plugin.hue", &p, now);
+        assert!(
+            h.problems.iter().all(|x| x.code != DUPLICATE_INSTANCE),
+            "{:?}",
+            h.problems
+        );
+        assert!(
+            !alerts(&p, &BTreeMap::new(), now).contains_key("plugin_health:plugin.hue:connection")
         );
     }
 

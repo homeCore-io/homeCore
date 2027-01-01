@@ -507,6 +507,7 @@ pub(crate) mod tests {
                     device_count: None,
                     notices: vec![],
                     instance: Default::default(),
+                    stopping: false,
                 },
             ),
             // The app reloads plugin screens on these, and GET /plugins/ui
