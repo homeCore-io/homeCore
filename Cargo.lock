@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "hc-espresense"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "hc-thermostat"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2143,7 +2143,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "homecore"
-version = "0.3.28"
+version = "0.3.29"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
