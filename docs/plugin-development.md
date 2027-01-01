@@ -1301,11 +1301,16 @@ carries `containment_pending: true` until the plugin has started again and
     Links (`href`, `url(…)`) may point only inside the file (`#name`) or
     carry an embedded PNG or JPEG (`data:image/png;…`); nothing is loaded
     from anywhere else. Export "plain SVG" and convert text to paths.
-  - **Design for a 40 px tile.** The app shows the icon about 22 to 40 px
-    wide on a neutral rounded tile, light or dark. Keep it simple, fill the
-    canvas (leave little margin; the tile adds its own), and check it at
-    that size. Ship `icon_dark` when the usual one disappears on a dark
-    tile; it is used only beside `icon`.
+  - **Fill the canvas.** The icon is the first thing people look for, so
+    the app draws it large: about 34 to 55 px wide, on a rounded tile of 40
+    to 64 px that adds only a thin rim. Keep it simple, trim empty margins
+    from the file, and check it at that size.
+  - **One file sits on a white plate.** With `icon` alone the tile is white
+    with a hairline edge in every theme. Draw for white; a maker's mark
+    usually is already. The official plugins each ship one file.
+  - **`icon_dark` is for an icon drawn for both grounds.** With both files
+    the tile takes the theme's own color, with no plate: `icon` in a light
+    theme, `icon_dark` in a dark one. It is used only beside `icon`.
   - **A bad icon never stops anything.** The registry lists the version
     without it and the release run says why in a warning; homeCore installs
     the package without it and the install's answer says why (`warning`).
