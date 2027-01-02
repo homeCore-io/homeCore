@@ -1,0 +1,14 @@
+{
+  "host_api": 1,
+  "entry": "index.js",
+  "slots": [
+    {
+      "slot": "plugin.page",
+      "element": "hc-shelly-page"
+    },
+    {
+      "slot": "plugin.devices",
+      "element": "hc-shelly-devices"
+    }
+  ]
+}

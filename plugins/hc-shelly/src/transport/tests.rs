@@ -9,6 +9,7 @@ use tokio::{
 
 fn dimmer(transport: Transport) -> DeviceEntry {
     DeviceEntry {
+        expected_mac: None,
         id: "hall".into(),
         name: "Hall".into(),
         host: "127.0.0.1".into(),
@@ -23,7 +24,7 @@ fn response(request: &Value, step: usize) -> Value {
     let result = match step {
         0 => {
             assert_eq!(request["method"], "Shelly.GetDeviceInfo");
-            json!({"app":"DimmerG3","gen":3})
+            json!({"app":"DimmerG3","mac":"AB1122334455","gen":3})
         }
         1 => {
             assert_eq!(request["method"], "Light.Toggle");
@@ -156,7 +157,7 @@ async fn udp_ignores_unrelated_replies_and_malformed_json_and_keeps_timeout() {
     device.udp_port = Some(socket.local_addr().unwrap().port());
     let peer = tokio::spawn(async move {
         let mut buf = [0; 2048];
-        for step in 0..3 {
+        for step in [0, 0, 1, 2] {
             let (n, addr) = socket.recv_from(&mut buf).await.unwrap();
             let req: Value = serde_json::from_slice(&buf[..n]).unwrap();
             socket.send_to(b"{malformed json", addr).await.unwrap();
@@ -301,7 +302,7 @@ async fn rpc_401_reuses_nc_recovers_stale_nonce_and_rejects_bad_or_missing_passw
             1
         ));
         ws.send(Message::text(
-            json!({"id": req0_retry["id"], "result": {"app": "DimmerG3", "gen": 3}}).to_string(),
+            json!({"id": req0_retry["id"], "result": {"app": "DimmerG3", "mac":"AB1122334455","gen": 3}}).to_string(),
         ))
         .await
         .unwrap();
@@ -486,13 +487,14 @@ async fn rpc_non_401_error_includes_sanitized_message_safely() {
 async fn mqtt_subscribes_before_rpc_and_never_retains_commands() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker = Mqtt {
+        broker_host: "127.0.0.1".into(),
         broker_port: listener.local_addr().unwrap().port(),
         ..Default::default()
     };
     let peer = tokio::spawn(async move {
         let (mut stream, mut buf, _client_id, reply_topic) =
             accept_mqtt_and_subscribe(&listener).await;
-        for step in 0..3 {
+        for step in [0, 0, 1, 2] {
             let Packet::Publish(msg) = packet(&mut stream, &mut buf).await else {
                 panic!()
             };
@@ -524,6 +526,7 @@ async fn mqtt_handles_retained_and_live_online_and_ignores_malformed_events() {
     // Part 1: retained online=false must fail immediately (not skipped as retained).
     let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker1 = Mqtt {
+        broker_host: "127.0.0.1".into(),
         broker_port: listener1.local_addr().unwrap().port(),
         ..Default::default()
     };
@@ -550,6 +553,7 @@ async fn mqtt_handles_retained_and_live_online_and_ignores_malformed_events() {
     // live online=true triggers refresh; live online=false tears down session as offline.
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker2 = Mqtt {
+        broker_host: "127.0.0.1".into(),
         broker_port: listener2.local_addr().unwrap().port(),
         ..Default::default()
     };
@@ -648,4 +652,47 @@ fn authenticates_legacy_and_current_challenges_without_exposing_password() {
         assert!(!auth.to_string().contains("password"));
     }
     assert!(auth(&json!({}), "", 1).is_err());
+}
+
+#[tokio::test]
+async fn embedded_mqtt_routes_requests_and_replies_under_shelly() {
+    let (publisher, recorder) = plugin_sdk_rs::DevicePublisher::recording("plugin.shelly");
+    let (bus, _) = tokio::sync::broadcast::channel(8);
+    let broker = Mqtt {
+        embedded: Some(Embedded {
+            publisher,
+            bus: bus.clone(),
+        }),
+        ..Default::default()
+    };
+    let mut device = dimmer(Transport::Mqtt);
+    device.mqtt_topic = "shelly/test".into();
+    let task = tokio::spawn(async move { ShellyClient::connect(&device, &broker).await });
+    let request = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(request) = recorder.published_on("shelly/test/rpc").pop() {
+                break request;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let source = request["src"].as_str().unwrap();
+    assert!(source.starts_with("shelly/"));
+    for (topic, reply) in [
+        (
+            "shelly/other/rpc".to_owned(),
+            json!({"id":request["id"],"result":{}}),
+        ),
+        (format!("{source}/rpc"), response(&request, 0)),
+    ] {
+        bus.send(std::sync::Arc::new(rumqttc::Publish::new(
+            topic,
+            QoS::AtMostOnce,
+            reply.to_string(),
+        )))
+        .unwrap();
+    }
+    assert_eq!(task.await.unwrap().unwrap().mac, "ab1122334455");
 }

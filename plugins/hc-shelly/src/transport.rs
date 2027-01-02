@@ -22,12 +22,37 @@ pub enum Channel {
     },
 }
 
+type PacketBus = tokio::sync::broadcast::Sender<std::sync::Arc<rumqttc::Publish>>;
+#[derive(Clone)]
+pub struct Embedded {
+    pub publisher: plugin_sdk_rs::DevicePublisher,
+    pub bus: PacketBus,
+}
+
+pub enum MqttLink {
+    External(AsyncClient, Box<EventLoop>),
+    Core(
+        Box<plugin_sdk_rs::DevicePublisher>,
+        tokio::sync::broadcast::Receiver<std::sync::Arc<rumqttc::Publish>>,
+    ),
+}
+impl MqttLink {
+    async fn next(&mut self) -> Result<std::sync::Arc<rumqttc::Publish>> {
+        match self {
+            Self::Core(_, rx) => Ok(rx.recv().await?),
+            Self::External(_, events) => loop {
+                if let Event::Incoming(Packet::Publish(msg)) = events.poll().await? {
+                    return Ok(std::sync::Arc::new(msg));
+                }
+            },
+        }
+    }
+}
 pub enum Wire {
     Ws(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     Udp(UdpSocket),
     Mqtt {
-        client: AsyncClient,
-        events: Box<EventLoop>,
+        link: MqttLink,
         topic: String,
         reply: String,
         events_topic: String,
@@ -98,43 +123,47 @@ impl Channel {
                 Wire::Udp(socket)
             }
             Transport::Mqtt => {
-                let mut opts =
-                    MqttOptions::new(source, broker.broker_host.trim(), broker.broker_port);
-                if !broker.username.trim().is_empty() {
-                    opts.set_credentials(&broker.username, &broker.password);
-                }
-                let (client, mut events) = AsyncClient::new(opts, 8);
                 let reply = format!("{source}/rpc");
                 let events_topic = format!("{}/events/rpc", device.mqtt_topic);
                 let online_topic = format!("{}/online", device.mqtt_topic);
-                let filters = [reply.clone(), events_topic.clone(), online_topic.clone()];
-                client
-                    .subscribe_many(filters.map(|t| SubscribeFilter::new(t, QoS::AtMostOnce)))
-                    .await?;
-                loop {
-                    match events.poll().await? {
-                        Event::Incoming(Packet::SubAck(ack)) => {
-                            ensure!(
-                                ack.return_codes.len() == 3
-                                    && !ack
-                                        .return_codes
-                                        .contains(&rumqttc::SubscribeReasonCode::Failure),
-                                "broker rejected Shelly subscriptions"
-                            );
-                            break;
-                        }
-                        Event::Incoming(Packet::Publish(msg)) if msg.topic == online_topic => {
-                            ensure!(msg.payload.as_ref() != b"false", "Shelly offline");
-                            if !msg.retain && msg.payload.as_ref() == b"true" {
-                                pending_refresh = true;
-                            }
-                        }
-                        _ => {}
+                let link = if let Some(core) = &broker.embedded {
+                    MqttLink::Core(Box::new(core.publisher.clone()), core.bus.subscribe())
+                } else {
+                    let mut opts =
+                        MqttOptions::new(source, broker.broker_host.trim(), broker.broker_port);
+                    if !broker.username.trim().is_empty() {
+                        opts.set_credentials(&broker.username, &broker.password);
                     }
-                }
+                    let (client, mut events) = AsyncClient::new(opts, 8);
+                    let filters = [reply.clone(), events_topic.clone(), online_topic.clone()];
+                    client
+                        .subscribe_many(filters.map(|t| SubscribeFilter::new(t, QoS::AtMostOnce)))
+                        .await?;
+                    loop {
+                        match events.poll().await? {
+                            Event::Incoming(Packet::SubAck(ack)) => {
+                                ensure!(
+                                    ack.return_codes.len() == 3
+                                        && !ack
+                                            .return_codes
+                                            .contains(&rumqttc::SubscribeReasonCode::Failure),
+                                    "broker rejected Shelly subscriptions"
+                                );
+                                break;
+                            }
+                            Event::Incoming(Packet::Publish(msg)) if msg.topic == online_topic => {
+                                ensure!(msg.payload.as_ref() != b"false", "Shelly offline");
+                                if !msg.retain && msg.payload.as_ref() == b"true" {
+                                    pending_refresh = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    MqttLink::External(client, Box::new(events))
+                };
                 Wire::Mqtt {
-                    client,
-                    events: Box::new(events),
+                    link,
                     topic: format!("{}/rpc", device.mqtt_topic),
                     reply,
                     events_topic,
@@ -254,7 +283,20 @@ impl Wire {
             Self::Udp(socket) => {
                 socket.send(text.as_bytes()).await?;
             }
-            Self::Mqtt { client, topic, .. } => {
+            Self::Mqtt {
+                link: MqttLink::Core(publisher, _),
+                topic,
+                ..
+            } => {
+                publisher
+                    .publish_topic(topic, text.as_bytes(), false)
+                    .await?
+            }
+            Self::Mqtt {
+                link: MqttLink::External(client, _),
+                topic,
+                ..
+            } => {
                 client
                     .publish(topic.as_str(), QoS::AtMostOnce, false, text)
                     .await?
@@ -288,40 +330,45 @@ impl Wire {
                     }
                 }
                 Self::Mqtt {
-                    events,
+                    link,
                     reply,
                     events_topic,
                     online_topic,
                     ..
                 } => {
-                    if let Event::Incoming(Packet::Publish(msg)) = events.poll().await? {
-                        // Handle retained and live online status BEFORE skipping retained events.
-                        if msg.topic == *online_topic {
-                            ensure!(msg.payload.as_ref() != b"false", "Shelly offline");
-                            if !msg.retain && msg.payload.as_ref() == b"true" {
-                                return Ok(Incoming::Refresh);
-                            }
+                    let msg = link.next().await?;
+                    if msg.topic != *reply
+                        && msg.topic != *events_topic
+                        && msg.topic != *online_topic
+                    {
+                        continue;
+                    }
+                    // Handle retained and live online status BEFORE skipping retained events.
+                    if msg.topic == *online_topic {
+                        ensure!(msg.payload.as_ref() != b"false", "Shelly offline");
+                        if !msg.retain && msg.payload.as_ref() == b"true" {
+                            return Ok(Incoming::Refresh);
+                        }
+                        continue;
+                    }
+                    if msg.retain {
+                        continue;
+                    }
+                    let frame: Value = match serde_json::from_slice(&msg.payload) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            warn!(
+                                topic = %msg.topic,
+                                %error,
+                                "Ignoring malformed JSON MQTT payload from Shelly"
+                            );
                             continue;
                         }
-                        if msg.retain {
-                            continue;
-                        }
-                        let frame: Value = match serde_json::from_slice(&msg.payload) {
-                            Ok(frame) => frame,
-                            Err(error) => {
-                                warn!(
-                                    topic = %msg.topic,
-                                    %error,
-                                    "Ignoring malformed JSON MQTT payload from Shelly"
-                                );
-                                continue;
-                            }
-                        };
-                        if msg.topic == *reply
-                            || (msg.topic == *events_topic && frame.get("method").is_some())
-                        {
-                            return Ok(Incoming::Frame(frame));
-                        }
+                    };
+                    if msg.topic == *reply
+                        || (msg.topic == *events_topic && frame.get("method").is_some())
+                    {
+                        return Ok(Incoming::Frame(frame));
                     }
                 }
             }

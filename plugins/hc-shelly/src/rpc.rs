@@ -218,6 +218,7 @@ impl Http {
 }
 
 pub struct ShellyClient {
+    pub mac: String,
     channel: crate::transport::Channel,
     source: String,
     password: String,
@@ -231,7 +232,12 @@ impl ShellyClient {
         connect_timeout: Duration,
         rpc_timeout: Duration,
     ) -> Result<Self> {
-        let source = make_client_id();
+        let source =
+            if device.transport == crate::config::Transport::Mqtt && broker.embedded.is_some() {
+                format!("shelly/{}", make_client_id())
+            } else {
+                make_client_id()
+            };
         let channel = tokio::time::timeout(
             connect_timeout,
             crate::transport::Channel::connect(device, broker, &source, rpc_timeout),
@@ -239,11 +245,13 @@ impl ShellyClient {
         .await
         .context("device connection timed out")??;
         let mut client = Self {
+            mac: String::new(),
             channel,
             source,
             password: device.password.clone(),
             rpc_timeout,
         };
+        client.mac = device.expected_mac.clone().unwrap_or_default();
         client.verify_device().await?;
         Ok(client)
     }
@@ -266,6 +274,7 @@ impl ShellyClient {
     fn new(host: &str, password: &str) -> Result<Self> {
         let rpc_timeout = Duration::from_secs(5);
         Ok(Self {
+            mac: String::new(),
             channel: crate::transport::Channel::Http(Box::new(Http::new(
                 host,
                 password,
@@ -296,6 +305,25 @@ impl ShellyClient {
         let gen = info.get("gen").and_then(Value::as_u64);
         let app = info.get("app").and_then(Value::as_str);
         if gen == Some(3) && app == Some("DimmerG3") {
+            let mac = info["mac"]
+                .as_str()
+                .unwrap_or_default()
+                .replace([':', '-'], "")
+                .to_ascii_lowercase();
+            ensure!(
+                mac.len() == 12 && mac.bytes().all(|b| b.is_ascii_hexdigit()),
+                "missing or invalid Shelly MAC"
+            );
+            if !self.mac.is_empty() && self.mac != mac {
+                return Err(ShellyError::WrongModel {
+                    detail: format!(
+                        "device changed from {} to {mac}; restart to register the replacement",
+                        self.mac
+                    ),
+                }
+                .into());
+            }
+            self.mac = mac;
             return Ok(());
         }
         let detail = match (gen, app.and_then(sanitize_rpc_message)) {
@@ -312,6 +340,18 @@ impl ShellyClient {
     }
 
     pub async fn send_command(&mut self, (method, params): (&str, Value)) -> Result<()> {
+        // A stateless endpoint may now point at different hardware.
+        if !self.mac.is_empty()
+            && !matches!(
+                self.channel,
+                crate::transport::Channel::Rpc {
+                    wire: crate::transport::Wire::Ws(_),
+                    ..
+                }
+            )
+        {
+            self.verify_device().await?;
+        }
         self.call(method, params).await?;
         Ok(())
     }
@@ -352,7 +392,17 @@ fn command_params(object: &serde_json::Map<String, Value>) -> Result<Value> {
             (0.0..=100.0).contains(&brightness) && brightness.fract() == 0.0,
             "brightness_pct must be an integer from 0 to 100"
         );
-        params["brightness"] = json!(brightness as u8);
+        if brightness == 0.0 {
+            params["on"] = json!(false);
+        } else {
+            params["brightness"] = json!(brightness as u8);
+        }
+    }
+    if let Some(ms) = object.get("transition_ms") {
+        let ms = ms
+            .as_u64()
+            .context("transition_ms must be a nonnegative integer")?;
+        params["transition_duration"] = json!(ms as f64 / 1000.0);
     }
     ensure!(
         params.get("on").is_some() || params.get("brightness").is_some(),
@@ -391,6 +441,13 @@ mod tests {
     #[test]
     fn commands_validate_types_and_preserve_explicit_power() {
         assert_eq!(
+            command(&json!({"on":true,"brightness_pct":0,"transition_ms":1500}))
+                .unwrap()
+                .1,
+            json!({"id":0,"on":false,"transition_duration":1.5})
+        );
+        assert!(command(&json!({"on":true,"transition_ms":-1})).is_err());
+        assert_eq!(
             command(&json!({
                 "on": false,
                 "brightness_pct": 70,
@@ -402,7 +459,7 @@ mod tests {
         );
         assert_eq!(
             command(&json!({"brightness_pct": 0})).unwrap(),
-            ("Light.Set", json!({"id":0,"brightness":0}))
+            ("Light.Set", json!({"id":0,"on":false}))
         );
         assert_eq!(
             command(&json!({
@@ -484,7 +541,7 @@ mod tests {
         let app = Router::new()
             .route(
                 "/rpc/Shelly.GetDeviceInfo",
-                get(|| async { Json(json!({"gen":3,"app":"DimmerG3"})) }),
+                get(|| async { Json(json!({"mac":"AB1122334455","gen":3,"app":"DimmerG3"})) }),
             )
             .route(
                 "/rpc/Light.Set",

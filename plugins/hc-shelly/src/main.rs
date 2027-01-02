@@ -2,10 +2,10 @@ mod config;
 mod rpc;
 mod transport;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use config::Config;
 use plugin_sdk_rs::device_actions::{with_actions, Action as DeviceAction};
-use plugin_sdk_rs::mqtt_log_layer::{MqttLogHandle, MqttLogLayer};
+
 use plugin_sdk_rs::types::schema::{
     AttributeKind, AttributeSchema, BoolStates, DeviceSchema, StateLabel,
 };
@@ -21,8 +21,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Clone, Copy)]
 struct Timings {
@@ -49,24 +47,14 @@ impl Default for Timings {
 
 #[tokio::main]
 async fn main() {
-    let (mqtt_layer, mqtt_logs) = MqttLogLayer::new();
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "hc_shelly=info,plugin_sdk_rs=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .with(mqtt_layer)
-        .init();
-
     let config_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "config/config.toml".to_string());
 
-    if let Err(e) = run(&config_path, mqtt_logs).await {
+    if let Err(e) = run(&config_path).await {
         error!(
             config = %config_path,
-            error = %e,
+            error = %format_args!("{e:#}"),
             "Shelly plugin stopped"
         );
         std::process::exit(1);
@@ -80,8 +68,14 @@ fn snapshot_path(config_path: &str) -> PathBuf {
         .join(".published-device-ids.json")
 }
 
-async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
-    let cfg = Config::load(config_path)?;
+async fn run(config_path: &str) -> Result<()> {
+    let (_guard, level, mqtt_logs) = plugin_sdk_rs::logging::init_logging(
+        config_path,
+        "hc-shelly",
+        "hc_shelly=info,plugin_sdk_rs=info",
+        &Default::default(),
+    );
+    let mut cfg = Config::load(config_path)?;
 
     let client = PluginClient::connect(PluginConfig {
         broker_host: cfg.homecore.broker_host.clone(),
@@ -107,7 +101,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
             60, // heartbeat seconds
             Some(env!("CARGO_PKG_VERSION").to_string()),
             Some(config_path.to_string()),
-            None, // a LogLevelHandle, if you wire one up
+            Some(level),
         )
         .await?
         .with_capabilities(capabilities());
@@ -120,6 +114,31 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     let mgmt = mgmt.with_stop_handler(|| async {
         info!("Shelly plugin stopping");
     });
+
+    let mgmt = match plugin_sdk_rs::ui::find_dir(env!("CARGO_MANIFEST_DIR")) {
+        Some(dir) => mgmt.with_ui_dir(dir, env!("CARGO_PKG_VERSION")),
+        None => mgmt,
+    };
+    let embedded = cfg.shelly.mqtt.broker_host.is_empty()
+        && cfg
+            .shelly
+            .devices
+            .iter()
+            .any(|d| d.transport == config::Transport::Mqtt);
+    let mgmt = if embedded {
+        let (bus, _) = tokio::sync::broadcast::channel(256);
+        cfg.shelly.mqtt.embedded = Some(transport::Embedded {
+            publisher: publisher.clone(),
+            bus: bus.clone(),
+        });
+        mgmt.with_message_handler(move |topic, payload, retained| {
+            let mut msg = rumqttc::Publish::new(topic, rumqttc::QoS::AtMostOnce, payload);
+            msg.retain = retained;
+            let _ = bus.send(std::sync::Arc::new(msg));
+        })
+    } else {
+        mgmt
+    };
 
     let (tx, mut rx) = mpsc::channel::<(String, Value)>(64);
     let cb_dropped = dropped.clone();
@@ -142,7 +161,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
             .await
         {
             error!(
-                error = %e,
+                error = %format_args!("{e:#}"),
                 "homeCore MQTT event loop stopped"
             );
         }
@@ -164,32 +183,73 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     let mut live = HashSet::new();
     let schema = device_schema_json();
     let timings = Timings::default();
+    if embedded {
+        publisher.subscribe_topic("shelly/#").await?;
+    }
+    // Resolve each address independently. Never retire an unseen device
+    // while discovery is incomplete (it may simply be unplugged).
+    let count = cfg.shelly.devices.len();
+    let mut pending = tokio::task::JoinSet::new();
     for device in cfg.shelly.devices {
-        let id = match publisher.device_id(&device.id) {
-            Ok(id) => {
-                notices.clear(&format!("bad_device_id_{}", device.id));
-                id
-            }
-            Err(error) => {
-                notices.raise(
-                    PluginNotice::warning(
-                        format!("bad_device_id_{}", device.id),
-                        format!("{} is not published: {error}", device.name),
-                    )
-                    .with_remedy(
-                        "Give it an id of a-z, 0-9, _ and - in this plugin's configuration.",
-                    ),
-                );
+        pending.spawn(discover(
+            device,
+            cfg.shelly.mqtt.clone(),
+            notices.clone(),
+            timings,
+        ));
+    }
+    if count == 0 {
+        publisher.reconcile_devices(HashSet::new()).await?;
+    }
+    loop {
+        let device = tokio::select! {
+            cmd = rx.recv() => {
+                let Some((id, payload)) = cmd else { anyhow::bail!("homeCore connection task stopped") };
+                dispatch_command(&routes, &publisher, &dropped, &id, payload).await;
                 continue;
             }
+            found = pending.join_next(), if !pending.is_empty() => {
+                let Some(device) = found.expect("pending discovery")? else { continue };
+                device
+            }
         };
+        let id = publisher.device_id(
+            device
+                .expected_mac
+                .as_deref()
+                .context("missing verified MAC")?,
+        )?;
+        if !live.insert(id.clone()) {
+            notices.raise(
+                PluginNotice::error(
+                    format!("duplicate_{}", device.id),
+                    format!(
+                        "{} points to an already registered dimmer ({id}).",
+                        device.name
+                    ),
+                )
+                .with_remedy("Remove the duplicate row or correct the address."),
+            );
+            continue;
+        }
         publisher
-            .register_device_full(&id, &device.name, Some("light"), None, None)
+            .register_device_detailed(
+                &id,
+                &device.name,
+                Some("light"),
+                None,
+                None,
+                Some(
+                    &plugin_sdk_rs::DeviceHardware::new()
+                        .manufacturer("Shelly")
+                        .model("Dimmer Gen3"),
+                ),
+            )
             .await?;
         publisher.register_device_schema_json(&id, &schema).await?;
         publisher.subscribe_commands(&id).await?;
         publisher.publish_availability(&id, false).await?;
-        live.insert(id.clone());
+
         let (sender, commands) = mpsc::channel(16);
         routes.insert(id.clone(), sender);
         tokio::spawn(worker(
@@ -202,12 +262,51 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
             commands,
             timings,
         ));
+        if live.len() == count {
+            publisher.reconcile_devices(live.clone()).await?;
+        }
     }
-    publisher.reconcile_devices(live).await?;
-    while let Some((id, payload)) = rx.recv().await {
-        dispatch_command(&routes, &publisher, &dropped, &id, payload).await;
+}
+
+fn permanent(err: &anyhow::Error) -> bool {
+    matches!(
+        shelly_error(err),
+        Some(ShellyError::Auth(_) | ShellyError::WrongModel { .. })
+    )
+}
+
+async fn discover(
+    mut device: config::DeviceEntry,
+    broker: config::Mqtt,
+    notices: PluginNotices,
+    timings: Timings,
+) -> Option<config::DeviceEntry> {
+    let mut delay = timings.reconnect_delay;
+    loop {
+        let result = match connect_primary_with_status(&device, &broker, timings).await {
+            Err(e) if device.transport == config::Transport::Websocket && !permanent(&e) => {
+                connect_http_with_status(&device, &broker, timings).await
+            }
+            result => result,
+        };
+        match result {
+            Ok((client, _)) => {
+                device.expected_mac = Some(client.mac);
+                DeviceNotices::new(&notices, &device).set_healthy();
+                return Some(device);
+            }
+            Err(error) => {
+                DeviceNotices::new(&notices, &device).set_offline_error(&error);
+                if permanent(&error) {
+                    warn!(row=%device.id,"Discovery stopped until settings change: {error:#}");
+                    return None;
+                }
+                warn!(row=%device.id,?delay,"Discovery failed, retrying after delay: {error:#}");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(300));
+            }
+        }
     }
-    anyhow::bail!("homeCore connection task stopped")
 }
 
 async fn dispatch_command(
@@ -222,7 +321,7 @@ async fn dispatch_command(
         let result = CommandResult::failed("not_found", "This Shelly dimmer is not configured.")
             .for_command(&payload);
         if let Err(error) = publisher.publish_command_result(id, &result).await {
-            warn!(%id, %error, "Could not publish not_found command result");
+            warn!(%id, error=%format_args!("{error:#}"), "Could not publish not_found command result");
         }
         return;
     };
@@ -239,7 +338,7 @@ async fn dispatch_command(
                 CommandResult::failed("offline", "This Shelly dimmer worker is not running.")
                     .for_command(&payload);
             if let Err(error) = publisher.publish_command_result(id, &result).await {
-                warn!(%id, %error, "Could not publish worker-stopped command result");
+                warn!(%id, error=%format_args!("{error:#}"), "Could not publish worker-stopped command result");
             }
         }
     }
@@ -511,7 +610,7 @@ async fn discard_offline_command(
     )
     .for_command(cmd);
     if let Err(error) = publisher.publish_command_result(id, &result).await {
-        warn!(%id, %error, "Could not publish offline command result");
+        warn!(%id, error=%format_args!("{error:#}"), "Could not publish offline command result");
     }
 }
 
@@ -554,7 +653,9 @@ async fn worker(
     timings: Timings,
 ) {
     let device_notices = DeviceNotices::new(&notices, &device);
+    let mut delay = timings.reconnect_delay;
     loop {
+        let started = Instant::now();
         let result = serve(
             &id,
             &device,
@@ -569,12 +670,24 @@ async fn worker(
         if commands.is_closed() {
             return;
         }
-        if let Err(error) = result {
-            warn!(%id, %error, "Shelly unavailable, reconnecting");
-            device_notices.set_offline_error(&error);
-            let _ = publisher.publish_availability(&id, false).await;
+        let Err(error) = result else { return };
+        device_notices.set_offline_error(&error);
+        if let Err(e) = publisher.publish_availability(&id, false).await {
+            warn!(%id,"Could not report offline to homeCore: {e:#}");
         }
-        let sleep = tokio::time::sleep(timings.reconnect_delay);
+        if permanent(&error) {
+            warn!(%id,"Stopped until settings change: {error:#}");
+            while let Some(cmd) = commands.recv().await {
+                discard_offline_command(&publisher, &dropped, &id, &cmd).await;
+            }
+            return;
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            delay = timings.reconnect_delay;
+        }
+        warn!(%id,?delay,"Dimmer unavailable, retrying after delay: {error:#}");
+        let sleep = tokio::time::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(300));
         tokio::pin!(sleep);
         loop {
             tokio::select! {
@@ -584,6 +697,46 @@ async fn worker(
                     None => return,
                 }
             }
+        }
+    }
+}
+
+// Advance the snapshot only after homeCore accepts the publish. A broker
+// failure is independent of the dimmer's connectivity.
+async fn report(
+    publisher: &DevicePublisher,
+    id: &str,
+    last: &mut Option<Value>,
+    state: Value,
+    cmd: Option<&Value>,
+) {
+    let result = if let Some(prev) = last.as_ref() {
+        let patch: serde_json::Map<_, _> = state
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, v)| prev[*key] != **v)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if patch.is_empty() {
+            return;
+        }
+        let patch = Value::Object(patch);
+        match cmd {
+            Some(cmd) => {
+                publisher
+                    .publish_state_partial_for_command(id, &patch, cmd, publisher.plugin_id())
+                    .await
+            }
+            None => publisher.publish_state_partial(id, &patch).await,
+        }
+    } else {
+        publisher.publish_state(id, &state).await
+    };
+    match result {
+        Ok(()) => *last = Some(state),
+        Err(error) => {
+            warn!(%id,"homeCore publish failed, will retry on the next reading: {error:#}")
         }
     }
 }
@@ -601,23 +754,25 @@ async fn serve(
 ) -> Result<()> {
     use config::Transport;
 
-    let (mut client, initial_state, mut fallback) =
-        match connect_primary_with_status(device, broker, timings).await {
-            Ok((client, state)) => (client, state, false),
-            Err(error)
-                if device.transport == Transport::Websocket
-                    && !matches!(
-                        shelly_error(&error),
-                        Some(ShellyError::Auth(_) | ShellyError::WrongModel { .. })
-                    ) =>
-            {
-                warn!(%id, %error, "WebSocket unavailable, using HTTP until reconnect");
-                let (http_client, state) =
-                    connect_http_with_status(device, broker, timings).await?;
-                (http_client, state, true)
-            }
-            Err(error) => return Err(error),
-        };
+    let (mut client, initial_state, mut fallback) = match connect_primary_with_status(
+        device, broker, timings,
+    )
+    .await
+    {
+        Ok((client, state)) => (client, state, false),
+        Err(error)
+            if device.transport == Transport::Websocket
+                && !matches!(
+                    shelly_error(&error),
+                    Some(ShellyError::Auth(_) | ShellyError::WrongModel { .. })
+                ) =>
+        {
+            warn!(%id, error=%format_args!("{error:#}"), "WebSocket unavailable, using HTTP until reconnect");
+            let (http_client, state) = connect_http_with_status(device, broker, timings).await?;
+            (http_client, state, true)
+        }
+        Err(error) => return Err(error),
+    };
 
     // Never replay a toggle or write queued while disconnected.
     if drain_offline_commands(publisher, dropped, id, commands).await {
@@ -629,8 +784,11 @@ async fn serve(
     } else {
         device_notices.set_healthy();
     }
-    publisher.publish_state(id, &initial_state).await?;
-    publisher.publish_availability(id, true).await?;
+    let mut last = None;
+    report(publisher, id, &mut last, initial_state, None).await;
+    if let Err(e) = publisher.publish_availability(id, true).await {
+        warn!(%id,"Could not report online to homeCore: {e:#}");
+    }
 
     let now = Instant::now();
     let mut poll_deadline = now + timings.poll_interval;
@@ -689,13 +847,13 @@ async fn serve(
                         refresh_deadline = Instant::now() + timings.idle_refresh_interval;
                         state_epoch = state_epoch.wrapping_add(1);
                         info!(%id, "WebSocket restored");
-                        publisher.publish_state(id, &candidate_status).await?;
+                        report(publisher, id, &mut last, candidate_status, None).await;
                     }
                     Ok(Err(error)) => {
-                        warn!(%id, %error, "WebSocket reconnect probe failed; staying on HTTP");
+                        warn!(%id, error=%format_args!("{error:#}"), "WebSocket reconnect probe failed; staying on HTTP");
                     }
                     Err(error) => {
-                        warn!(%id, %error, "WebSocket reconnect probe task failed; staying on HTTP");
+                        warn!(%id, error=%format_args!("{error:#}"), "WebSocket reconnect probe task failed; staying on HTTP");
                     }
                 }
             }
@@ -715,7 +873,7 @@ async fn serve(
                                 Some(ShellyError::Auth(_) | ShellyError::WrongModel { .. })
                             ) =>
                     {
-                        warn!(%id, %error, "WebSocket refresh failed, switching to HTTP fallback");
+                        warn!(%id, error=%format_args!("{error:#}"), "WebSocket refresh failed, switching to HTTP fallback");
                         let (http_client, state) =
                             connect_http_with_status(device, broker, timings).await?;
                         client = http_client;
@@ -729,7 +887,7 @@ async fn serve(
                     Err(error) => return Err(error),
                 };
                 state_epoch = state_epoch.wrapping_add(1);
-                publisher.publish_state(id, &state).await?;
+                report(publisher, id, &mut last, state, None).await;
             }
             change = client.changed() => {
                 let state = match change {
@@ -746,7 +904,7 @@ async fn serve(
                                     Some(ShellyError::Auth(_) | ShellyError::WrongModel { .. })
                                 ) =>
                         {
-                            warn!(%id, %error, "WebSocket status readback failed, switching to HTTP fallback");
+                            warn!(%id, error=%format_args!("{error:#}"), "WebSocket status readback failed, switching to HTTP fallback");
                             let (http_client, state) =
                                 connect_http_with_status(device, broker, timings).await?;
                             client = http_client;
@@ -760,7 +918,7 @@ async fn serve(
                         Err(error) => return Err(error),
                     },
                     Err(error) if device.transport == Transport::Websocket && !fallback => {
-                        warn!(%id, %error, "WebSocket disconnected, switching to HTTP fallback");
+                        warn!(%id, error=%format_args!("{error:#}"), "WebSocket disconnected, switching to HTTP fallback");
                         let (http_client, state) =
                             connect_http_with_status(device, broker, timings).await?;
                         client = http_client;
@@ -774,18 +932,18 @@ async fn serve(
                     Err(error) => return Err(error),
                 };
                 state_epoch = state_epoch.wrapping_add(1);
-                publisher.publish_state(id, &state).await?;
+                report(publisher, id, &mut last, state, None).await;
             }
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
                 let parsed = match rpc::command(&cmd) {
                     Ok(command) => command,
                     Err(error) => {
-                        warn!(%id, %error, "Invalid dimmer command");
+                        warn!(%id, error=%format_args!("{error:#}"), "Invalid dimmer command");
                         let result = CommandResult::failed("invalid_params", error.to_string())
                             .for_command(&cmd);
                         if let Err(pub_err) = publisher.publish_command_result(id, &result).await {
-                            warn!(%id, error = %pub_err, "Could not publish invalid command result");
+                            warn!(%id, error = %format_args!("{pub_err:#}"), "Could not publish invalid command result");
                         }
                         continue;
                     }
@@ -794,13 +952,13 @@ async fn serve(
                 if let Err(error) = client.send_command(parsed).await {
                     match shelly_error(&error) {
                         Some(ShellyError::RpcRejected { .. }) => {
-                            warn!(%id, %error, "Shelly rejected dimmer command");
+                            warn!(%id, error=%format_args!("{error:#}"), "Shelly rejected dimmer command");
                             let result = CommandResult::failed("rejected", error.to_string())
                                 .for_command(&cmd);
                             if let Err(pub_err) =
                                 publisher.publish_command_result(id, &result).await
                             {
-                                warn!(%id, error = %pub_err, "Could not publish rejected command result");
+                                warn!(%id, error = %format_args!("{pub_err:#}"), "Could not publish rejected command result");
                             }
                             continue;
                         }
@@ -813,7 +971,7 @@ async fn serve(
                         _ => {
                             // Never retry an uncertain write; report failure to homeCore and,
                             // for WebSocket, immediately fall back to HTTP for subsequent traffic.
-                            warn!(%id, %error, "Command failed with uncertain outcome; not retrying");
+                            warn!(%id, error=%format_args!("{error:#}"), "Command failed with uncertain outcome; not retrying");
                             let result = CommandResult::failed(
                                 "unreachable",
                                 format!("Command failed with uncertain outcome and was not retried: {error}"),
@@ -832,7 +990,7 @@ async fn serve(
                                 poll_deadline = now + timings.poll_interval;
                                 probe_deadline = now + timings.ws_probe_interval;
                                 state_epoch = state_epoch.wrapping_add(1);
-                                publisher.publish_state(id, &state).await?;
+                                report(publisher, id, &mut last, state, None).await;
                                 continue;
                             }
                             return Err(error);
@@ -856,7 +1014,7 @@ async fn serve(
                                 Some(ShellyError::Auth(_) | ShellyError::WrongModel { .. })
                             ) =>
                     {
-                        warn!(%id, %error, "WebSocket readback failed after command, switching to HTTP fallback");
+                        warn!(%id, error=%format_args!("{error:#}"), "WebSocket readback failed after command, switching to HTTP fallback");
                         match connect_http_with_status(device, broker, timings).await {
                             Ok((http_client, state)) => {
                                 client = http_client;
@@ -889,9 +1047,10 @@ async fn serve(
                     }
                 };
                 state_epoch = state_epoch.wrapping_add(1);
-                publisher
-                    .publish_state_for_command(id, &state, &cmd, publisher.plugin_id())
-                    .await?;
+                report(publisher, id, &mut last, state, Some(&cmd)).await;
+                if let Err(error) = publisher.publish_command_result(id, &CommandResult::ok().for_command(&cmd)).await {
+                    warn!(%id,"Could not confirm command to homeCore: {error:#}");
+                }
             }
         }
     }
@@ -1056,6 +1215,7 @@ mod lifecycle_tests {
 
         fn device(&self, transport: config::Transport) -> config::DeviceEntry {
             config::DeviceEntry {
+                expected_mac: None,
                 id: "hall".into(),
                 name: "Hall dimmer".into(),
                 host: self.addr.clone(),
@@ -1119,7 +1279,7 @@ mod lifecycle_tests {
                     "Shelly.GetDeviceInfo" => (
                         "200 OK",
                         "",
-                        json!({"gen": st.gen, "app": st.app}).to_string(),
+                        json!({"mac":"AB1122334455","gen": st.gen, "app": st.app}).to_string(),
                     ),
                     "Light.GetStatus" => (
                         "200 OK",
@@ -1259,7 +1419,7 @@ mod lifecycle_tests {
                         } else {
                             match method {
                                 "Shelly.GetDeviceInfo" => {
-                                    json!({"id": id, "result": {"gen": st.gen, "app": st.app}})
+                                    json!({"id": id, "result": {"mac":"AB1122334455","gen": st.gen, "app": st.app}})
                                 }
                                 "Light.GetStatus" => {
                                     st.ws_get_status += 1;
@@ -1369,6 +1529,47 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn state_reports_are_deltas_and_ignore_repeated_readings() {
+        let (publisher, recorder) = DevicePublisher::recording("plugin.shelly");
+        let mut last = None;
+        for level in [35, 35, 70, 70] {
+            report(
+                &publisher,
+                "shelly.hall",
+                &mut last,
+                json!({"on":true,"brightness_pct":level}),
+                None,
+            )
+            .await;
+        }
+        let sent = recorder.take();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].topic().ends_with("/state"));
+        assert!(sent[1].topic().ends_with("/state/partial"));
+        assert_eq!(sent[1].json().unwrap(), json!({"brightness_pct":70}));
+    }
+
+    #[tokio::test]
+    async fn discovery_locks_identity_to_the_hardware() {
+        let dimmer = MockDimmer::start(MockState::default()).await;
+        let mut device = discover(
+            dimmer.device(config::Transport::Http),
+            config::Mqtt::default(),
+            PluginNotices::test_instance(),
+            fast_timings(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(device.expected_mac.as_deref(), Some("ab1122334455"));
+        device.expected_mac = Some("123456789abc".into());
+        let error = connect_primary_with_status(&device, &config::Mqtt::default(), fast_timings())
+            .await
+            .err()
+            .unwrap();
+        assert!(permanent(&error));
+    }
+
+    #[tokio::test]
     async fn command_provenance_unsolicited_separation_and_rejected_commands() {
         let dimmer = MockDimmer::start(MockState::default()).await;
         let (publisher, recorder) = DevicePublisher::recording("plugin.shelly");
@@ -1409,7 +1610,7 @@ mod lifecycle_tests {
 
         let cmd_state = log
             .wait_next(|s| {
-                s.topic() == "homecore/devices/shelly/hall/state"
+                s.topic() == "homecore/devices/shelly/hall/state/partial"
                     && s.json()
                         .is_some_and(|v| v["on"] == true && v["brightness_pct"] == 75)
             })
@@ -1420,6 +1621,16 @@ mod lifecycle_tests {
         assert_eq!(cmd_state["_hc"]["change"]["source"], "rule");
         assert_eq!(cmd_state["_hc"]["change"]["actor_id"], "rule-7");
 
+        cmd_tx
+            .send(json!({"on":true,"_hc":{"command_id":"noop"}}))
+            .await
+            .unwrap();
+        log.wait_next(|s| {
+            s.topic().ends_with("/cmd/result")
+                && s.json()
+                    .is_some_and(|v| v["ok"] == true && v["command_id"] == "noop")
+        })
+        .await;
         // Trigger physical change over WS -> unsolicited state must NOT inherit command provenance.
         {
             let mut st = dimmer.state.lock().unwrap();
@@ -1429,7 +1640,7 @@ mod lifecycle_tests {
         dimmer.push_ws(r#"{"method":"NotifyStatus","params":{"light:0":{"output":false}}}"#);
         let unsolicited = log
             .wait_next(|s| {
-                s.topic() == "homecore/devices/shelly/hall/state"
+                s.topic() == "homecore/devices/shelly/hall/state/partial"
                     && s.json().is_some_and(|v| v["on"] == false)
             })
             .await
@@ -1478,7 +1689,7 @@ mod lifecycle_tests {
         // Follow-up command still works on the same healthy session (no offline emitted).
         cmd_tx.send(json!({"on": true})).await.unwrap();
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["on"] == true)
         })
         .await;
@@ -1508,6 +1719,7 @@ mod lifecycle_tests {
         let dropped = DroppedCommands::test_instance();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let dev = config::DeviceEntry {
+            expected_mac: None,
             id: "hall".into(),
             name: "Hall dimmer".into(),
             host: addr.to_string(),
@@ -1680,7 +1892,7 @@ mod lifecycle_tests {
 
         cmd_tx.send(json!({"brightness_pct": 40})).await.unwrap();
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["brightness_pct"] == 40)
         })
         .await;
@@ -1735,7 +1947,7 @@ mod lifecycle_tests {
         .await;
         cmd_tx.send(json!({"on": true})).await.unwrap();
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["on"] == true)
         })
         .await;
@@ -1801,7 +2013,7 @@ mod lifecycle_tests {
         // Follow-up HTTP command succeeds; uncertain toggle was NEVER sent over HTTP.
         cmd_tx2.send(json!({"brightness_pct": 80})).await.unwrap();
         log2.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["brightness_pct"] == 80)
         })
         .await;
@@ -1888,7 +2100,7 @@ mod lifecycle_tests {
         let started_cmd = Instant::now();
         cmd_tx.send(json!({"brightness_pct": 55})).await.unwrap();
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["brightness_pct"] == 55)
         })
         .await;
@@ -1945,9 +2157,8 @@ mod lifecycle_tests {
             .await
             .unwrap();
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
-                && s.json()
-                    .is_some_and(|v| v["on"] == true && v["brightness_pct"] == 85)
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
+                && s.json().is_some_and(|v| v["brightness_pct"] == 85)
         })
         .await;
 
@@ -1960,7 +2171,7 @@ mod lifecycle_tests {
         timeout(
             Duration::from_millis(750),
             log.wait_next(|s| {
-                s.topic() == "homecore/devices/shelly/hall/state"
+                s.topic() == "homecore/devices/shelly/hall/state/partial"
                     && s.json().is_some_and(|v| v["brightness_pct"] == 87)
             }),
         )
@@ -1974,7 +2185,7 @@ mod lifecycle_tests {
             .expect("second recheck started");
         cmd_tx.send(json!({"brightness_pct": 89})).await.unwrap();
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["brightness_pct"] == 89)
         })
         .await;
@@ -1996,7 +2207,7 @@ mod lifecycle_tests {
 
         // Verify stale state (on: false, brightness_pct: 20) was NEVER published after the HTTP command!
         for item in &log.items {
-            if item.topic() == "homecore/devices/shelly/hall/state" {
+            if item.topic() == "homecore/devices/shelly/hall/state/partial" {
                 let v = item.json().unwrap();
                 assert!(
                     !(v["on"] == false && v["brightness_pct"] == 20),
@@ -2013,7 +2224,7 @@ mod lifecycle_tests {
         dimmer.state.lock().unwrap().brightness = 90;
         dimmer.push_ws(r#"{"method":"NotifyStatus","params":{"light:0":{"brightness":90}}}"#);
         log.wait_next(|s| {
-            s.topic() == "homecore/devices/shelly/hall/state"
+            s.topic() == "homecore/devices/shelly/hall/state/partial"
                 && s.json().is_some_and(|v| v["brightness_pct"] == 90)
         })
         .await;
@@ -2058,6 +2269,27 @@ mod lifecycle_tests {
         })
         .await;
 
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(dimmer.state.lock().unwrap().ws_connects, 1);
+        drop(cmd_tx);
+        handle.await.unwrap();
+        let restart = || {
+            let (tx, rx) = mpsc::channel(16);
+            let (publisher, _recorder) = DevicePublisher::recording("plugin.shelly");
+            let mut device = dimmer.device(config::Transport::Websocket);
+            device.password = "super-secret-device-pw".into();
+            let task = tokio::spawn(worker(
+                "shelly.hall".into(),
+                device,
+                config::Mqtt::default(),
+                publisher,
+                notices.clone(),
+                DroppedCommands::test_instance(),
+                rx,
+                fast_timings(),
+            ));
+            (tx, task)
+        };
         // 2. Switch to auth failure -> replaces wrong_model notice with auth_failed, never leaks password.
         {
             let mut st = dimmer.state.lock().unwrap();
@@ -2065,6 +2297,7 @@ mod lifecycle_tests {
             st.app = "DimmerG3".into();
             st.reject_auth = true;
         }
+        let (cmd_tx, handle) = restart();
         wait_for_notice(&notices, |ns| {
             ns.iter()
                 .any(|n| n.code == "shelly_auth_failed_hall" && n.remedy.is_some())
@@ -2078,7 +2311,10 @@ mod lifecycle_tests {
         );
 
         // 3. Fix auth -> clears all notices.
+        drop(cmd_tx);
+        handle.await.unwrap();
         dimmer.state.lock().unwrap().reject_auth = false;
+        let (cmd_tx, handle) = restart();
         wait_for_notice(&notices, |ns| ns.is_empty()).await;
 
         drop(cmd_tx);

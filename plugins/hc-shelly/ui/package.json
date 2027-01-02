@@ -1,0 +1,10 @@
+{
+	"name": "hc-shelly-ui",
+	"private": true,
+	"version": "0.0.0",
+	"description": "The Shelly plugin's own screens: its page (Overview and Devices), as plain custom elements — no framework, no build tools.",
+	"type": "module",
+	"scripts": {
+		"build": "node build.mjs"
+	}
+}

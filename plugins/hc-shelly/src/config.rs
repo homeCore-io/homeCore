@@ -38,16 +38,13 @@ pub fn config_descriptor() -> serde_json::Value {
                             Field::text("mqtt_topic").label("MQTT topic prefix"),
                         ])
                         .help(
-                            "The id identifies the device to homeCore forever \
-                             (`shelly.<id>`; a-z, 0-9, _ and -) — rules and \
-                             history are keyed to it, so renaming the row is safe \
-                             but changing its id orphans both.",
+                            "Use a unique row ID. The dimmer’s MAC identifies its rules and history. For homeCore MQTT use a prefix such as shelly/hall.",
                         ),
                 ),
         )
         .section(
             Section::new("mqtt", "Shelly MQTT broker")
-                .field(Field::host("shelly.mqtt.broker_host").label("Broker host"))
+                .field(Field::host("shelly.mqtt.broker_host").label("External broker host (blank for homeCore)"))
                 .field(Field::port("shelly.mqtt.broker_port").label("Broker port"))
                 .field(Field::text("shelly.mqtt.username").label("Username"))
                 .field(Field::secret("shelly.mqtt.password").label("Password")),
@@ -161,6 +158,8 @@ pub struct ShellySection {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct Mqtt {
+    #[serde(skip)]
+    pub embedded: Option<crate::transport::Embedded>,
     pub broker_host: String,
     pub broker_port: u16,
     pub username: String,
@@ -169,7 +168,8 @@ pub struct Mqtt {
 impl Default for Mqtt {
     fn default() -> Self {
         Self {
-            broker_host: default_broker_host(),
+            embedded: None,
+            broker_host: String::new(),
             broker_port: default_broker_port(),
             username: String::new(),
             password: String::new(),
@@ -202,6 +202,8 @@ pub enum Transport {
 #[derive(Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeviceEntry {
+    #[serde(skip)]
+    pub expected_mac: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -252,14 +254,13 @@ impl Config {
             "homecore.plugin_id must not be blank"
         );
         anyhow::ensure!(
-            !self.shelly.mqtt.broker_host.trim().is_empty()
-                && !self
-                    .shelly
-                    .mqtt
-                    .broker_host
-                    .chars()
-                    .any(char::is_whitespace),
-            "shelly.mqtt.broker_host must be a non-blank host without whitespace"
+            !self
+                .shelly
+                .mqtt
+                .broker_host
+                .chars()
+                .any(char::is_whitespace),
+            "shelly.mqtt.broker_host cannot contain whitespace"
         );
         anyhow::ensure!(
             self.shelly.mqtt.broker_port > 0,
@@ -270,9 +271,15 @@ impl Config {
             "shelly.mqtt.password requires a non-blank shelly.mqtt.username"
         );
 
+        anyhow::ensure!(
+            !self.shelly.mqtt.broker_host.is_empty()
+                || (self.shelly.mqtt.username.is_empty() && self.shelly.mqtt.password.is_empty()),
+            "Specify an external broker for separate MQTT credentials"
+        );
         let mut ids = std::collections::HashSet::new();
         let mut mqtt_topics = std::collections::HashSet::new();
         for d in &self.shelly.devices {
+            anyhow::ensure!(!d.id.trim().is_empty(), "row id cannot be empty");
             anyhow::ensure!(ids.insert(&d.id), "duplicate device id {}", d.id);
             anyhow::ensure!(
                 !d.name.trim().is_empty(),
@@ -281,6 +288,11 @@ impl Config {
             );
             match d.transport {
                 Transport::Mqtt => {
+                    anyhow::ensure!(
+                        !self.shelly.mqtt.broker_host.is_empty()
+                            || d.mqtt_topic.starts_with("shelly/"),
+                        "homeCore MQTT requires a shelly/ topic prefix"
+                    );
                     anyhow::ensure!(
                         !d.mqtt_topic.trim().is_empty()
                             && d.mqtt_topic == d.mqtt_topic.trim()
@@ -425,7 +437,7 @@ mod tests {
             cfg.shelly.devices[0].mqtt_topic = invalid.into();
             assert!(cfg.validate().is_err(), "accepted {invalid:?}");
         }
-        cfg.shelly.devices[0].mqtt_topic = "lights/hall".into();
+        cfg.shelly.devices[0].mqtt_topic = "shelly/hall".into();
         cfg.shelly.devices[0].host.clear();
         cfg.validate().unwrap();
     }
@@ -468,16 +480,14 @@ password = "device-super-secret-password"
     }
 
     #[test]
-    fn the_examples_ids_make_device_ids() {
-        let cfg: Config = toml::from_str(include_str!("../config/config.toml.example"))
-            .expect("the example is a valid config");
-        assert!(!cfg.shelly.devices.is_empty());
-        let publisher = plugin_sdk_rs::DevicePublisher::test_instance(&cfg.homecore.plugin_id);
-        for d in &cfg.shelly.devices {
-            let id = publisher.device_id(&d.id).expect("a valid local id");
-            assert_eq!(id, format!("shelly.{}", d.id));
-        }
-        assert!(publisher.device_id("Light 1").is_err());
-        assert!(publisher.device_id("other.light_1").is_err());
+    fn embedded_mqtt_stays_in_its_declared_topic_branch() {
+        let mut cfg: Config =
+            toml::from_str(include_str!("../config/config.toml.example")).unwrap();
+        cfg.validate().unwrap();
+        cfg.shelly.devices[0].transport = Transport::Mqtt;
+        cfg.shelly.devices[0].mqtt_topic = "other/hall".into();
+        assert!(cfg.validate().is_err());
+        cfg.shelly.devices[0].mqtt_topic = "shelly/hall".into();
+        cfg.validate().unwrap();
     }
 }
