@@ -155,7 +155,24 @@ fn kept_name_ok(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// The time in a kept backup's name (`…-20270101T030000Z.zip`), which sorts
+/// as text.
+fn kept_stamp(name: &str) -> Option<&str> {
+    let (_, stamp) = name.strip_suffix(".zip")?.rsplit_once('-')?;
+    let shape = |(i, c): (usize, char)| match i {
+        8 => c == 'T',
+        15 => c == 'Z',
+        _ => c.is_ascii_digit(),
+    };
+    (stamp.len() == 16 && stamp.chars().enumerate().all(shape)).then_some(stamp)
+}
+
 /// The kept backups, newest first: (name, bytes, modified).
+///
+/// By the time in the name, which a copied folder keeps, else by the file's.
+/// They were sorted by the whole name, so one called `…-before-plugin-folders-…`
+/// came before every `…-2027…` and was "the newest" for good: see
+/// [`until_next`] for what that did to the schedule.
 fn kept_list(dir: &Path) -> Vec<(String, u64, chrono::DateTime<Utc>)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -172,9 +189,36 @@ fn kept_list(dir: &Path) -> Vec<(String, u64, chrono::DateTime<Utc>)> {
             Some((name, md.len(), at))
         })
         .collect();
-    // The name carries the time, so it sorts as well as the clock does.
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_cached_key(|(name, _, at)| {
+        let made = kept_stamp(name)
+            .map_or_else(|| at.format("%Y%m%dT%H%M%SZ").to_string(), str::to_string);
+        std::cmp::Reverse((made, name.clone()))
+    });
     out
+}
+
+/// How long until the next scheduled backup, `every` after the newest kept.
+///
+/// The newest was taken to be the first of the list, which for a house whose
+/// plugins had been moved to folders of their own was always the backup made
+/// before that move. A day after the move the next backup was due at once,
+/// and again as soon as it was made: homeCore made backups back to back for
+/// as long as it ran, each pushing out an older one, until all that were kept
+/// were minutes old.
+///
+/// One from the future (made while the clock was wrong) says nothing about
+/// when the last one was made; counting from it, none was made until then.
+fn until_next(
+    kept: &[(String, u64, chrono::DateTime<Utc>)],
+    every: chrono::Duration,
+    now: chrono::DateTime<Utc>,
+) -> std::time::Duration {
+    kept.iter()
+        .map(|(_, _, at)| *at)
+        .filter(|at| *at <= now)
+        .max()
+        .and_then(|at| (at + every - now).to_std().ok())
+        .unwrap_or_default()
 }
 
 /// Put what is kept in memory on disk first, so a backup has the house as it
@@ -231,9 +275,11 @@ fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String,
     std::fs::create_dir_all(&kept.dir)?;
     let name = format!("{KEPT_PREFIX}{}.zip", Utc::now().format("%Y%m%dT%H%M%SZ"));
     let bytes = write_backup_file(paths, &kept.dir.join(&name))?;
+    // The one just made is never the one to go, whatever the clock says.
     for (old, _, _) in kept_list(&kept.dir)
         .into_iter()
-        .skip(kept.keep.max(1) as usize)
+        .filter(|(other, _, _)| *other != name)
+        .skip(kept.keep.max(1) as usize - 1)
     {
         if let Err(e) = std::fs::remove_file(kept.dir.join(&old)) {
             warn!(
@@ -263,16 +309,20 @@ pub fn spawn_schedule(state: AppState) {
     tokio::spawn(async move {
         let every = chrono::Duration::hours(i64::from(kept.every_hours));
         loop {
-            let newest = {
-                let dir = kept.dir.clone();
-                tokio::task::spawn_blocking(move || kept_list(&dir).first().map(|k| k.2))
-                    .await
-                    .ok()
-                    .flatten()
+            let dir = kept.dir.clone();
+            let wait = match tokio::task::spawn_blocking(move || kept_list(&dir)).await {
+                Ok(list) => until_next(&list, every, Utc::now()),
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "Looking for the latest backup in {} failed: its task panicked ({e}). \
+                         Making the next one in {} hours",
+                        kept.dir.display(),
+                        kept.every_hours
+                    );
+                    every.to_std().unwrap_or_default()
+                }
             };
-            let wait = newest
-                .map(|at| (at + every - Utc::now()).to_std().unwrap_or_default())
-                .unwrap_or_default();
             tokio::time::sleep(wait).await;
             flush_for_backup(&store).await;
             let (p, k) = (paths.clone(), kept.clone());
@@ -295,6 +345,9 @@ pub fn spawn_schedule(state: AppState) {
                     .with_target("system", "backup");
                     e.detail = json!({ "filename": name, "bytes": bytes, "scheduled": true });
                     audit::emit(&state, e).await;
+                    // Whatever the files and the clock say: never one straight
+                    // after another.
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 }
                 Ok(Err(e)) => {
                     warn!(
@@ -3199,6 +3252,80 @@ mod tests {
         assert_eq!(mode(&dst_store.path_for("plugin.hue")), 0o600);
         assert_eq!(mode(&glue), 0o640);
         assert_eq!(fs::read(&glue).unwrap(), b"# glue\n");
+    }
+
+    /// The backup made once before plugins got folders of their own sorts after
+    /// every dated name, so it was "the newest" for good. A day later each
+    /// scheduled backup was due the moment the last was done, and the backups of
+    /// the days before were pushed out by ones minutes old.
+    #[test]
+    fn a_backup_made_before_a_change_does_not_hold_up_the_schedule() {
+        let tmp = tempdir().unwrap();
+        let paths = make_paths(tmp.path(), Vec::new());
+        let dir = tmp.path().join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, age_hours: u64| {
+            let path = dir.join(name);
+            fs::write(&path, b"old").unwrap();
+            let at =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(age_hours * 3600);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let before = "homecore-backup-before-plugin-folders-20200104T000000Z.zip";
+        put("homecore-backup-20200103T000000Z.zip", 72);
+        put(before, 48);
+        put("homecore-backup-20200105T000000Z.zip", 24);
+        let kept = KeptBackups {
+            dir: dir.clone(),
+            every_hours: 24,
+            keep: 3,
+        };
+        let (name, _) = make_kept(&paths, &kept).unwrap();
+
+        let list = kept_list(&dir);
+        let names: Vec<&str> = list.iter().map(|k| k.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [&name, "homecore-backup-20200105T000000Z.zip", before],
+            "newest first by when each was made, and the oldest gone"
+        );
+        let every = chrono::Duration::hours(24);
+        let wait = until_next(&list, every, Utc::now());
+        assert!(wait > std::time::Duration::from_secs(23 * 3600), "{wait:?}");
+    }
+
+    /// A backup made while the clock was years ahead held off every later one
+    /// until then; and one made while it was behind was the oldest, and was
+    /// removed the moment it was made.
+    #[test]
+    fn a_wrong_clock_neither_stops_the_schedule_nor_costs_the_new_backup() {
+        let now = Utc::now();
+        let every = chrono::Duration::hours(24);
+        let hour = chrono::Duration::hours(1);
+        let kept = |ats: &[chrono::DateTime<Utc>]| -> Vec<_> {
+            ats.iter().map(|at| (String::new(), 0, *at)).collect()
+        };
+        let far = now + chrono::Duration::days(3650);
+        let wait = until_next(&kept(&[far, now - hour]), every, now);
+        assert_eq!(wait, std::time::Duration::from_secs(23 * 3600));
+        assert!(until_next(&kept(&[far]), every, now).is_zero());
+
+        let tmp = tempdir().unwrap();
+        let paths = make_paths(tmp.path(), Vec::new());
+        let dir = tmp.path().join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        for day in ["99990101T000000Z", "99990102T000000Z"] {
+            fs::write(dir.join(format!("homecore-backup-{day}.zip")), b"old").unwrap();
+        }
+        let kept = KeptBackups {
+            dir: dir.clone(),
+            every_hours: 24,
+            keep: 2,
+        };
+        let (name, _) = make_kept(&paths, &kept).unwrap();
+        assert!(dir.join(name).exists());
+        assert_eq!(kept_list(&dir).len(), 2);
     }
 
     /// Every backup snapshotted the history to the same file. Two at once
