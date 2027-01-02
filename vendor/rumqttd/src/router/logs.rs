@@ -1,4 +1,5 @@
 use super::Ack;
+use bytes::{Bytes, BytesMut};
 use slab::Slab;
 use tracing::{info, trace};
 
@@ -36,12 +37,48 @@ impl From<PubWithProp> for PublishData {
 
 // TODO: remove this from here
 impl Storage for PublishData {
-    // TODO: calculate size of publish properties as well!
+    // homeCore: what the message costs in memory, not only its text. Most
+    // messages are a few hundred bytes, as much as this struct itself.
     fn size(&self) -> usize {
         let publish = &self.publish;
-        4 + publish.topic.len() + publish.payload.len()
+        std::mem::size_of::<Self>()
+            + publish.topic.len()
+            + publish.payload.len()
+            + self.properties.as_ref().map_or(0, properties_size)
     }
 }
+
+fn properties_size(p: &PublishProperties) -> usize {
+    p.response_topic.as_ref().map_or(0, String::len)
+        + p.correlation_data.as_ref().map_or(0, |d| d.len())
+        + p.content_type.as_ref().map_or(0, String::len)
+        + p.user_properties
+            .iter()
+            .map(|(k, v)| std::mem::size_of::<(String, String)>() + k.len() + v.len())
+            .sum::<usize>()
+}
+
+/// homeCore: a copy of the message in memory of its own. A message as read is
+/// a slice of its connection's read buffer (10 KB or more) and keeps all of
+/// it allocated, so a short command kept in a log would keep every message
+/// that arrived around it too, uncounted by the log's limit.
+pub(crate) fn own_memory(publish: &mut Publish, properties: &mut Option<PublishProperties>) {
+    let mut bytes = BytesMut::with_capacity(publish.topic.len() + publish.payload.len());
+    bytes.extend_from_slice(&publish.topic);
+    bytes.extend_from_slice(&publish.payload);
+    let mut bytes = bytes.freeze();
+    publish.topic = bytes.split_to(publish.topic.len());
+    publish.payload = bytes;
+    if let Some(data) = properties.as_mut().and_then(|p| p.correlation_data.as_mut()) {
+        *data = Bytes::copy_from_slice(data);
+    }
+}
+
+/// homeCore: topics whose filters are remembered at once. Some topics are
+/// used once (a command's own `…/commands/<id>/events`), so past this many
+/// the memory starts over; a forgotten topic is matched again on its next
+/// message.
+const MAX_REMEMBERED_TOPICS: usize = 20_000;
 
 /// Stores 'device' data and 'actions' data in native commitlog
 /// organized by subscription filter. Device data is replicated
@@ -136,6 +173,9 @@ impl DataLog {
                     .collect();
 
                 if !v.is_empty() {
+                    if self.publish_filters.len() >= MAX_REMEMBERED_TOPICS {
+                        self.publish_filters.clear();
+                    }
                     self.publish_filters.insert(topic.to_owned(), v.clone());
                 }
 

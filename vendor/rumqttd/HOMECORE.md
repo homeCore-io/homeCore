@@ -43,11 +43,29 @@ subscribe to. homeCore needs that to keep one plugin off another's devices
 With no authorizer set, rumqttd behaves as published. Tests:
 `crates/hc-broker/tests/topic_checks.rs`.
 
+## The third change: what the logs keep (homeCore 0.3.30)
+
+rumqttd keeps every message in a log per matching subscription filter until
+that log is full, delivered or not. The limit is `RouterConfig`'s, set in
+`crates/hc-broker/src/lib.rs`; for it to mean memory:
+
+- `src/router/logs.rs`: `PublishData::size` counts the whole entry, not only
+  topic and payload (a few hundred bytes more for each message).
+- `own_memory`, called from both append functions in `src/router/routing.rs`:
+  a message is copied out of its connection's read buffer before it is kept
+  (logs and retained messages). As a slice it kept the whole buffer, 10 KB or
+  more, allocated for as long as it stayed.
+- `publish_filters`, which remembers every topic ever published, starts over
+  at 20,000 topics.
+
+Test: `crates/hc-broker/tests/bounded_memory.rs`.
+
 ## Dropping it
 
 Remove this directory and the `[patch.crates-io]` entry once a rumqttd release
 sets `TCP_NODELAY` on accepted connections (or offers a setting for it) and
-offers per-message authorization; until then both stay. The
+offers per-message authorization; until then both stay. The third change is
+needed for as long as rumqttd keeps its logs this way. The
 upstream change is drafted (not yet posted) in the workspace's
 `claude-notes/plans/rumqttd-nodelay-pr.md`.
 Nothing else here differs from the published crate (`LICENSE` and this file

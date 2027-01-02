@@ -21,7 +21,7 @@ use tracing::{debug, error, info, trace, warn};
 use super::alertlog::{Alert, AlertLog};
 use super::graveyard::Graveyard;
 use super::iobufs::{Incoming, Outgoing};
-use super::logs::{AckLog, DataLog};
+use super::logs::{own_memory, AckLog, DataLog};
 use super::scheduler::{ScheduleReason, Scheduler};
 use super::shared_subs::SharedGroup;
 use super::{
@@ -1316,6 +1316,10 @@ fn append_to_commitlog(
         }
     }
 
+    // homeCore: kept from here on, so without the read buffer it came in.
+    own_memory(&mut publish, &mut properties);
+    let topic = std::str::from_utf8(&publish.topic)?;
+
     if publish.payload.is_empty() {
         datalog.remove_from_retained_publishes(topic.to_owned());
     } else if publish.retain {
@@ -1358,7 +1362,7 @@ fn append_to_commitlog(
 
 fn append_will_message(
     mut publish: Publish,
-    properties: Option<PublishProperties>,
+    mut properties: Option<PublishProperties>,
     datalog: &mut DataLog,
     notifications: &mut VecDeque<(ConnectionId, DataRequest)>,
     #[cfg(feature = "validate-tenant-prefix")] tenant_prefix: Option<String>,
@@ -1386,6 +1390,10 @@ fn append_will_message(
             ));
         }
     }
+
+    // homeCore: kept from here on, so without the read buffer it came in.
+    own_memory(&mut publish, &mut properties);
+    let topic = std::str::from_utf8(&publish.topic)?;
 
     if publish.payload.is_empty() {
         datalog.remove_from_retained_publishes(topic.to_owned());

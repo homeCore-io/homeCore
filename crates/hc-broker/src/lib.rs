@@ -244,6 +244,21 @@ impl Default for BrokerConfig {
     }
 }
 
+/// What the broker keeps of messages already published, for each topic filter
+/// somebody has subscribed to: `LOG_SEGMENTS` pieces of this many bytes, the
+/// oldest dropped first.
+///
+/// Every message is added to the log of each filter it matches and stays there
+/// until the log is full, delivered or not, so a full log per busy filter
+/// (`homecore/#`, a device bridge's own branch) is memory homeCore holds for
+/// good: 8 MB each. It was 1 GB each until 0.3.30, and a house's memory grew
+/// with every message for days.
+///
+/// It is also how far a subscriber may fall behind before it loses the oldest
+/// messages: thousands of device reports, or 32 messages of the largest size.
+const LOG_SEGMENT_BYTES: usize = 1024 * 1024;
+const LOG_SEGMENTS: usize = 8;
+
 /// Owns the embedded `rumqttd` broker.
 pub struct Broker {
     config: BrokerConfig,
@@ -265,8 +280,8 @@ impl Broker {
             // given (rumqttd drops the rest), so it is sized for a house, not
             // a batch: core's own client subscribes at QoS 0 for this.
             max_outgoing_packet_count: 100_000,
-            max_segment_size: 104_857_600,
-            max_segment_count: 10,
+            max_segment_size: LOG_SEGMENT_BYTES,
+            max_segment_count: LOG_SEGMENTS,
             ..Default::default()
         };
 
