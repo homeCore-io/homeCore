@@ -1,0 +1,32 @@
+# [homecore] and plugin_id default to "plugin.shelly" if omitted.
+# One instance manages all dimmers. Device IDs come from the MAC.
+[homecore]
+plugin_id = "plugin.shelly"
+broker_host = "127.0.0.1"
+broker_port = 1883
+password = ""
+
+[logging]
+forward_level = "info"
+
+[[shelly.devices]]
+id = "hall"
+name = "Hall dimmer"
+host = "192.168.1.42"
+transport = "websocket" # websocket, http, udp or mqtt
+password = "" # Shelly admin password, if set
+# udp_port = 1010 # match the device's RPC listen port
+
+# MQTT uses each device's unique literal topic prefix instead of its IP address.
+# [[shelly.devices]]
+# id = "office"
+# name = "Office dimmer"
+# transport = "mqtt"
+# mqtt_topic = "shelly/office"
+
+# Leave this section out to use the homeCore broker. External broker only:
+# [shelly.mqtt]
+# broker_host = "192.168.1.10" # must be non-blank
+# broker_port = 1883           # must be non-zero
+# username = ""                # required when password is set
+# password = ""
